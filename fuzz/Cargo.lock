@@ -3457,6 +3457,7 @@ dependencies = [
  "keel-core",
  "keel-mount",
  "keel-net",
+ "keel-preview",
  "keel-vfs",
  "parking_lot",
  "serde_json",
