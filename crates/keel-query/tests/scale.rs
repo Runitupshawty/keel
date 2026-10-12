@@ -40,7 +40,7 @@ impl Index {
         };
         let mut folder = 0u64;
         while ix.paths.len() < entries {
-            let files = if folder % 10 == 0 { 1_200 } else { 950 };
+            let files = if folder.is_multiple_of(10) { 1_200 } else { 950 };
             let files = files.min(entries - ix.paths.len() - 1);
             let d = ix.paths.len();
             let path = format!("C:\\d{folder:05}");
