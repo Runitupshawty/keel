@@ -463,7 +463,11 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
         K::Set(SetFn::Unique),
         "results whose value of these properties no other result has"
     ),
-    f!(&["count"], K::Set(SetFn::Count), "at most this many results"),
+    f!(
+        &["count"],
+        K::Set(SetFn::Count),
+        "at most this many results"
+    ),
     f!(
         &["sizedupe"],
         K::Set(SetFn::Legacy("size")),

@@ -106,7 +106,8 @@ impl Props for E {
         self.link_count
     }
     fn hard_link_names(&self) -> Option<Vec<String>> {
-        self.links.map(|v| v.iter().map(|s| s.to_string()).collect())
+        self.links
+            .map(|v| v.iter().map(|s| s.to_string()).collect())
     }
     fn stream_names(&self) -> Option<Vec<String>> {
         self.streams
@@ -1681,7 +1682,12 @@ fn sorted(mut v: Vec<&'static str>) -> Vec<&'static str> {
 
 #[test]
 fn tree_functions_need_a_tree() {
-    for s in ["child:docs", "sibling:readme", "exists:readme", "parentdm:2026"] {
+    for s in [
+        "child:docs",
+        "sibling:readme",
+        "exists:readme",
+        "parentdm:2026",
+    ] {
         let q = parse(s, &opts()).unwrap();
         assert!(!tree().iter().any(|e| q.matches(e)), "{s}");
     }
@@ -1804,7 +1810,10 @@ fn fn_sibling_file() {
 
 #[test]
 fn fn_sibling_folder() {
-    check!("sibling-folder:empty", ["Notes.TXT", "Résumé.docx", "report.pdf"]);
+    check!(
+        "sibling-folder:empty",
+        ["Notes.TXT", "Résumé.docx", "report.pdf"]
+    );
 }
 
 #[test]
@@ -1837,7 +1846,10 @@ fn fn_ancestor() {
     assert_eq!(q("ancestor:C:\\fixture\\docs\\"), IN_DOCS);
     assert_eq!(count("ancestor:C:\\fixture"), 21);
     assert_eq!(count("ancestor:C:\\"), 22);
-    check!("ancestor:*\\music", ["Song-Two.flac", "song one.mp3"]);
+    // `*` stays inside one folder name; `**` crosses folders.
+    check!("ancestor:**\\music", ["Song-Two.flac", "song one.mp3"]);
+    check!("ancestor:C:\\*\\music", ["Song-Two.flac", "song one.mp3"]);
+    check!("ancestor:*\\music", []);
     check!("ancestor:C:\\fix", []);
 }
 
@@ -2129,7 +2141,7 @@ fn fn_hard_link_count() {
 #[test]
 fn fn_hard_link_filenames() {
     check!("hard-link-filenames:report-link", ["report.pdf"]);
-    check!("hard-link-filenames:*\\bin\\*", ["report.pdf"]);
+    check!("hard-link-filenames:**\\bin\\*", ["report.pdf"]);
     check!("hard-link-filenames:nothing", []);
 }
 

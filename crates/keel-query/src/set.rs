@@ -114,7 +114,8 @@ pub(crate) fn compile(terms: &[Term], env: &Env) -> Result<Option<SetSpec>, Erro
     let mut max = u64::MAX;
     let mut dupe_count = None;
     let mut from = Vec::new();
-    let once = |t: &Term, what: &str| term_err(t, format!("{what} can only be used once in a search"));
+    let once =
+        |t: &Term, what: &str| term_err(t, format!("{what} can only be used once in a search"));
     for t in terms {
         let Some(FnKind::Set(f)) = t.function.as_ref().map(|f| f.kind) else {
             continue;
@@ -207,11 +208,14 @@ pub(crate) fn compile(terms: &[Term], env: &Env) -> Result<Option<SetSpec>, Erro
         }
     }
     if let Some(g) = &mut group {
-        if g.mode != Mode::Dupe && (min != 2 || max != u64::MAX || dupe_count.is_some() || !from.is_empty()) {
+        if g.mode != Mode::Dupe
+            && (min != 2 || max != u64::MAX || dupe_count.is_some() || !from.is_empty())
+        {
             return Err(Error {
                 span: span.clone(),
                 kind: ErrorKind::Value,
-                message: "`dupe-count:`, `dupe-from:`, `dupe-min:` and `dupe-max:` go with `dupe:`".into(),
+                message: "`dupe-count:`, `dupe-from:`, `dupe-min:` and `dupe-max:` go with `dupe:`"
+                    .into(),
             });
         }
         g.min = min.max(2);
@@ -268,10 +272,7 @@ impl SetPass {
                 len: 0,
                 from: false,
             });
-            return Ok(self
-                .spec
-                .count
-                .is_none_or(|c| (self.rows.len() as u64) < c));
+            return Ok(self.spec.count.is_none_or(|c| (self.rows.len() as u64) < c));
         };
         let start = self.keys.len();
         let mut ctx = Ctx::new(tree, self.env.opts.tree_scan_limit);
@@ -317,9 +318,9 @@ impl SetPass {
         let SetPass {
             spec, rows, keys, ..
         } = self;
-        let limit = spec.count.map_or(usize::MAX, |c| {
-            usize::try_from(c).unwrap_or(usize::MAX)
-        });
+        let limit = spec
+            .count
+            .map_or(usize::MAX, |c| usize::try_from(c).unwrap_or(usize::MAX));
         let Some(g) = &spec.group else {
             return rows.iter().take(limit).map(|r| r.handle).collect();
         };

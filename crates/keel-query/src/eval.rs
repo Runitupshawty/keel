@@ -14,8 +14,8 @@ use crate::functions::{self, DatePart, FnKind, NumProp, Rel, TextProp, FILTER_MA
 use crate::modifiers::Modifier;
 use crate::parse::{Ast, Expr, Item, Term};
 use crate::props::{attr, name_of, normalize, parent_of, ChildCounts, DateProp, Props};
-use crate::tree::{NodeId, Tree};
 use crate::text::{self, decode_hex, soundex, Anchors, Fold, RegexFlags, TextMatch, Wild};
+use crate::tree::{NodeId, Tree};
 use crate::values::{
     number_from_text, parse_number, parse_size, split_range, CmpOp, NumParse, NumTest, NumVal,
     Parsed,
@@ -414,10 +414,7 @@ impl Compiler<'_> {
             };
             return Ok(t);
         }
-        let whole_default = matches!(
-            prop,
-            TextProp::Ext | TextProp::Parent | TextProp::Ancestor
-        );
+        let whole_default = matches!(prop, TextProp::Ext | TextProp::Parent | TextProp::Ancestor);
         let mut anchors = s.anchors;
         anchors.whole |= whole_default;
         let build = |anchors: Anchors| -> Result<TextMatch, Error> {
@@ -732,8 +729,7 @@ fn exists_path(item: &Item, only: Option<bool>, fold: Fold) -> Result<ExistsPath
         return Err(value_err(item, "exists: takes a name or a path".into()));
     }
     let text = normalize(item.text.trim()).into_owned();
-    let drive = text.as_bytes().get(1) == Some(&b':')
-        && text.as_bytes()[0].is_ascii_alphabetic();
+    let drive = text.as_bytes().get(1) == Some(&b':') && text.as_bytes()[0].is_ascii_alphabetic();
     let fold = Fold {
         diacritics: true,
         ..fold
@@ -776,7 +772,10 @@ fn unknown_test(item: &Item) -> NumTest {
     }
 }
 
-pub(crate) fn num_test(item: &Item, parse: &dyn Fn(&str) -> Result<NumVal, String>) -> Result<NumTest, Error> {
+pub(crate) fn num_test(
+    item: &Item,
+    parse: &dyn Fn(&str) -> Result<NumVal, String>,
+) -> Result<NumTest, Error> {
     match split_range(item.text.trim(), parse).map_err(|m| value_err(item, m))? {
         Parsed::One(v) => Ok(NumTest::single(item.op, v)),
         Parsed::Range(lo, hi) => NumTest::range(item.op, lo, hi).map_err(|m| value_err(item, m)),
@@ -1038,9 +1037,7 @@ fn num_value(prop: NumProp, p: &dyn Props, ctx: &mut Ctx) -> Option<f64> {
         NumProp::RunCount => p.run_count().map(|v| v as f64),
         NumProp::FileId => p.file_id().map(|v| v as f64),
         NumProp::ParentFileId => p.parent_file_id().map(|v| v as f64),
-        NumProp::DescendantCount => {
-            descendant_counts(p, ctx).map(|c| (c.files + c.folders) as f64)
-        }
+        NumProp::DescendantCount => descendant_counts(p, ctx).map(|c| (c.files + c.folders) as f64),
         NumProp::DescendantFileCount => descendant_counts(p, ctx).map(|c| c.files as f64),
         NumProp::DescendantFolderCount => descendant_counts(p, ctx).map(|c| c.folders as f64),
         NumProp::HardLinkCount => count(p.hard_link_count(), &|| p.hard_link_names()),
@@ -1345,8 +1342,7 @@ impl Test {
             Test::AttrUnknown(want) => p.attributes().is_none() == *want,
             Test::Root => parent_of(&normalize(p.path())).is_none(),
             Test::Empty => {
-                p.is_dir()
-                    && child_counts(p, ctx).is_some_and(|c| c.files == 0 && c.folders == 0)
+                p.is_dir() && child_counts(p, ctx).is_some_and(|c| c.files == 0 && c.folders == 0)
             }
             Test::Kind(kinds) => kinds.iter().any(|k| match k {
                 Kind::Folder => p.is_dir(),

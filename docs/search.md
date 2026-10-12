@@ -168,7 +168,7 @@ compare as typed (case still folds).
 | `type:` | the file type description (`Text Document`, `File folder`); Keel's table by extension, or the platform's when the source provides it |
 | `kind:` | Keel: `folder`, `file`, `audio`, `video`, `image`, `document`, `executable`, `archive` |
 | `in:` | Keel: the item is inside this folder, at any depth |
-| `ancestor:` | a folder above the item has this full path (`ancestor:C:\work` is anything inside it; wildcards: `ancestor:*\photos`) |
+| `ancestor:` | a folder above the item has this full path (`ancestor:C:\work` is anything inside it; wildcards: `ancestor:**\photos`, where `**` crosses folders) |
 | `ancestor-name:` | a folder above the item has a name containing the text |
 | `pathlist:` | the full path is one of a `;` list (`pathlist:C:\a.txt;C:\b.txt`); any case |
 
@@ -191,7 +191,7 @@ Paths are compared with `/` read as `\`, so the same terms work on Windows, macO
 | `descendant-file-count:` | files anywhere below a folder |
 | `descendant-folder-count:` | folders anywhere below a folder |
 | `hard-link-count:` | how many names (hard links) a file has; `unknown` when the source does not read them |
-| `hard-link-filenames:` | any of the file's names (full paths) matches: `hard-link-filenames:*\backup\*` |
+| `hard-link-filenames:` | any of the file's names (full paths) matches: `hard-link-filenames:**\backup\*` |
 | `alternate-data-stream-count:`, `adscount:` | how many alternate data streams (NTFS named streams) a file has |
 | `alternate-data-stream-names:`, `adsnames:` | any stream name matches: `adsnames:Zone.Identifier` |
 | `container-file-count:` | how many files an archive holds |
