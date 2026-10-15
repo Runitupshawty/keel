@@ -22,6 +22,8 @@ pub const KEEP: usize = 4;
 pub const MAX_EXPORT: usize = 64 << 20;
 /// The longest `du.result` waits.
 const MAX_WAIT: Duration = Duration::from_secs(10);
+/// The longest `du.export` hashes duplicates or reads permissions.
+const EXPORT_TIME: Duration = Duration::from_secs(120);
 
 enum Slot {
     Running,
@@ -33,20 +35,24 @@ struct Scan {
     id: String,
     handle: du::ScanHandle,
     slot: Arc<Mutex<Slot>>,
+    /// The exports' passes over it (duplicates, permissions) still running.
+    work: Arc<Mutex<Vec<du::ScanHandle>>>,
+}
+
+/// Dropping a scan (the host closing, or a new scan evicting it) stops its work.
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.handle.cancel();
+        for h in self.work.lock().iter() {
+            h.cancel();
+        }
+    }
 }
 
 /// The host's disk usage scans ([`Ctx::du`]).
 #[derive(Default)]
 pub struct Scans {
     scans: Mutex<Vec<Scan>>,
-}
-
-impl Drop for Scans {
-    fn drop(&mut self) {
-        for s in self.scans.get_mut().iter() {
-            s.handle.cancel();
-        }
-    }
 }
 
 fn new_id() -> Result<String> {
@@ -138,20 +144,45 @@ pub(crate) fn scan(ctx: &Ctx, p: DuScanParams) -> Result<DuScanStarted> {
         id: id.clone(),
         handle,
         slot,
+        work: Arc::default(),
     });
     Ok(DuScanStarted { id })
 }
 
-/// The scan `id`'s handle and slot.
-fn find(ctx: &Ctx, id: &str) -> Result<(du::ScanHandle, Arc<Mutex<Slot>>)> {
+type Work = Arc<Mutex<Vec<du::ScanHandle>>>;
+
+/// The scan `id`'s handle, slot and running export passes.
+fn find(ctx: &Ctx, id: &str) -> Result<(du::ScanHandle, Arc<Mutex<Slot>>, Work)> {
     let scans = ctx.du.scans.lock();
     let s = (scans.iter().find(|s| s.id == id))
         .ok_or_else(|| ApiError::not_found(format!("no disk usage scan {id}")))?;
-    Ok((s.handle.clone(), s.slot.clone()))
+    Ok((s.handle.clone(), s.slot.clone(), s.work.clone()))
+}
+
+/// Runs `pass` with a handle that dropping the scan, or `cap` running out, cancels.
+/// None when it was stopped (its result is partial).
+fn bounded<T>(work: &Work, cap: Duration, pass: impl FnOnce(&du::ScanHandle) -> T) -> Option<T> {
+    let handle = du::ScanHandle::new();
+    work.lock().push(handle.clone());
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let h = handle.clone();
+    // Without the watchdog the elapsed check below still refuses a late result.
+    let _ = (std::thread::Builder::new().name("du-export-cap".into())).spawn(move || {
+        if stopped.recv_timeout(cap) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            h.cancel();
+        }
+    });
+    let started = Instant::now();
+    let out = pass(&handle);
+    drop(stop);
+    let finished = !handle.is_cancelled() && started.elapsed() < cap;
+    handle.cancel(); // the pass is over: lets the list forget it
+    work.lock().retain(|h| !h.is_cancelled());
+    finished.then_some(out)
 }
 
 pub(crate) fn result(ctx: &Ctx, p: DuResultParams) -> Result<DuResult> {
-    let (handle, slot) = find(ctx, &p.id)?;
+    let (handle, slot, _) = find(ctx, &p.id)?;
     let deadline = Instant::now() + Duration::from_millis(p.wait_ms.unwrap_or(0)).min(MAX_WAIT);
     while matches!(*slot.lock(), Slot::Running) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -185,8 +216,13 @@ pub(crate) fn result(ctx: &Ctx, p: DuResultParams) -> Result<DuResult> {
 }
 
 pub(crate) fn export(ctx: &Ctx, p: DuExportParams) -> Result<DuExport> {
+    export_with(ctx, p, EXPORT_TIME)
+}
+
+/// [`export`], hashing duplicates or reading permissions for at most `cap`.
+pub(crate) fn export_with(ctx: &Ctx, p: DuExportParams, cap: Duration) -> Result<DuExport> {
     use du::export::{self as ex, Format, List, Options};
-    let (_, slot) = find(ctx, &p.id)?;
+    let (_, slot, work) = find(ctx, &p.id)?;
     let tree = match &*slot.lock() {
         Slot::Done(tree) => tree.clone(),
         Slot::Running => {
@@ -215,21 +251,31 @@ pub(crate) fn export(ctx: &Ctx, p: DuExportParams) -> Result<DuExport> {
             if csv && p.bom {
                 out.write_all("\u{feff}".as_bytes())?;
             }
+            let stopped = |what: &str| {
+                anyhow::anyhow!(
+                    "the {what} check was stopped: it took longer than {} s or the scan was dropped",
+                    cap.as_secs()
+                )
+            };
             if p.list == DuList::Duplicates {
                 use du::duplicates;
-                let found = duplicates::find(
-                    &tree,
-                    &duplicates::Options::default(),
-                    &duplicates::HashCache::new(),
-                    &du::ScanHandle::new(),
-                );
+                let found = bounded(&work, cap, |h| {
+                    duplicates::find(
+                        &tree,
+                        &duplicates::Options::default(),
+                        &duplicates::HashCache::new(),
+                        h,
+                    )
+                })
+                .ok_or_else(|| stopped("duplicate"))?;
                 if csv {
                     duplicates::write_csv(&found, &mut out)?;
                 } else {
                     duplicates::write_json(&found, &mut out)?;
                 }
             } else {
-                let found = du::permissions::scan(&tree, true, &du::ScanHandle::new());
+                let found = bounded(&work, cap, |h| du::permissions::scan(&tree, true, h))
+                    .ok_or_else(|| stopped("permission"))?;
                 if csv {
                     du::permissions::write_csv(&found, &mut out)?;
                 } else {

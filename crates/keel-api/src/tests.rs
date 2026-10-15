@@ -2632,6 +2632,28 @@ fn du_export_lists_duplicates_and_permissions() {
     assert!(!json["rows"].as_array().unwrap().is_empty(), "{json}");
 }
 
+/// `du.export` stops hashing duplicates (or reading permissions) at its time cap.
+#[test]
+fn du_export_duplicates_stops_at_the_time_cap() {
+    let f = fixture(None);
+    let ctx = &f.ctx;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"the same bytes").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"the same bytes").unwrap();
+    let started = call(ctx, "du.scan", json!({"paths": [s(dir.path())]})).unwrap();
+    let id = started["id"].clone();
+    let r = call(ctx, "du.result", json!({"id": id, "wait_ms": 10_000})).unwrap();
+    assert_eq!(r["state"], "done", "{r}");
+    for list in ["duplicates", "permissions"] {
+        let p = serde_json::from_value(json!({"id": id, "list": list})).unwrap();
+        let e = crate::du::export_with(ctx, p, std::time::Duration::ZERO).unwrap_err();
+        assert!(e.message.contains("was stopped"), "{}", e.message);
+    }
+    let e = call(ctx, "du.export", json!({"id": id, "list": "duplicates"})).unwrap();
+    let json: Value = serde_json::from_str(e["content"].as_str().unwrap()).unwrap();
+    assert_eq!(json["groups"].as_array().unwrap().len(), 1, "{json}");
+}
+
 /// Task 76: views (bookmarks) are created, updated and deleted through the API, preview
 /// first; refused input is a typed error at the preview; MCP lists the new tools.
 #[test]

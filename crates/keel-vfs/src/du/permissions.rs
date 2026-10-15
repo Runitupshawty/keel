@@ -66,6 +66,7 @@ impl Permissions {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Row {
     pub node: NodeId,
+    #[serde(serialize_with = "super::lossy_path")]
     pub path: PathBuf,
     pub permissions: Option<Permissions>,
     pub error: Option<String>,

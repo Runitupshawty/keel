@@ -829,6 +829,11 @@ pub fn scan(roots: &[Root], options: &ScanOptions, handle: &ScanHandle) -> anyho
     walk::scan(roots, options, handle)
 }
 
+/// A path as JSON text, lossy like the CSV writers: serde refuses a path that is not UTF-8.
+pub(crate) fn lossy_path<S: serde::Serializer>(p: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&p.to_string_lossy())
+}
+
 /// The local fixed drives: `C:\`-style roots on Windows; elsewhere the user mounts that are
 /// not removable media or network shares.
 pub fn local_drives() -> Vec<PathBuf> {
