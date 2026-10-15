@@ -1658,10 +1658,9 @@ pub struct LibSearch(pub LibraryBackend);
 
 impl Searcher for LibSearch {
     /// A pane's folder (`within`) keeps the hits under it.
-    // ponytail: in process the folder filters in the library's query, before its page; the
-    // daemon's `search` call carries no folder, so its hits are filtered here after its page
-    // (a folder deep in a big library can show fewer hits than it has). Upgrade: send the
-    // folder in the daemon's `search` call.
+    // Plain searches already filter by the folder in the query (in process and through the
+    // daemon's `search`), before the page; this retain is for Favorites, Recents and
+    // collections, which carry no folder.
     fn query(&self, q: &Query) -> anyhow::Result<Vec<Hit>> {
         let mut hits = self.search(q)?;
         if let Some(dir) = &q.within {

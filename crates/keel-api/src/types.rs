@@ -171,6 +171,9 @@ pub struct SearchParams {
     /// `contents:off` in the query).
     #[serde(default)]
     pub contents: Option<bool>,
+    /// An absolute local folder: only hits under it (a pane's folder), cut before `max`.
+    #[serde(default)]
+    pub within: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

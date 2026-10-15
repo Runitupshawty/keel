@@ -2,7 +2,7 @@
 
 import Foundation
 
-// API schema fingerprint: 685ded02d831d7e9e19457f06185b59b9615272fd7d297fbfc213e11f440accb
+// API schema fingerprint: 0e6c3d12bebae882ff9afda23b99fea2ca739c553ab3680a850d139031bb58ea
 
 /// Arbitrary JSON, including heterogeneous unions and exact 64-bit integers.
 public indirect enum JSONValue: Codable, Sendable, Equatable {
@@ -518,10 +518,12 @@ public struct SearchParams: Codable, Sendable {
     public var `contents`: Bool?
     public var `max`: UInt64?
     public var `query`: String
-    public init(`contents`: Bool? = nil, `max`: UInt64? = nil, `query`: String) {
+    public var `within`: String?
+    public init(`contents`: Bool? = nil, `max`: UInt64? = nil, `query`: String, `within`: String? = nil) {
         self.`contents` = `contents`
         self.`max` = `max`
         self.`query` = `query`
+        self.`within` = `within`
     }
 }
 
@@ -4495,7 +4497,7 @@ extension KeelClient {
     public func file_get(_ params: FileGetParams) async throws -> FileGetResult {
         try await call("file.get", params: params, result: FileGetResult.self)
     }
-    /// Searches the library index across all sources (words, "phrases", kind:, ext:, size:, dm:, source:, tag:); words also match the text inside documents (content:, -content:, name:, contents:off), and such hits carry a snippet of it.
+    /// Searches the library index across all sources (words, "phrases", kind:, ext:, size:, dm:, source:, tag:); words also match the text inside documents (content:, -content:, name:, contents:off), and such hits carry a snippet of it; `within` (an absolute local folder) keeps only the hits under it.
     public func search(_ params: SearchParams) async throws -> [SearchResultItem] {
         try await call("search", params: params, result: [SearchResultItem].self)
     }

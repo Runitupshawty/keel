@@ -70,6 +70,8 @@ A chip writes its term into the query box (Kind → Document adds `kind:document
 | `tag:taxes` | has the tag (`tag:Favorites`: a favorite) |
 | `in:photos` | under a path or source |
 
+A search box in a pane searches that pane's folder: the folder narrows the library search inside the query (in process and through the daemon), so a folder deep in a big library still gets a full page of hits.
+
 Dates are local dates in the time zone offset the library was opened with: after a daylight saving change, `today`, `thisweek` and the other date words (and plain dates) follow the new offset once the library is opened again.
 
 Words that match no name or path also search camera and photo keywords, ranked below name hits. The media filters need the sidecar job to have run on the source.
