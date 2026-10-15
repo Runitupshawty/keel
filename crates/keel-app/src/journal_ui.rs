@@ -6,6 +6,7 @@
 //! Also the Inspector's journal lines for one file ([`lookup`], [`entry_text`]).
 
 use crate::a11y::Named;
+use crate::i18n::tr;
 use crate::keys::Action;
 use keel_search::journal::{self, Action as Change, Event, Filter};
 use keel_vfs::VPath;
@@ -19,7 +20,11 @@ pub const LIMIT: usize = 5000;
 pub const POLL: Duration = Duration::from_secs(2);
 /// Typing in a filter field waits this long before querying.
 const DEBOUNCE: Duration = Duration::from_millis(250);
-pub const OFF: &str = "The index journal is off (Settings → Search → Journal)";
+
+/// "The index journal is off": made on the UI thread, as workers' text stays English.
+fn off() -> String {
+    tr("journal_ui.off").to_owned()
+}
 
 /// A worker's answer: (request, entries or error).
 type Answer = Arc<Mutex<Option<(u64, Result<Vec<Event>, String>)>>>;
@@ -85,12 +90,12 @@ impl JournalView {
             if text.trim().is_empty() {
                 Ok(None)
             } else {
-                parse(text)
-                    .map(Some)
-                    .ok_or_else(|| format!("{what}: not a time ({text})"))
+                parse(text).map(Some).ok_or_else(|| {
+                    (tr("journal_ui.not_a_time").replace("{what}", what)).replace("{text}", text)
+                })
             }
         };
-        let mut since = when(&self.since, journal::parse_since, "From")?;
+        let mut since = when(&self.since, journal::parse_since, tr("journal_ui.from"))?;
         if self.today {
             let today = journal::start_of_today();
             since = Some(since.map_or(today, |s| s.max(today)));
@@ -102,7 +107,7 @@ impl JournalView {
                     .case_insensitive(cfg!(windows))
                     .size_limit(1 << 20)
                     .build()
-                    .map_err(|e| format!("Path pattern: {e}"))?,
+                    .map_err(|e| format!("{}: {e}", tr("journal_ui.path_pattern")))?,
             ),
         };
         Ok(Filter {
@@ -113,7 +118,7 @@ impl JournalView {
                 actions
             },
             since,
-            until: when(&self.until, journal::parse_until, "To")?,
+            until: when(&self.until, journal::parse_until, tr("journal_ui.to"))?,
             path_regex,
             text: self.text.trim().to_owned(),
             limit: LIMIT,
@@ -170,10 +175,11 @@ impl JournalView {
         self.req += 1;
         self.loading = true;
         let (req, answer, ctx) = (self.req, self.answer.clone(), ctx.clone());
+        let off = off();
         crate::worker::spawn("keel-journal", move || {
             let result = match journal::global() {
                 Some(j) => j.query(&filter).map_err(|e| format!("{e:#}")),
-                None => Err(OFF.to_owned()),
+                None => Err(off),
             };
             *answer.lock() = Some((req, result));
             ctx.request_repaint();
@@ -186,8 +192,13 @@ impl JournalView {
         let text = journal::csv(&self.rows);
         let n = self.rows.len();
         let (notes, ctx) = (self.notes.clone(), ctx.clone());
+        let (title, done, failed) = (
+            tr("journal_ui.export_title").to_owned(),
+            tr("journal_ui.exported").replace("{n}", &n.to_string()),
+            tr("journal_ui.export_failed").to_owned(),
+        );
         crate::worker::spawn("keel-journal-export", move || {
-            let Some(file) = crate::platform::file_dialog("Export journal", |d| {
+            let Some(file) = crate::platform::file_dialog(&title, |d| {
                 d.set_file_name("keel-journal.csv")
                     .add_filter("CSV", &["csv"])
                     .save_file()
@@ -195,8 +206,8 @@ impl JournalView {
                 return;
             };
             *notes.lock() = Some(match std::fs::write(&file, text) {
-                Ok(()) => format!("Exported {n} entries to {}", file.display()),
-                Err(e) => format!("Export failed: {e}"),
+                Ok(()) => done.replace("{path}", &file.display().to_string()),
+                Err(e) => failed.replace("{e}", &e.to_string()),
             });
             ctx.request_repaint();
         });
@@ -210,9 +221,9 @@ pub fn entry_text(e: &Event) -> String {
         (Change::Rename, Some(old)) => {
             let (from, to) = (parent(old), parent(&e.path));
             if from == to {
-                format!("Renamed from {}", name(old))
+                tr("journal_ui.renamed_from").replace("{name}", &name(old))
             } else {
-                format!("Moved from {old}")
+                tr("journal_ui.moved_from").replace("{path}", old)
             }
         }
         (a, _) => a.label().to_owned(),
@@ -235,6 +246,7 @@ pub fn lookup(
     let Some(local) = path.to_local_path() else {
         return false;
     };
+    let off = off();
     crate::worker::spawn("keel-journal-lookup", move || {
         let result = match journal::global() {
             Some(j) => j
@@ -244,7 +256,7 @@ pub fn lookup(
                     ..Filter::default()
                 })
                 .map_err(|e| format!("{e:#}")),
-            None => Err(OFF.to_owned()),
+            None => Err(off),
         };
         done(result);
     })
@@ -256,11 +268,8 @@ pub fn ui(ui: &mut egui::Ui, v: &mut JournalView, out: &mut Vec<Action>) {
         ui.ctx().request_repaint_after(wait);
     }
     ui.add_space(4.0);
-    ui.heading("Index journal");
-    ui.weak(
-        "Every change Keel's own index applied: files and folders created, deleted, \
-         renamed, modified and with changed attributes.",
-    );
+    ui.heading(tr("journal_ui.heading"));
+    ui.weak(tr("journal_ui.about"));
     ui.add_space(4.0);
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
@@ -268,9 +277,9 @@ pub fn ui(ui: &mut egui::Ui, v: &mut JournalView, out: &mut Vec<Action>) {
             changed |= ui.checkbox(&mut v.actions[i], a.label()).changed();
         }
         ui.separator();
-        changed |= ui.checkbox(&mut v.today, "Changed today").changed();
-        ui.checkbox(&mut v.live, "Live")
-            .on_hover_text("Show new entries as they come");
+        changed |= ui.checkbox(&mut v.today, tr("journal_ui.today")).changed();
+        ui.checkbox(&mut v.live, tr("journal_ui.live"))
+            .on_hover_text(tr("journal_ui.live_tip"));
     });
     ui.horizontal_wrapped(|ui| {
         let mut field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, w| {
@@ -282,17 +291,28 @@ pub fn ui(ui: &mut egui::Ui, v: &mut JournalView, out: &mut Vec<Action>) {
             );
             changed |= r.named(label).changed();
         };
-        field(ui, "From", &mut v.since, "today, 2h, 2026-10-12", 120.0);
-        field(ui, "To", &mut v.until, "2026-10-12 18:00", 120.0);
-        field(ui, "Path pattern", &mut v.regex, "regex", 140.0);
-        field(ui, "Search", &mut v.text, "part of a path", 160.0);
+        let (from, to) = (tr("journal_ui.from"), tr("journal_ui.to"));
+        field(ui, from, &mut v.since, "today, 2h, 2026-10-12", 120.0);
+        field(ui, to, &mut v.until, "2026-10-12 18:00", 120.0);
+        field(
+            ui,
+            tr("journal_ui.path_pattern"),
+            &mut v.regex,
+            "regex",
+            140.0,
+        );
+        let hint = tr("journal_ui.search_hint");
+        field(ui, tr("journal_ui.search"), &mut v.text, hint, 160.0);
     });
     ui.horizontal(|ui| {
-        if ui.button("Refresh").clicked() {
+        if ui.button(tr("journal_ui.refresh")).clicked() {
             v.due = Some(Instant::now());
         }
-        let export = ui.add_enabled(!v.rows.is_empty(), egui::Button::new("Export CSV…"));
-        if export.tip("Save the entries shown as CSV").clicked() {
+        let export = ui.add_enabled(
+            !v.rows.is_empty(),
+            egui::Button::new(tr("journal_ui.export")),
+        );
+        if export.tip(tr("journal_ui.export_tip")).clicked() {
             v.export(ui.ctx());
         }
         if v.loading {
@@ -303,12 +323,12 @@ pub fn ui(ui: &mut egui::Ui, v: &mut JournalView, out: &mut Vec<Action>) {
                 ui.colored_label(ui.visuals().warn_fg_color, e);
             }
             None => {
-                let more = if v.rows.len() >= LIMIT {
-                    " (newest)"
+                let key = if v.rows.len() >= LIMIT {
+                    "journal_ui.entries_newest"
                 } else {
-                    ""
+                    "journal_ui.entries"
                 };
-                ui.weak(format!("{} entries{more}", v.rows.len()));
+                ui.weak(tr(key).replace("{n}", &v.rows.len().to_string()));
             }
         }
         if let Some(note) = &v.note {
@@ -320,7 +340,7 @@ pub fn ui(ui: &mut egui::Ui, v: &mut JournalView, out: &mut Vec<Action>) {
     }
     ui.separator();
     if v.rows.is_empty() && v.error.is_none() && !v.loading {
-        ui.weak("No entries match.");
+        ui.weak(tr("journal_ui.none"));
         return;
     }
     table(ui, v, out);
@@ -341,7 +361,8 @@ fn table(ui: &mut egui::Ui, v: &mut JournalView, out: &mut Vec<Action>) {
         .column(Column::initial(380.0).at_least(80.0).clip(true))
         .column(Column::remainder().at_least(80.0).clip(true))
         .header(20.0, |mut h| {
-            for title in ["Time", "Action", "Path", "Old path"] {
+            for key in ["time", "action", "path", "old_path"] {
+                let title = tr(&format!("journal_ui.col_{key}")).to_owned();
                 h.col(|ui| {
                     ui.strong(title);
                 });
@@ -414,6 +435,33 @@ mod tests {
         v.since.clear();
         v.regex = "(".into();
         assert!(v.filter().unwrap_err().starts_with("Path pattern"));
+    }
+
+    #[test]
+    fn journal_labels_in_spanish() {
+        crate::i18n::set("es");
+        let (heading, col) = (tr("journal_ui.heading"), tr("journal_ui.col_old_path"));
+        let mut v = JournalView {
+            since: "pronto".into(),
+            ..JournalView::default()
+        };
+        let err = v.filter().unwrap_err();
+        let renamed = entry_text(&Event::renamed(
+            std::path::Path::new("/a/old.txt"),
+            std::path::Path::new("/a/new.txt"),
+        ));
+        let off = off();
+        crate::i18n::set("en");
+        assert_eq!((heading, col), ("Registro del índice", "Ruta anterior"));
+        assert!(err.starts_with("Desde: no es"), "{err}");
+        assert!(
+            renamed.ends_with("Cambió de nombre desde old.txt"),
+            "{renamed}"
+        );
+        assert!(off.contains("Ajustes → Búsqueda"));
+        assert_eq!(tr("journal_ui.heading"), "Index journal");
+        v.since = "pronto".into();
+        assert!(v.filter().unwrap_err().starts_with("From"));
     }
 
     #[test]
