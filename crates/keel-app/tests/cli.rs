@@ -1016,6 +1016,62 @@ fn du_exports_duplicates_and_permissions() {
     }
 }
 
+/// A file that changed since the scan is left out of the duplicates, and the run says so;
+/// `--strict` exits 3 for it.
+#[test]
+fn du_duplicates_reports_files_it_could_not_check() {
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("copy-a.txt"), dir.path().join("copy-b.txt"));
+    std::fs::write(&a, b"the same bytes").unwrap();
+    std::fs::write(&b, b"the same bytes").unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let (scan, dups) = (
+        s(&out.path().join("scan.json")),
+        s(&out.path().join("d.csv")),
+    );
+    env.ok(&["du", "--scan", &s(dir.path()), "--save", &scan, "-q"]);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    (std::fs::File::options().write(true).open(&b).unwrap())
+        .set_modified(later)
+        .unwrap();
+    let args = ["du", "--load", &scan, "--save-duplicates-to", &dups, "-q"];
+    let run = env.run(&args);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(0), "{err}");
+    assert!(err.contains("could not be checked"), "{err}");
+    assert!(err.contains("copy-b.txt"), "{err}");
+    assert!(std::path::Path::new(&dups).exists());
+    let run = env.run(&[&args[..], &["--strict"]].concat());
+    assert_eq!(run.status.code(), Some(3));
+}
+
+/// `x.csv` and `sub/../x.csv` are one file, so two outputs naming them are refused.
+#[test]
+fn du_refuses_two_outputs_that_differ_only_by_dot_dot() {
+    let env = env();
+    let out = tempfile::tempdir().unwrap();
+    std::fs::create_dir(out.path().join("sub")).unwrap();
+    let (x, y) = (
+        s(&out.path().join("x.csv")),
+        s(&out.path().join("sub").join("..").join("x.csv")),
+    );
+    let root = s(env.files.path());
+    let run = env.run(&[
+        "du",
+        "--scan",
+        &root,
+        "--save-to",
+        &x,
+        "--save-types-to",
+        &y,
+    ]);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "{err}");
+    assert!(err.contains("two outputs name the same file"), "{err}");
+    assert!(!out.path().join("x.csv").exists());
+}
+
 #[test]
 fn du_saves_permissions_as_json() {
     let env = env();
