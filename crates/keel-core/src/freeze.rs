@@ -132,6 +132,46 @@ impl Library {
         let rows = stmt.query_map(params![id, dir], |r| crate::search::hit_of(&src, r, 0.0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// The records freeze `id` holds whose names contain every word of `text` (ignoring
+    /// case), folders first, by name, at most `max` (capped at 10 000).
+    pub fn search_frozen(
+        &self,
+        source: &SourceId,
+        id: i64,
+        text: &str,
+        max: usize,
+    ) -> Result<Vec<LibraryHit>> {
+        let src = self
+            .source(source)
+            .with_context(|| format!("no source {source}"))?;
+        let c = src.store.get()?;
+        let known = c
+            .query_row("SELECT 1 FROM freeze WHERE id = ?1", [id], |_| Ok(()))
+            .optional()?;
+        anyhow::ensure!(known.is_some(), "{} has no freeze {id}", src.def.label);
+        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filters = (0..words.len())
+            .map(|i| format!("instr(lower(r.name), ?{}) > 0", i + 2))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut stmt = c.prepare(&format!(
+            "SELECT {} FROM {AT} r WHERE {filters}
+             ORDER BY r.kind = 1 DESC, r.name COLLATE NOCASE LIMIT ?{}",
+            crate::search::HIT_COLUMNS,
+            words.len() + 2
+        ))?;
+        let mut args: Vec<rusqlite::types::Value> = vec![id.into()];
+        args.extend(words.into_iter().map(Into::into));
+        args.push((max.min(10_000) as i64).into());
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+            crate::search::hit_of(&src, r, 0.0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -219,5 +259,40 @@ mod tests {
         );
         assert!(lib.delete_freeze(&id, one.id).is_err());
         assert_eq!(frozen(two.id, ""), ["docs", "a.txt", "new.txt"]);
+    }
+
+    /// A freeze is searched by name as it was, apart from the live index.
+    #[test]
+    fn freezes_are_searched_as_they_were() {
+        let data = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().join("drive");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        for i in 0..20 {
+            fs::write(root.join(format!("docs/f{i}.txt")), "x").unwrap();
+        }
+        let lib = Library::open(data.path(), "f").unwrap();
+        let id = lib.add_source(folder("d", &root)).unwrap();
+        let src = lib.source(&id).unwrap();
+        let walk = || crate::index::tests::walk(&src, &lib.router()).unwrap();
+        walk();
+        let one = lib.freeze(&id).unwrap();
+        fs::rename(root.join("docs/f0.txt"), root.join("docs/g0.txt")).unwrap();
+        walk();
+
+        let found =
+            |text: &str, max: usize| names(lib.search_frozen(&id, one.id, text, max).unwrap());
+        assert_eq!(found("f0", 100), ["f0.txt"]);
+        assert!(found("G0", 100).is_empty());
+        let live = lib
+            .search(&crate::LibraryQuery::parse("g0", 0).unwrap())
+            .unwrap();
+        assert!(names(live).contains(&"g0.txt".into()));
+        // Every word must be in the name.
+        assert_eq!(found("9 F1", 100), ["f19.txt"]);
+        assert_eq!(found("txt", 100).len(), 20);
+        assert_eq!(found("txt", 3), ["f0.txt", "f1.txt", "f10.txt"]);
+        assert!(found("  ", 100).is_empty());
+        assert!(lib.search_frozen(&id, 99, "f0", 100).is_err());
     }
 }
