@@ -17,6 +17,8 @@ use std::time::Duration;
 pub enum Format {
     Mp4,
     M4a,
+    Mp3,
+    Flac,
 }
 
 impl Format {
@@ -24,6 +26,8 @@ impl Format {
         match self {
             Self::Mp4 => "mp4",
             Self::M4a => "m4a",
+            Self::Mp3 => "mp3",
+            Self::Flac => "flac",
         }
     }
 
@@ -31,6 +35,8 @@ impl Format {
         match self {
             Self::Mp4 => "MP4 video (H.264, AAC)",
             Self::M4a => "M4A audio (AAC)",
+            Self::Mp3 => "MP3 audio",
+            Self::Flac => "FLAC audio (lossless)",
         }
     }
 }
@@ -97,6 +103,8 @@ pub fn args(ffmpeg_has_x264: bool, format: Format, input: &Path, output: &Path) 
             "+faststart",
         ],
         Format::M4a => &["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"],
+        Format::Mp3 => &["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2"],
+        Format::Flac => &["-vn", "-map", "0:a:0", "-c:a", "flac"],
     };
     a.extend(rest.iter().map(OsString::from));
     a.extend(["-progress", "pipe:1", "-nostats"].map(OsString::from));
@@ -116,15 +124,25 @@ fn command(tool: &Path) -> Command {
     cmd
 }
 
-fn has_x264(ffmpeg: &Path) -> bool {
-    static X264: OnceLock<bool> = OnceLock::new();
-    *X264.get_or_init(|| {
-        command(ffmpeg)
-            .args(["-hide_banner", "-encoders"])
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libx264"))
-    })
+/// Whether this ffmpeg lists the encoder `name`; `-encoders` runs once per process.
+fn has_encoder(ffmpeg: &Path, name: &str) -> bool {
+    static ENCODERS: OnceLock<String> = OnceLock::new();
+    ENCODERS
+        .get_or_init(|| {
+            command(ffmpeg)
+                .args(["-hide_banner", "-encoders"])
+                .stderr(Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        })
+        .split_whitespace()
+        .any(|word| word == name)
+}
+
+/// Whether `format` can be made with this ffmpeg (MP3 needs libmp3lame, often left out).
+fn can_make(ffmpeg: &Path, format: Format) -> bool {
+    format != Format::Mp3 || has_encoder(ffmpeg, "libmp3lame")
 }
 
 /// Seconds of media, when ffprobe is installed and can read it within keel-core's tool
@@ -140,6 +158,8 @@ fn duration(input: &Path) -> Option<f64> {
 pub struct ConvertDialog {
     src: Vec<PathBuf>,
     format: Format,
+    /// Checked once when the dialog opens; true when ffmpeg is missing (run() reports that).
+    mp3: bool,
 }
 
 impl ConvertDialog {
@@ -147,6 +167,7 @@ impl ConvertDialog {
         Self {
             src,
             format: Format::Mp4,
+            mp3: keel_core::find_tool("ffmpeg").is_none_or(|f| can_make(&f, Format::Mp3)),
         }
     }
 }
@@ -157,10 +178,16 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         "Convert {} beside the originals",
         crate::jobs::items(d.src.len())
     ));
-    for f in [Format::Mp4, Format::M4a] {
-        ui.radio_value(&mut d.format, f, f.label());
+    for f in [Format::Mp4, Format::M4a, Format::Mp3, Format::Flac] {
+        let ok = f != Format::Mp3 || d.mp3;
+        let radio = ui
+            .add_enabled(ok, egui::RadioButton::new(d.format == f, f.label()))
+            .on_disabled_hover_text("This ffmpeg has no MP3 encoder");
+        if radio.clicked() {
+            d.format = f;
+        }
     }
-    ui.weak("Uses ffmpeg. Existing files are kept. M4A keeps only the first audio track.");
+    ui.weak("Uses ffmpeg. Existing files are kept. Audio formats keep only the first audio track.");
     let mut out = None;
     ui.horizontal(|ui| {
         let go = ui.button("Convert");
@@ -186,7 +213,11 @@ pub fn run(
     anyhow::ensure!(!cancelled(), "operation cancelled");
     let ffmpeg = keel_core::find_tool("ffmpeg")
         .ok_or_else(|| anyhow::anyhow!("ffmpeg was not found; install it to convert media"))?;
-    let x264 = has_x264(&ffmpeg);
+    anyhow::ensure!(
+        can_make(&ffmpeg, format),
+        "This ffmpeg has no MP3 encoder (libmp3lame); install a full ffmpeg build to convert to MP3"
+    );
+    let x264 = has_encoder(&ffmpeg, "libx264");
     let mut progress = Progress {
         total_items: src.len(),
         ..Progress::default()
@@ -384,6 +415,16 @@ mod tests {
         assert!(mpeg4.windows(2).any(|w| w == even));
         assert!(!m4a.contains(&"-vf".into()));
         assert_eq!(m4a.last().unwrap(), "out.m4a");
+        let mp3 = strings(args(true, Format::Mp3, i, Path::new("out.mp3")));
+        let flac = strings(args(true, Format::Flac, i, Path::new("out.flac")));
+        assert!(mp3.windows(2).any(|w| w == ["-c:a", "libmp3lame"]));
+        assert!(flac.windows(2).any(|w| w == ["-c:a", "flac"]));
+        for a in [&mp3, &flac] {
+            assert!(a.contains(&"-vn".into()) && !a.contains(&"-c:v".into()));
+            assert!(a.contains(&"-y".into()) && !a.contains(&"-vf".into()));
+        }
+        assert_eq!(mp3.last().unwrap(), "out.mp3");
+        assert_eq!(flac.last().unwrap(), "out.flac");
     }
 
     #[test]
@@ -447,6 +488,32 @@ mod tests {
         }
         for name in ["clip - converted 1.mp4", "clip.m4a"] {
             assert!(std::fs::metadata(dir.path().join(name)).unwrap().len() > 0);
+        }
+    }
+
+    #[test]
+    fn converts_a_clip_to_flac_and_mp3() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let ffmpeg = keel_core::find_tool("ffmpeg").unwrap();
+        let mut formats = vec![Format::Flac];
+        if has_encoder(&ffmpeg, "libmp3lame") {
+            formats.push(Format::Mp3);
+        } else {
+            eprintln!("skipped MP3: this ffmpeg has no libmp3lame");
+        }
+        for format in formats {
+            run(
+                std::slice::from_ref(&clip),
+                format,
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let out = dir.path().join(format!("clip.{}", format.extension()));
+            assert!(std::fs::metadata(out).unwrap().len() > 0);
         }
     }
 

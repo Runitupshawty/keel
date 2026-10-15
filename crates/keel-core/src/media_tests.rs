@@ -681,3 +681,20 @@ fn heif_exif_reads_at_most_the_cap() {
     let _ = heif_exif(Counting(std::io::Cursor::new(file), all.clone()), len, len);
     assert!(all.get() > cap, "read {} bytes", all.get());
 }
+
+#[test]
+fn find_in_prefers_an_exe_over_an_earlier_shim() {
+    let (dir1, dir2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(dir1.path().join("ffmpeg.cmd"), b"").unwrap();
+    let dirs = [dir1.path().to_path_buf(), dir2.path().to_path_buf()];
+    let exts = ["exe", "cmd", "bat"];
+    assert_eq!(
+        find_in("ffmpeg", &dirs, &exts),
+        Some(dir1.path().join("ffmpeg.cmd"))
+    );
+    std::fs::write(dir2.path().join("ffmpeg.exe"), b"").unwrap();
+    assert_eq!(
+        find_in("ffmpeg", &dirs, &exts),
+        Some(dir2.path().join("ffmpeg.exe"))
+    );
+}
