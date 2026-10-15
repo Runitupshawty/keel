@@ -2839,9 +2839,14 @@ impl AppState {
                     crate::video_convert::ConvertDialog::new(src),
                 ));
             }
-            Action::ConvertMedia { src, format } => {
+            Action::ConvertMedia {
+                src,
+                format,
+                max_height,
+            } => {
                 self.undo.refuse("media conversion");
-                self.jobs.convert_media(src, format, self.tx.clone());
+                self.jobs
+                    .convert_media(src, format, max_height, self.tx.clone());
             }
             Action::MergePdfs => {
                 let paths = self.target_paths(p);
