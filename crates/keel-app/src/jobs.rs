@@ -524,6 +524,19 @@ impl Jobs {
         )
     }
 
+    pub fn convert_media(
+        &mut self,
+        src: Vec<PathBuf>,
+        format: crate::video_convert::Format,
+        tx: Sender<Msg>,
+    ) -> u64 {
+        self.spawn(
+            format!("Converting {}", items(src.len())),
+            tx,
+            move |report, cancel| crate::video_convert::run(&src, format, report, cancel),
+        )
+    }
+
     pub(crate) fn spawn(
         &mut self,
         title: String,

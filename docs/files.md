@@ -206,6 +206,10 @@ Inside a `.zip` or `.jar` on this computer you can work as in a folder: Delete, 
 
 Everything else is read-only: 7z, tar and RAR archives, an archive inside an archive and an archive on an SFTP host or a cloud account (copy it to this computer first). You can extract from any of them and add files and folders to a zip, 7z, tar or tar.gz with Add to (entries of the same name are replaced; a 7z is re-encoded, a tar is streamed, and the old archive stays untouched until the new one is complete). RAR is read through libunrar and never written. Moving entries out of an archive is not supported: copy them, then delete. Password-protected entries are marked with a lock and cannot be previewed.
 
+## File tools
+
+**Convert video or audio…** (right-click a video or audio file in a local folder, or the command palette) converts the selection with ffmpeg, which must be installed and on the PATH. MP4 makes H.264 video with AAC sound (MPEG-4 video when this ffmpeg has no H.264 encoder); M4A keeps only the first audio track as AAC. Each result is written beside its original as `<name>.mp4` or `<name>.m4a`, or `<name> - converted 1.mp4` and so on when that name is taken, so no existing file is replaced. The conversion runs as a job with its percentage in the job list; cancelling it stops ffmpeg and removes the unfinished file, while files already converted stay.
+
 ## Recycle Bin and Trash
 
 Open **Recycle Bin** (Windows) or **Trash** (macOS; Linux, any freedesktop-compliant desktop) in the sidebar. Columns: Name, Original location, Size, Deleted on. **Restore** moves the selected items back to their original folders; if something with the same name is already there Keel stops and says so instead of overwriting it. **Delete permanently** and **Empty Recycle Bin** remove items for good and ask first (Empty shows the item count). The folder is read-only otherwise: nothing can be pasted, created or renamed in it, and a trashed folder cannot be browsed until it is restored. The preview panel shows trashed files where the system keeps them at a normal path (Windows `$R` files, Linux `files/`, every item on macOS); otherwise it says there is no preview.

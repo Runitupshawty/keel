@@ -398,6 +398,13 @@ pub fn commands() -> Vec<Command> {
         cmd("archive.compress", "Compress to zip…", CompressToZip, &[]).ctx(),
         cmd("file.convert_image", "Convert image…", ConvertImage, &[]).ctx(),
         cmd(
+            "file.convert_media",
+            "Convert video or audio…",
+            ConvertVideo,
+            &[],
+        )
+        .ctx(),
+        cmd(
             "library.tag",
             "Tag…",
             Library(LibCmd::TagPicker),
