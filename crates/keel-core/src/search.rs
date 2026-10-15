@@ -186,6 +186,9 @@ pub struct LibraryQuery {
     /// The first this many hits (best first) found by their text carry a snippet of it.
     #[serde(default = "snippet_page")]
     pub snippets: usize,
+    /// A pane's folder (absolute, local): only the records under it. None: everywhere.
+    #[serde(default)]
+    pub within: Option<std::path::PathBuf>,
 }
 
 fn yes() -> bool {
@@ -222,6 +225,7 @@ impl Default for LibraryQuery {
             not_content: Vec::new(),
             name: Vec::new(),
             snippets: SNIPPET_PAGE,
+            within: None,
         }
     }
 }
@@ -585,6 +589,7 @@ impl LibraryQuery {
             || self.has_media_filters()
             || !self.content.is_empty()
             || !self.not_content.is_empty()
+            || self.within.is_some()
     }
 
     fn has_media_filters(&self) -> bool {
@@ -687,12 +692,48 @@ impl LibraryQuery {
         Some((sql, args))
     }
 
+    /// [`Self::filters`] for `src`'s records, `within` included.
+    pub(crate) fn filters_in(&self, src: &Source) -> Option<(String, Vec<Value>)> {
+        let (mut sql, mut args) = self.filters()?;
+        if let Some(rel) = self.within_rel(src)? {
+            // Whole names: the folder itself or below it (never LIKE: ASCII case-insensitive).
+            let nocase = if src.nocase() { " COLLATE NOCASE" } else { "" };
+            sql.push_str(&format!(
+                " AND (r.path = ?{nocase} OR substr(r.path, 1, length(?)) = ?{nocase})"
+            ));
+            let dir = format!("{rel}/");
+            args.extend([Value::Text(rel), Value::Text(dir.clone()), Value::Text(dir)]);
+        }
+        Some((sql, args))
+    }
+
+    /// `within` as a record path of `src` (relative to its root): None when the source is
+    /// not under it and does not hold it, Some(None) when all of it is under it.
+    fn within_rel(&self, src: &Source) -> Option<Option<String>> {
+        let Some(dir) = &self.within else {
+            return Some(None);
+        };
+        let root = src.def.root.to_local_path()?;
+        if keel_search::is_under(&root, dir) {
+            return Some(None);
+        }
+        keel_search::is_under(dir, &root).then(|| {
+            let rel: Vec<_> = dir
+                .components()
+                .skip(root.components().count())
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect();
+            Some(rel.join("/"))
+        })
+    }
+
     fn wants(&self, src: &Source) -> bool {
-        self.sources.is_empty()
-            || self
-                .sources
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&src.def.label) || *s == src.id.0)
+        self.within_rel(src).is_some()
+            && (self.sources.is_empty()
+                || self
+                    .sources
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&src.def.label) || *s == src.id.0))
     }
 }
 
@@ -823,7 +864,7 @@ fn run(
     cand_args: Vec<Value>,
     also: &[String],
 ) -> Result<Vec<LibraryHit>> {
-    let Some((filters, filter_args)) = q.filters() else {
+    let Some((filters, filter_args)) = q.filters_in(src) else {
         return Ok(Vec::new());
     };
     // Placeholders in text order: name boost (select list), candidates, filters, limit.
@@ -919,7 +960,7 @@ fn search_filters(src: &Source, q: &LibraryQuery, now: i64) -> Result<Vec<Librar
             return run(src, q, now, &sql, args, &[]);
         }
     }
-    let Some((filters, mut args)) = q.filters() else {
+    let Some((filters, mut args)) = q.filters_in(src) else {
         return Ok(Vec::new());
     };
     args.push(Value::Integer(q.max as i64));
@@ -1052,7 +1093,7 @@ fn search_content(src: &Source, q: &LibraryQuery, now: i64, m: &str) -> Result<V
     first.push(Value::Integer(candidates));
     let mut hits = run(src, q, now, &cand(""), first, &[])?;
     if hits.len() < q.max && q.has_filters() {
-        let Some((filters, filter_args)) = q.filters() else {
+        let Some((filters, filter_args)) = q.filters_in(src) else {
             return Ok(Vec::new());
         };
         args.extend(filter_args);
@@ -1165,7 +1206,7 @@ fn search_text(
         // ponytail: too broad to rank within budget (about 1 us a match): the first matches
         // by record id that pass the filters (checked before the limit, so a rare filter
         // still finds its few), scored. A narrower query ranks.
-        let Some((filters, filter_args)) = q.filters() else {
+        let Some((filters, filter_args)) = q.filters_in(src) else {
             return Ok(Vec::new());
         };
         let mut args = vec![Value::Text(m)];
@@ -1308,6 +1349,7 @@ impl keel_search::Searcher for LibrarySearcher {
             lq.kind = Some(KindFilter::Folder);
         }
         lq.max = q.max as usize;
+        lq.within = q.within.clone();
         Ok(self
             .0
             .search(&lq)?

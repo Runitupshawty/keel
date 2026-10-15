@@ -1658,9 +1658,10 @@ pub struct LibSearch(pub LibraryBackend);
 
 impl Searcher for LibSearch {
     /// A pane's folder (`within`) keeps the hits under it.
-    // ponytail: filtered after the library's own cap (the search's page), so a folder deep in
-    // a big library can show fewer hits than it has; filtering in the query needs the folder
-    // in LibraryQuery per source (relative paths) and in the daemon's `search` call.
+    // ponytail: in process the folder filters in the library's query, before its page; the
+    // daemon's `search` call carries no folder, so its hits are filtered here after its page
+    // (a folder deep in a big library can show fewer hits than it has). Upgrade: send the
+    // folder in the daemon's `search` call.
     fn query(&self, q: &Query) -> anyhow::Result<Vec<Hit>> {
         let mut hits = self.search(q)?;
         if let Some(dir) = &q.within {
