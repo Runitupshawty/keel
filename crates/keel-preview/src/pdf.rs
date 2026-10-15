@@ -10,10 +10,13 @@ pub(crate) static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
 /// `thread_safe` lock belongs to whoever made the `Pdfium`, so it guards nothing between the
 /// threads sharing this one (text readers, abandoned ones included, and previews).
 pub(crate) static LOCK: Mutex<()> = Mutex::new(());
-/// The program `isolate_pdf_text` reads PDFs with (a RwLock so tests can change it).
-static CHILD: RwLock<Option<PathBuf>> = RwLock::new(None);
+/// The program `isolate_pdf_text` reads (and `merge_pdfs_cancellable` merges) PDFs with (a
+/// RwLock so tests can change it).
+pub(crate) static CHILD: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// The child's own argument for `pdf_text_child`.
 const CHILD_ARG: &str = "--pdf-text-child";
+/// The merge child's argument: `--pdf-merge-child <out> <in1> <in2>...`.
+pub(crate) const MERGE_ARG: &str = "--pdf-merge-child";
 /// How long past the text cap a child may run before it is killed. Must stay below keel_core's
 /// `ABANDON_AFTER` (5 s), so the child is killed and the reader returns before the job gives up.
 const CHILD_GRACE: Duration = Duration::from_secs(3);
@@ -143,11 +146,16 @@ pub fn isolate_pdf_text(program: PathBuf) {
 
 /// The child's side of `isolate_pdf_text`: when this process was started as
 /// `--pdf-text-child ...`, binds pdfium beside the executable, reads the PDF, writes the
-/// result to stdout and exits; otherwise returns at once.
+/// result to stdout and exits; as `--pdf-merge-child <out> <inputs>...` it merges the inputs
+/// into `out` for `merge_pdfs_cancellable` instead; otherwise returns at once.
 pub fn pdf_text_child() {
     use std::io::Write;
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(CHILD_ARG.as_ref()) {
+    let first = args.next();
+    if first.as_deref() == Some(MERGE_ARG.as_ref()) {
+        merge_child(args.map(PathBuf::from).collect());
+    }
+    if first.as_deref() != Some(CHILD_ARG.as_ref()) {
         return;
     }
     let (Some(path), Some(max_chars), Some(time_ms), Some(max_pdf_bytes)) = (
@@ -188,6 +196,32 @@ pub fn pdf_text_child() {
     let mut stdout = std::io::stdout().lock();
     let written = stdout
         .write_all(out.as_bytes())
+        .and_then(|()| stdout.flush());
+    std::process::exit(if written.is_ok() { code } else { 1 });
+}
+
+/// The merge child: `args` is `<out> <inputs>...`. Exit codes: 0 merged (the page count on
+/// stdout), 2 failed (the reason), 64 bad arguments. No watchdog: a merge may run long, and the
+/// parent kills it on cancel.
+fn merge_child(args: Vec<PathBuf>) -> ! {
+    use std::io::Write;
+    let Some((out, inputs)) = args.split_first().filter(|(_, inputs)| !inputs.is_empty()) else {
+        std::process::exit(64);
+    };
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        init(dir);
+    }
+    let (code, text) = match crate::pdf_edit::merge_pdfs(inputs, out) {
+        Ok(pages) => (0, pages.to_string()),
+        Err(why) => (2, why),
+    };
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout
+        .write_all(text.as_bytes())
         .and_then(|()| stdout.flush());
     std::process::exit(if written.is_ok() { code } else { 1 });
 }

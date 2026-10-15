@@ -78,11 +78,19 @@ fn output_name(name: &str) -> Result<String> {
         !name.contains(['/', '\\']) && name != "." && name != "..",
         "The name cannot contain / or \\: {name}"
     );
-    Ok(if name.to_ascii_lowercase().ends_with(".pdf") {
+    let name = if name.to_ascii_lowercase().ends_with(".pdf") {
         name.to_owned()
     } else {
         format!("{name}.pdf")
-    })
+    };
+    // The temp names add `.` + `.keel-partial` and `.keel-partial-` (28 bytes), and a taken
+    // name gains ` NN` (3): refuse before anything is made, so no error names a hidden file.
+    const MAX: usize = 255 - 28 - 3;
+    anyhow::ensure!(
+        name.len() <= MAX,
+        "The name is too long (at most {MAX} bytes)"
+    );
+    Ok(name)
 }
 
 /// Creates the first free `name`, `stem 2.pdf`, `stem 3.pdf`… in `dir` with `create_new`,
@@ -133,9 +141,13 @@ pub fn run(
         ..Progress::default()
     });
     let partial = dir.join(format!(".{file}.keel-partial"));
-    let result = keel_preview::merge_pdfs(src, &partial)
+    let result = keel_preview::merge_pdfs_cancellable(src, &partial, cancel)
         .map_err(anyhow::Error::msg)
-        .and_then(|_| std::fs::rename(&partial, &out).map_err(Into::into));
+        .and_then(|_| {
+            // Cancelled after the merge finished: still leave nothing behind.
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            std::fs::rename(&partial, &out).map_err(Into::into)
+        });
     if let Err(e) = result {
         let _ = std::fs::remove_file(&partial);
         let _ = std::fs::remove_file(&out);
@@ -251,6 +263,46 @@ mod tests {
         assert_eq!(
             std::fs::read(dir.path().join("Merged.pdf")).unwrap(),
             b"keep"
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_refused_before_anything_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.pdf"), dir.path().join("b.pdf"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let error = run(&[a, b], &"n".repeat(240), &quiet, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error:#}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(output_name(&"n".repeat(220)).is_ok());
+    }
+
+    #[test]
+    fn cancel_after_the_merge_leaves_no_output() {
+        if !pdfium() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.pdf"), dir.path().join("b.pdf"));
+        std::fs::copy(sample(), &a).unwrap();
+        std::fs::copy(sample(), &b).unwrap();
+        let cancel = AtomicBool::new(false);
+        let report = |p: Progress| {
+            if p.current.starts_with("Merging into") {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        assert!(run(&[a, b], "Merged", &report, &cancel).is_err());
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !left
+                .iter()
+                .any(|n| n.starts_with("Merged") || n.contains("keel-partial")),
+            "{left:?}"
         );
     }
 

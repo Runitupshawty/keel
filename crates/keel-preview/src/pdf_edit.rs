@@ -6,6 +6,8 @@ use crate::pdf::{LOCK, PDFIUM};
 use pdfium_render::prelude::*;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 fn pdfium() -> Result<&'static Pdfium, String> {
     PDFIUM
@@ -55,15 +57,20 @@ fn check_total(total: u32, add: u32) -> Result<u32, String> {
     }
 }
 
+/// The `.keel-partial-<name>` file `save` writes before renaming it to `out`.
+fn partial_of(out: &Path) -> Result<PathBuf, String> {
+    let name = out
+        .file_name()
+        .ok_or_else(|| format!("{}: not a file name", out.display()))?;
+    Ok(out.with_file_name(format!(".keel-partial-{}", name.to_string_lossy())))
+}
+
 /// Saves `doc` as `out`, never replacing a file there.
 fn save(doc: &PdfDocument, out: &Path) -> Result<(), String> {
     // shortcut: check-then-rename, so a file created at `out` in between is replaced;
     // upgrade to a no-replace rename if that ever matters.
     taken(out)?;
-    let name = out
-        .file_name()
-        .ok_or_else(|| format!("{}: not a file name", out.display()))?;
-    let partial = out.with_file_name(format!(".keel-partial-{}", name.to_string_lossy()));
+    let partial = partial_of(out)?;
     // create_new: never follow a planted link or truncate a file keel did not make.
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
@@ -116,6 +123,104 @@ pub fn merge_pdfs(inputs: &[PathBuf], out: &Path) -> Result<u32, String> {
     }
     save(&merged, out)?;
     Ok(pages)
+}
+
+/// `merge_pdfs` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+pub fn merge_pdfs_cancellable(
+    inputs: &[PathBuf],
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => merge_in_child(&program, inputs, out, cancel),
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => merge_pdfs(inputs, out),
+    }
+}
+
+/// Runs `program --pdf-merge-child out inputs...` until it exits or `cancel` is set.
+fn merge_in_child(
+    program: &Path,
+    inputs: &[PathBuf],
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(program);
+    command
+        .arg(crate::pdf::MERGE_ARG)
+        .arg(out)
+        .args(inputs)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("the PDF merger did not start: {e}"))?;
+    // Drain both pipes on threads so a full pipe never stalls the child.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buffer);
+            }
+            buffer
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let _stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            // The killed child may have left its half-written `.keel-partial-` file.
+            if let Ok(partial) = partial_of(out) {
+                let _ = std::fs::remove_file(partial);
+            }
+            return Err("operation cancelled".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("the PDF merger: {e}"));
+            }
+        }
+    };
+    let text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
+    match status.code() {
+        Some(0) => text
+            .trim()
+            .parse()
+            .map_err(|_| "the PDF merger crashed".into()),
+        Some(2) => Err(text.trim_end().to_owned()),
+        // A signal, or anything the child never says.
+        _ => Err("the PDF merger crashed".into()),
+    }
 }
 
 /// Splits `input` into one new file in `out_dir` per part of `ranges` (`"1-3,5,7-"`,
@@ -273,6 +378,56 @@ mod tests {
             assert!(partial.symlink_metadata().unwrap().is_symlink());
             assert!(!out.exists());
         }
+    }
+
+    /// A `#!/bin/sh` script standing in for the merge child.
+    #[cfg(unix)]
+    fn fake_child(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("child.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn merge_with(body: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<u32, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let child = fake_child(dir.path(), body);
+        super::merge_in_child(&child, &[sample()], &dir.path().join("out.pdf"), cancel)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_child_is_killed_on_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let result = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            merge_with("sleep 30", &cancel)
+        });
+        assert_eq!(result, Err("operation cancelled".into()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_child_error_is_reported() {
+        let cancel = Default::default();
+        let result = merge_with("echo 'x.pdf: cannot read the PDF'; exit 2", &cancel);
+        assert_eq!(result, Err("x.pdf: cannot read the PDF".into()));
+        assert_eq!(merge_with("echo 7", &cancel), Ok(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_child_crash_is_reported() {
+        let result = merge_with("kill -9 $$", &Default::default());
+        assert_eq!(result, Err("the PDF merger crashed".into()));
     }
 
     #[test]
