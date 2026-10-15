@@ -150,27 +150,45 @@ impl Library {
             .query_row("SELECT 1 FROM freeze WHERE id = ?1", [id], |_| Ok(()))
             .optional()?;
         anyhow::ensure!(known.is_some(), "{} has no freeze {id}", src.def.label);
-        let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+        let words: Vec<&str> = text.split_whitespace().collect();
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        let filters = (0..words.len())
-            .map(|i| format!("instr(lower(r.name), ?{}) > 0", i + 2))
-            .collect::<Vec<_>>()
-            .join(" AND ");
+        // SQLite's lower() folds ASCII only (bundled without ICU): other words match in Rust.
+        let (ascii, wide): (Vec<&str>, Vec<&str>) = words.into_iter().partition(|w| w.is_ascii());
+        let wide: Vec<String> = wide.into_iter().map(str::to_lowercase).collect();
+        let mut filters = String::from("r.parent IS NOT NULL");
+        for i in 0..ascii.len() {
+            filters += &format!(" AND instr(lower(r.name), ?{}) > 0", i + 2);
+        }
+        let max = max.min(10_000);
+        let limit = if wide.is_empty() {
+            format!("LIMIT {max}")
+        } else {
+            String::new()
+        };
         let mut stmt = c.prepare(&format!(
             "SELECT {} FROM {AT} r WHERE {filters}
-             ORDER BY r.kind = 1 DESC, r.name COLLATE NOCASE LIMIT ?{}",
-            crate::search::HIT_COLUMNS,
-            words.len() + 2
+             ORDER BY r.kind = 1 DESC, r.name COLLATE NOCASE {limit}",
+            crate::search::HIT_COLUMNS
         ))?;
         let mut args: Vec<rusqlite::types::Value> = vec![id.into()];
-        args.extend(words.into_iter().map(Into::into));
-        args.push((max.min(10_000) as i64).into());
+        args.extend(ascii.into_iter().map(|w| w.to_ascii_lowercase().into()));
         let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
             crate::search::hit_of(&src, r, 0.0)
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut hits = Vec::new();
+        for hit in rows {
+            if hits.len() >= max {
+                break;
+            }
+            let hit = hit?;
+            let name = hit.name.to_lowercase();
+            if wide.iter().all(|w| name.contains(w.as_str())) {
+                hits.push(hit);
+            }
+        }
+        Ok(hits)
     }
 }
 
@@ -294,5 +312,51 @@ mod tests {
         assert_eq!(found("txt", 3), ["f0.txt", "f1.txt", "f10.txt"]);
         assert!(found("  ", 100).is_empty());
         assert!(lib.search_frozen(&id, 99, "f0", 100).is_err());
+    }
+
+    /// Freeze search folds case beyond ASCII the same way for names and words.
+    #[test]
+    fn freeze_search_folds_case_beyond_ascii() {
+        let data = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().join("drive");
+        fs::create_dir_all(&root).unwrap();
+        for f in ["Ölbild.jpg", "ÖLBILD-2.jpg", "other.txt"] {
+            fs::write(root.join(f), "x").unwrap();
+        }
+        let lib = Library::open(data.path(), "f").unwrap();
+        let id = lib.add_source(folder("d", &root)).unwrap();
+        let src = lib.source(&id).unwrap();
+        crate::index::tests::walk(&src, &lib.router()).unwrap();
+        let one = lib.freeze(&id).unwrap();
+        let found = |text: &str, max: usize| {
+            let mut n = names(lib.search_frozen(&id, one.id, text, max).unwrap());
+            n.sort();
+            n
+        };
+        let both = ["ÖLBILD-2.jpg", "Ölbild.jpg"];
+        assert_eq!(found("Ölbild", 100), both);
+        assert_eq!(found("ölbild", 100), both);
+        assert_eq!(found("jpg ölbild", 100), both);
+        assert_eq!(found("OTHER", 100), ["other.txt"]);
+        assert_eq!(found("ölbild", 1).len(), 1);
+        assert!(found("ölbild", 0).is_empty());
+    }
+
+    /// The source's root record is named after the root folder but is never a hit.
+    #[test]
+    fn freeze_search_never_lists_the_source_root() {
+        let data = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().join("drive");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("drive-notes.txt"), "x").unwrap();
+        let lib = Library::open(data.path(), "f").unwrap();
+        let id = lib.add_source(folder("d", &root)).unwrap();
+        let src = lib.source(&id).unwrap();
+        crate::index::tests::walk(&src, &lib.router()).unwrap();
+        let one = lib.freeze(&id).unwrap();
+        let hits = names(lib.search_frozen(&id, one.id, "drive", 100).unwrap());
+        assert_eq!(hits, ["drive-notes.txt"]);
     }
 }
