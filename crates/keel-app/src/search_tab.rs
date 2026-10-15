@@ -675,7 +675,8 @@ pub fn bar(
             out.push(Action::SearchMore);
         }
     });
-    if tab.library_search && library {
+    // A freeze has no tags: its search matches name words only.
+    if tab.library_search && library && !frozen {
         let tags: Vec<String> = lib.tags.iter().map(|t| t.name.clone()).collect();
         let sources: Vec<String> = lib.sources.iter().map(|s| s.label.clone()).collect();
         let offer = crate::chip_row::Offer {

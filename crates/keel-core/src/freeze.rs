@@ -134,12 +134,15 @@ impl Library {
     }
 
     /// The records freeze `id` holds whose names contain every word of `text` (ignoring
-    /// case), folders first, by name, at most `max` (capped at 10 000).
+    /// case), folders first, by name, at most `max` (capped at 10 000). With `under` (a
+    /// record path relative to the source root; "" is the whole source), only that folder
+    /// and what is below it.
     pub fn search_frozen(
         &self,
         source: &SourceId,
         id: i64,
         text: &str,
+        under: Option<&str>,
         max: usize,
     ) -> Result<Vec<LibraryHit>> {
         let src = self
@@ -161,6 +164,20 @@ impl Library {
         for i in 0..ascii.len() {
             filters += &format!(" AND instr(lower(r.name), ?{}) > 0", i + 2);
         }
+        let mut args: Vec<rusqlite::types::Value> = vec![id.into()];
+        args.extend(ascii.into_iter().map(|w| w.to_ascii_lowercase().into()));
+        if let Some(rel) = under.map(|u| u.trim_matches('/')).filter(|u| !u.is_empty()) {
+            // Whole names, as `LibraryQuery::filters_in`: the folder itself or below it.
+            let nocase = if src.nocase() { " COLLATE NOCASE" } else { "" };
+            let n = args.len();
+            filters += &format!(
+                " AND (r.path = ?{}{nocase} OR substr(r.path, 1, length(?{})) = ?{}{nocase})",
+                n + 1,
+                n + 2,
+                n + 2
+            );
+            args.extend([rel.to_owned().into(), format!("{rel}/").into()]);
+        }
         let max = max.min(10_000);
         let limit = if wide.is_empty() {
             format!("LIMIT {max}")
@@ -172,8 +189,6 @@ impl Library {
              ORDER BY r.kind = 1 DESC, r.name COLLATE NOCASE {limit}",
             crate::search::HIT_COLUMNS
         ))?;
-        let mut args: Vec<rusqlite::types::Value> = vec![id.into()];
-        args.extend(ascii.into_iter().map(|w| w.to_ascii_lowercase().into()));
         let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
             crate::search::hit_of(&src, r, 0.0)
         })?;
@@ -298,8 +313,9 @@ mod tests {
         fs::rename(root.join("docs/f0.txt"), root.join("docs/g0.txt")).unwrap();
         walk();
 
-        let found =
-            |text: &str, max: usize| names(lib.search_frozen(&id, one.id, text, max).unwrap());
+        let found = |text: &str, max: usize| {
+            names(lib.search_frozen(&id, one.id, text, None, max).unwrap())
+        };
         assert_eq!(found("f0", 100), ["f0.txt"]);
         assert!(found("G0", 100).is_empty());
         let live = lib
@@ -311,7 +327,7 @@ mod tests {
         assert_eq!(found("txt", 100).len(), 20);
         assert_eq!(found("txt", 3), ["f0.txt", "f1.txt", "f10.txt"]);
         assert!(found("  ", 100).is_empty());
-        assert!(lib.search_frozen(&id, 99, "f0", 100).is_err());
+        assert!(lib.search_frozen(&id, 99, "f0", None, 100).is_err());
     }
 
     /// Freeze search folds case beyond ASCII the same way for names and words.
@@ -330,7 +346,7 @@ mod tests {
         crate::index::tests::walk(&src, &lib.router()).unwrap();
         let one = lib.freeze(&id).unwrap();
         let found = |text: &str, max: usize| {
-            let mut n = names(lib.search_frozen(&id, one.id, text, max).unwrap());
+            let mut n = names(lib.search_frozen(&id, one.id, text, None, max).unwrap());
             n.sort();
             n
         };
@@ -356,7 +372,53 @@ mod tests {
         let src = lib.source(&id).unwrap();
         crate::index::tests::walk(&src, &lib.router()).unwrap();
         let one = lib.freeze(&id).unwrap();
-        let hits = names(lib.search_frozen(&id, one.id, "drive", 100).unwrap());
+        let hits = names(lib.search_frozen(&id, one.id, "drive", None, 100).unwrap());
         assert_eq!(hits, ["drive-notes.txt"]);
+    }
+
+    /// A folder keeps the hits to what is under it before `max` caps them.
+    #[test]
+    fn search_frozen_keeps_to_the_folder_before_the_limit() {
+        let data = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().join("drive");
+        fs::create_dir_all(root.join("a")).unwrap();
+        for f in [
+            "0-song.mp3",
+            "1-song.mp3",
+            "2-song.mp3",
+            "a/x-song.mp3",
+            "a/y-song.mp3",
+        ] {
+            fs::write(root.join(f), "x").unwrap();
+        }
+        let lib = Library::open(data.path(), "f").unwrap();
+        let id = lib.add_source(folder("d", &root)).unwrap();
+        let src = lib.source(&id).unwrap();
+        crate::index::tests::walk(&src, &lib.router()).unwrap();
+        let one = lib.freeze(&id).unwrap();
+        let found = |under, max| names(lib.search_frozen(&id, one.id, "song", under, max).unwrap());
+        assert_eq!(found(Some("a"), 2), ["x-song.mp3", "y-song.mp3"]);
+        assert_eq!(found(Some(""), 2), ["0-song.mp3", "1-song.mp3"]);
+        assert_eq!(found(None, 100).len(), 5);
+    }
+
+    /// The folder is a whole name: `a` is not `ab`.
+    #[test]
+    fn search_frozen_folder_is_whole_names() {
+        let data = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let root = files.path().join("drive");
+        fs::create_dir_all(root.join("ab")).unwrap();
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("ab/x.txt"), "x").unwrap();
+        let lib = Library::open(data.path(), "f").unwrap();
+        let id = lib.add_source(folder("d", &root)).unwrap();
+        let src = lib.source(&id).unwrap();
+        crate::index::tests::walk(&src, &lib.router()).unwrap();
+        let one = lib.freeze(&id).unwrap();
+        let found = |under| names(lib.search_frozen(&id, one.id, "x", under, 100).unwrap());
+        assert!(found(Some("a")).is_empty());
+        assert_eq!(found(Some("ab")), ["x.txt"]);
     }
 }

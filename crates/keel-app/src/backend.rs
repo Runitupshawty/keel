@@ -577,13 +577,15 @@ impl LibraryBackend {
         }
     }
 
-    /// The records freeze `freeze` of `source` holds whose names contain every word of
-    /// `text`, on `library://<source>@<freeze>/<rel>` paths (the daemon's `freezes.search`).
+    /// The records freeze `freeze` of `source` holds under folder `under` ("" for the
+    /// source root) whose names contain every word of `text`, on
+    /// `library://<source>@<freeze>/<rel>` paths (the daemon's `freezes.search`).
     pub fn search_frozen(
         &self,
         source: &SourceId,
         freeze: i64,
         text: &str,
+        under: &str,
         max: usize,
     ) -> Result<Vec<keel_search::Hit>> {
         let auth = keel_vfs::library::frozen(&source.0, freeze);
@@ -599,7 +601,8 @@ impl LibraryBackend {
                 let src = lib
                     .source(source)
                     .context("this source is no longer in the library")?;
-                let hits = lib.search_frozen(source, freeze, text, max)?;
+                let within = Some(under).filter(|s| !s.is_empty());
+                let hits = lib.search_frozen(source, freeze, text, within, max)?;
                 Ok(hits
                     .into_iter()
                     .map(|h| {
@@ -610,7 +613,12 @@ impl LibraryBackend {
                     .collect())
             }
             LibraryBackend::Daemon(r) => {
-                let params = json!({"id": source.0, "freeze": freeze, "query": text, "max": max});
+                let mut params =
+                    json!({"id": source.0, "freeze": freeze, "query": text, "max": max});
+                // Only when set: an older daemon refuses unknown fields but searches the root.
+                if !under.is_empty() {
+                    params["within"] = under.into();
+                }
                 let hits: Vec<api::EntryInfo> = r.call("freezes.search", params)?;
                 Ok(hits
                     .into_iter()

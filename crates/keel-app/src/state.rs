@@ -1226,8 +1226,10 @@ impl AppState {
         let replaces = std::mem::replace(req, self.next_req);
         // Task 76: the tab's filter and match toggles; a filter alone also searches.
         use crate::search_filters::Target;
+        // A freeze matches name words only: filters keep hits by extension instead.
         let target = match &searcher {
-            _ if tab.library_search || scope.is_some() => Target::Library,
+            _ if scope.is_some() => Target::Plain,
+            _ if tab.library_search => Target::Library,
             Some(s) => Target::system(s.name()),
             None => Target::Plain,
         };
@@ -1242,6 +1244,11 @@ impl AppState {
             tab.set_listing(Listing::new(Vec::new()));
             tab.loading = false;
             tab.highlight = None;
+            if scope.is_some() {
+                // A freeze is searched by name words: a filter alone has none.
+                tab.error = (!tab.search_filter.is_empty())
+                    .then(|| "Type part of a name to search this freeze".into());
+            }
             return;
         }
         tab.loading = true;

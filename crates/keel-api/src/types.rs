@@ -1095,6 +1095,9 @@ pub struct FreezeSearchParams {
     /// At most this many entries (default 1000, at most 10000).
     #[serde(default)]
     pub max: Option<usize>,
+    /// A folder in the freeze, relative to the source root: only it and what is below it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
