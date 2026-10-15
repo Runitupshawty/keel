@@ -398,3 +398,51 @@ fn filters_check_compiles_the_regex() {
     };
     assert!(bad.check().is_err());
 }
+
+#[cfg(unix)]
+fn mode(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_keeps_an_existing_files_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("out.csv");
+    fs::write(&p, "old").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    export::atomic_write(&p, |w| Ok(w.write_all(b"new")?)).unwrap();
+    assert_eq!(fs::read_to_string(&p).unwrap(), "new");
+    assert_eq!(mode(&p), 0o644);
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_new_file_is_not_owner_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The umask cannot be read without changing it, so compare with a file made the
+    // plain way under the same umask.
+    let plain = tmp.path().join("plain");
+    fs::write(&plain, "").unwrap();
+    let p = tmp.path().join("new.json");
+    export::atomic_write(&p, |w| Ok(w.write_all(b"{}")?)).unwrap();
+    assert_eq!(mode(&p), mode(&plain));
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_writes_through_a_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target.csv");
+    let link = tmp.path().join("link.csv");
+    fs::write(&target, "old").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    export::atomic_write(&link, |w| Ok(w.write_all(b"new")?)).unwrap();
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+}
