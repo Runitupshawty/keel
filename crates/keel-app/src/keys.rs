@@ -248,6 +248,8 @@ pub enum Action {
     ConvertMedia {
         src: Vec<PathBuf>,
         format: crate::video_convert::Format,
+        /// MP4 height cap (never upscaled); `None` keeps the original size.
+        max_height: Option<u32>,
     },
     MergePdfs,
     /// The Merge PDFs dialog's answer: `src` in page order, `name` the new file's name.

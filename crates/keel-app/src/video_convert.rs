@@ -56,19 +56,32 @@ pub fn supported(path: &VPath) -> bool {
 }
 
 /// The ffmpeg command line; `-y` writes over `output`, which `reserve_output` created empty.
-pub fn args(ffmpeg_has_x264: bool, format: Format, input: &Path, output: &Path) -> Vec<OsString> {
+/// `max_height` caps an MP4's height (keeping its shape); audio formats ignore it.
+pub fn args(
+    ffmpeg_has_x264: bool,
+    format: Format,
+    max_height: Option<u32>,
+    input: &Path,
+    output: &Path,
+) -> Vec<OsString> {
     let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]
         .map(OsString::from)
         .into();
     a.push(input.into());
+    if format == Format::Mp4 {
+        // Even sizes for yuv420p; -2 keeps the aspect with an even width, min() never upscales.
+        a.push("-vf".into());
+        a.push(match max_height {
+            None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+            Some(h) => format!("scale=-2:'min({h},trunc(ih/2)*2)'").into(),
+        });
+    }
     let rest: &[&str] = match format {
         Format::Mp4 if ffmpeg_has_x264 => &[
             "-map",
             "0:v:0?",
             "-map",
             "0:a:0?",
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v",
             "libx264",
             "-preset",
@@ -89,8 +102,6 @@ pub fn args(ffmpeg_has_x264: bool, format: Format, input: &Path, output: &Path) 
             "0:v:0?",
             "-map",
             "0:a:0?",
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v",
             "mpeg4",
             "-q:v",
@@ -158,6 +169,7 @@ fn duration(input: &Path) -> Option<f64> {
 pub struct ConvertDialog {
     src: Vec<PathBuf>,
     format: Format,
+    max_height: Option<u32>,
     /// Checked once when the dialog opens; true when ffmpeg is missing (run() reports that).
     mp3: bool,
 }
@@ -167,6 +179,7 @@ impl ConvertDialog {
         Self {
             src,
             format: Format::Mp4,
+            max_height: None,
             mp3: keel_core::find_tool("ffmpeg").is_none_or(|f| can_make(&f, Format::Mp3)),
         }
     }
@@ -187,6 +200,18 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             d.format = f;
         }
     }
+    if d.format == Format::Mp4 {
+        let size = |h: Option<u32>| h.map_or("Original size".into(), |h| format!("{h}p"));
+        egui::ComboBox::from_label("Size")
+            .selected_text(size(d.max_height))
+            .show_ui(ui, |ui| {
+                for h in [None, Some(1080), Some(720), Some(480)] {
+                    ui.selectable_value(&mut d.max_height, h, size(h));
+                }
+            })
+            .response
+            .on_hover_text("Smaller sizes make smaller files. Videos are never made larger.");
+    }
     ui.weak("Uses ffmpeg. Existing files are kept. Audio formats keep only the first audio track.");
     let mut out = None;
     ui.horizontal(|ui| {
@@ -196,6 +221,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             out = Some(Action::ConvertMedia {
                 src: d.src.clone(),
                 format: d.format,
+                max_height: d.max_height,
             });
         }
         *cancel |= ui.button("Cancel").clicked();
@@ -206,6 +232,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
 pub fn run(
     src: &[PathBuf],
     format: Format,
+    max_height: Option<u32>,
     report: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<()> {
@@ -245,13 +272,18 @@ pub fn run(
         let result = if cancelled() {
             Err(anyhow::anyhow!("operation cancelled"))
         } else {
-            convert(&ffmpeg, &args(x264, format, path, &output), cancel, |us| {
-                if let Some(total) = total {
-                    let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
-                    progress.current = format!("Converting {name} ({percent:.0}%)");
-                    report(progress.clone());
-                }
-            })
+            convert(
+                &ffmpeg,
+                &args(x264, format, max_height, path, &output),
+                cancel,
+                |us| {
+                    if let Some(total) = total {
+                        let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
+                        progress.current = format!("Converting {name} ({percent:.0}%)");
+                        report(progress.clone());
+                    }
+                },
+            )
         };
         if let Err(e) = result {
             let _ = std::fs::remove_file(&output);
@@ -385,9 +417,9 @@ mod tests {
     #[test]
     fn arguments_never_overwrite_and_pick_codecs() {
         let (i, o) = (Path::new("in.mkv"), Path::new("out.mp4"));
-        let x264 = strings(args(true, Format::Mp4, i, o));
-        let mpeg4 = strings(args(false, Format::Mp4, i, o));
-        let m4a = strings(args(true, Format::M4a, i, Path::new("out.m4a")));
+        let x264 = strings(args(true, Format::Mp4, None, i, o));
+        let mpeg4 = strings(args(false, Format::Mp4, None, i, o));
+        let m4a = strings(args(true, Format::M4a, None, i, Path::new("out.m4a")));
         for a in [&x264, &mpeg4, &m4a] {
             assert_eq!(
                 a[..7],
@@ -415,8 +447,8 @@ mod tests {
         assert!(mpeg4.windows(2).any(|w| w == even));
         assert!(!m4a.contains(&"-vf".into()));
         assert_eq!(m4a.last().unwrap(), "out.m4a");
-        let mp3 = strings(args(true, Format::Mp3, i, Path::new("out.mp3")));
-        let flac = strings(args(true, Format::Flac, i, Path::new("out.flac")));
+        let mp3 = strings(args(true, Format::Mp3, None, i, Path::new("out.mp3")));
+        let flac = strings(args(true, Format::Flac, None, i, Path::new("out.flac")));
         assert!(mp3.windows(2).any(|w| w == ["-c:a", "libmp3lame"]));
         assert!(flac.windows(2).any(|w| w == ["-c:a", "flac"]));
         for a in [&mp3, &flac] {
@@ -425,6 +457,67 @@ mod tests {
         }
         assert_eq!(mp3.last().unwrap(), "out.mp3");
         assert_eq!(flac.last().unwrap(), "out.flac");
+    }
+
+    #[test]
+    fn mp4_size_choice_scales_down_only() {
+        let (i, o) = (Path::new("in.mkv"), Path::new("out.mp4"));
+        let vf = |a: Vec<OsString>| {
+            let a = strings(a);
+            a.iter().position(|s| s == "-vf").map(|n| a[n + 1].clone())
+        };
+        let capped = "scale=-2:'min(720,trunc(ih/2)*2)'";
+        assert_eq!(
+            vf(args(true, Format::Mp4, Some(720), i, o)).unwrap(),
+            capped
+        );
+        assert_eq!(
+            vf(args(false, Format::Mp4, Some(480), i, o)).unwrap(),
+            "scale=-2:'min(480,trunc(ih/2)*2)'"
+        );
+        assert_eq!(
+            vf(args(true, Format::Mp4, None, i, o)).unwrap(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        );
+        assert_eq!(vf(args(true, Format::Mp3, Some(720), i, o)), None);
+    }
+
+    #[test]
+    fn converting_to_720p_makes_a_720p_file() {
+        let (Some(ffmpeg), Some(ffprobe)) = (
+            keel_core::find_tool("ffmpeg"),
+            keel_core::find_tool("ffprobe"),
+        ) else {
+            eprintln!("skipped: ffmpeg or ffprobe is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (size, expected) in [("1920x1080", "1280,720"), ("640x360", "640,360")] {
+            let src = dir.path().join(format!("{size}.mkv"));
+            let status = Command::new(&ffmpeg)
+                .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc=size={size}:rate=10"))
+                .args(["-t", "1", "-c:v", "mpeg4"])
+                .arg(&src)
+                .status()
+                .unwrap();
+            assert!(status.success(), "ffmpeg could not make the test clip");
+            run(
+                std::slice::from_ref(&src),
+                Format::Mp4,
+                Some(720),
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let out = Command::new(&ffprobe)
+                .args(["-v", "error", "-show_entries", "stream=width,height"])
+                .args(["-of", "csv=p=0"])
+                .arg(src.with_extension("mp4"))
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        }
     }
 
     #[test]
@@ -479,6 +572,7 @@ mod tests {
             run(
                 std::slice::from_ref(&clip),
                 format,
+                None,
                 &|p| reports.borrow_mut().push(p),
                 &AtomicBool::new(false),
             )
@@ -508,6 +602,7 @@ mod tests {
             run(
                 std::slice::from_ref(&clip),
                 format,
+                None,
                 &|_| {},
                 &AtomicBool::new(false),
             )
@@ -530,6 +625,7 @@ mod tests {
         assert!(run(
             std::slice::from_ref(&clip),
             Format::Mp4,
+            None,
             &|_| {},
             &AtomicBool::new(true)
         )
@@ -540,6 +636,7 @@ mod tests {
         let error = run(
             std::slice::from_ref(&clip),
             Format::M4a,
+            None,
             &|_| cancel.store(true, Ordering::Relaxed),
             &cancel,
         )
@@ -551,6 +648,7 @@ mod tests {
         run(
             std::slice::from_ref(&clip),
             Format::M4a,
+            None,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -574,6 +672,7 @@ mod tests {
         run(
             std::slice::from_ref(&clip),
             Format::Mp4,
+            None,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -601,7 +700,13 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let input = fifo.clone();
         std::thread::spawn(move || {
-            let r = run(&[input], Format::M4a, &|_| {}, &AtomicBool::new(false));
+            let r = run(
+                &[input],
+                Format::M4a,
+                None,
+                &|_| {},
+                &AtomicBool::new(false),
+            );
             let _ = tx.send(r.is_err());
         });
         let failed = rx

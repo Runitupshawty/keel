@@ -528,12 +528,15 @@ impl Jobs {
         &mut self,
         src: Vec<PathBuf>,
         format: crate::video_convert::Format,
+        max_height: Option<u32>,
         tx: Sender<Msg>,
     ) -> u64 {
         self.spawn(
             format!("Converting {}", items(src.len())),
             tx,
-            move |report, cancel| crate::video_convert::run(&src, format, report, cancel),
+            move |report, cancel| {
+                crate::video_convert::run(&src, format, max_height, report, cancel)
+            },
         )
     }
 
