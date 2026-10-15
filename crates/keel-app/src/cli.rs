@@ -125,7 +125,7 @@ pub enum Command {
             required_unless_present_any = ["scan", "all_drives", "load"],
             conflicts_with_all = [
                 "scan", "all_drives", "load", "save", "save_to", "save_types_to",
-                "save_largest_to", "report",
+                "save_largest_to", "save_duplicates_to", "save_permissions_to", "report",
             ]
         )]
         path: Option<String>,
@@ -278,6 +278,13 @@ pub struct DuArgs {
     /// Export the largest files (--top, default 100) to FILE.csv or FILE.json.
     #[arg(long, value_name = "FILE")]
     pub save_largest_to: Option<PathBuf>,
+    /// Export the duplicate files (one row per file, with its group, status, hash
+    /// algorithm and digest) to FILE.csv or FILE.json.
+    #[arg(long, value_name = "FILE")]
+    pub save_duplicates_to: Option<PathBuf>,
+    /// Export each file's and folder's owner and permissions to FILE.csv.
+    #[arg(long, value_name = "FILE.csv")]
+    pub save_permissions_to: Option<PathBuf>,
     /// Write an HTML report (totals, top folders, file types, largest files, a chart).
     #[arg(long, value_name = "FILE.html")]
     pub report: Option<PathBuf>,
@@ -1103,6 +1110,27 @@ mod tests {
             "folder sizes: no report"
         );
         assert!(parse(&["du", "x", "--save-to", "t.csv"]).is_err());
+    }
+
+    #[test]
+    fn du_parses_duplicate_and_permission_exports() {
+        let a = du(&[
+            "--scan",
+            "C:/data",
+            "--save-duplicates-to",
+            "d.json",
+            "--save-permissions-to",
+            "p.csv",
+        ])
+        .unwrap();
+        assert_eq!(a.save_duplicates_to, Some("d.json".into()));
+        assert_eq!(a.save_permissions_to, Some("p.csv".into()));
+        assert!(du(&["--load", "s.json", "--save-duplicates-to", "d.csv"]).is_ok());
+        // Folder sizes from the index export nothing.
+        assert!(parse(&["du", "x", "--save-duplicates-to", "d.csv"]).is_err());
+        assert!(parse(&["du", "x", "--save-permissions-to", "p.csv"]).is_err());
+        // A .json permissions file and one file for two outputs are usage errors when
+        // the scan starts (exit 2): tests/cli.rs du_exports_duplicates_and_permissions.
     }
 
     #[test]

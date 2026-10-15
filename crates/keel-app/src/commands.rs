@@ -647,6 +647,17 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
     for (_, path, _) in &exports {
         export::Format::from_path(path).map_err(|e| usage(format!("{e:#}")))?;
     }
+    let duplicates_format = (a.save_duplicates_to.as_ref())
+        .map(|p| export::Format::from_path(p).map_err(|e| usage(format!("{e:#}"))))
+        .transpose()?;
+    if let Some(p) = &a.save_permissions_to {
+        if export::Format::from_path(p).ok() != Some(export::Format::Csv) {
+            return Err(usage(format!(
+                "{}: permissions are exported as CSV",
+                p.display()
+            )));
+        }
+    }
     if let Some(r) = &a.report {
         let html = (r.extension().and_then(|e| e.to_str()))
             .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
@@ -660,6 +671,8 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
     let mut targets: Vec<String> = (exports.iter().map(|e| e.1))
         .chain(&a.report)
         .chain(&a.save)
+        .chain(&a.save_duplicates_to)
+        .chain(&a.save_permissions_to)
         .map(|p| {
             let p = std::path::absolute(p).unwrap_or_else(|_| p.clone());
             let p = p.to_string_lossy().into_owned();
@@ -712,6 +725,40 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
     };
     for &(list, path, what) in &exports {
         results.push((what, path, export::save(&tree, list, options, path)));
+    }
+    let bom = |w: &mut dyn std::io::Write| -> std::io::Result<()> {
+        if a.bom {
+            w.write_all("\u{feff}".as_bytes())?;
+        }
+        Ok(())
+    };
+    if let (Some(path), Some(format)) = (&a.save_duplicates_to, duplicates_format) {
+        use du::duplicates;
+        let found = duplicates::find(
+            &tree,
+            &duplicates::Options::default(),
+            &duplicates::HashCache::new(),
+            &du::ScanHandle::new(),
+        );
+        let saved = export::atomic_write(path, |w| {
+            match format {
+                export::Format::Csv => {
+                    bom(w)?;
+                    duplicates::write_csv(&found, w)?;
+                }
+                export::Format::Json => duplicates::write_json(&found, w)?,
+            }
+            Ok(())
+        });
+        results.push(("duplicates", path, saved));
+    }
+    if let Some(path) = &a.save_permissions_to {
+        let found = du::permissions::scan(&tree, true, &du::ScanHandle::new());
+        let saved = export::atomic_write(path, |w| {
+            bom(w)?;
+            Ok(du::permissions::write_csv(&found, w)?)
+        });
+        results.push(("permissions", path, saved));
     }
     let mut mail = None;
     if let Some(file) = &a.report {
