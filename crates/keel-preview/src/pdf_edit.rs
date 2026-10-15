@@ -33,6 +33,28 @@ fn taken(path: &Path) -> Result<(), String> {
     }
 }
 
+/// The page count, read raw: pdfium-render's `pages().len()` is a u16 that wraps past
+/// 65535.
+fn page_count(doc: &PdfDocument, path: &Path) -> Result<u32, String> {
+    let bindings = doc.bindings();
+    let n = bindings.FPDF_GetPageCount(bindings.get_handle_from_document(doc));
+    match u32::try_from(n) {
+        Ok(n) if n <= u32::from(u16::MAX) => Ok(n),
+        _ => Err(format!(
+            "{}: too many pages ({n}; the PDF tools stop at 65535)",
+            path.display()
+        )),
+    }
+}
+
+/// `total + add` pages, refused past pdfium-render's u16 page indexes.
+fn check_total(total: u32, add: u32) -> Result<u32, String> {
+    match total.checked_add(add) {
+        Some(sum) if sum <= u32::from(u16::MAX) => Ok(sum),
+        _ => Err("the merged PDF would pass 65535 pages".into()),
+    }
+}
+
 /// Saves `doc` as `out`, never replacing a file there.
 fn save(doc: &PdfDocument, out: &Path) -> Result<(), String> {
     // shortcut: check-then-rename, so a file created at `out` in between is replaced;
@@ -42,10 +64,28 @@ fn save(doc: &PdfDocument, out: &Path) -> Result<(), String> {
         .file_name()
         .ok_or_else(|| format!("{}: not a file name", out.display()))?;
     let partial = out.with_file_name(format!(".keel-partial-{}", name.to_string_lossy()));
+    // create_new: never follow a planted link or truncate a file keel did not make.
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "{} already exists (left from an earlier run?)",
+                partial.display()
+            ));
+        }
+        Err(error) => return Err(format!("{}: {error}", partial.display())),
+    };
     let result = doc
-        .save_to_file(&partial)
+        .save_to_writer(&mut file)
         .map_err(|error| error.to_string())
-        .and_then(|()| std::fs::rename(&partial, out).map_err(|error| error.to_string()));
+        .and_then(|()| file.sync_all().map_err(|error| error.to_string()));
+    drop(file);
+    let result =
+        result.and_then(|()| std::fs::rename(&partial, out).map_err(|error| error.to_string()));
     result.map_err(|error| {
         let _ = std::fs::remove_file(&partial);
         format!("{}: {error}", out.display())
@@ -61,17 +101,19 @@ pub fn merge_pdfs(inputs: &[PathBuf], out: &Path) -> Result<u32, String> {
     let pdfium = pdfium()?;
     let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut merged = pdfium.create_new_pdf().map_err(|error| error.to_string())?;
+    let mut pages = 0;
     for input in inputs {
         let doc = open(pdfium, input)?;
-        if doc.pages().is_empty() {
+        let count = page_count(&doc, input)?;
+        if count == 0 {
             continue;
         }
+        pages = check_total(pages, count)?;
         merged
             .pages_mut()
             .append(&doc)
             .map_err(|error| format!("{}: cannot copy its pages ({error})", input.display()))?;
     }
-    let pages = u32::from(merged.pages().len());
     save(&merged, out)?;
     Ok(pages)
 }
@@ -88,7 +130,7 @@ pub fn split_pdf(
     let pdfium = pdfium()?;
     let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let doc = open(pdfium, input)?;
-    let pages = u32::from(doc.pages().len());
+    let pages = page_count(&doc, input)?;
     if pages == 0 {
         return Err(format!("{} has no pages", input.display()));
     }
@@ -124,7 +166,7 @@ pub fn split_pdf(
         let mut part = pdfium
             .create_new_pdf()
             .map_err(|error| wrote(error.to_string()))?;
-        // parse_ranges keeps every page within pdfium's u16 page count.
+        // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
         let pages = (*range.start() - 1) as PdfPageIndex..=(*range.end() - 1) as PdfPageIndex;
         part.pages_mut()
             .copy_page_range_from_document(&doc, pages, 0)
@@ -170,7 +212,68 @@ pub fn parse_ranges(spec: &str, pages: u32) -> Result<Vec<RangeInclusive<u32>>, 
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ranges;
+    use super::{check_total, merge_pdfs, parse_ranges};
+    use std::path::{Path, PathBuf};
+
+    /// pdfium bound from target/deps, or false (the test is skipped).
+    fn ready() -> bool {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/deps");
+        if !pdfium_render::prelude::Pdfium::pdfium_platform_library_name_at_path(&dir).exists() {
+            eprintln!("skipped: no pdfium in target/deps (run scripts/fetch-deps)");
+            return false;
+        }
+        crate::pdf::init(&dir);
+        true
+    }
+
+    fn sample() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdf")
+    }
+
+    #[test]
+    fn check_total_stops_at_65535_pages() {
+        assert_eq!(check_total(65_534, 1), Ok(65_535));
+        assert!(check_total(65_535, 1).is_err());
+        assert!(check_total(u32::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn merge_counts_pages_from_pdfium_not_the_u16_len() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let one = merge_pdfs(&[sample()], &dir.path().join("one.pdf")).unwrap();
+        let two = merge_pdfs(&[sample(), sample()], &dir.path().join("two.pdf")).unwrap();
+        assert!(one > 0);
+        assert_eq!(two, 2 * one);
+    }
+
+    #[test]
+    fn a_planted_partial_file_is_not_overwritten_or_removed() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join(".keel-partial-out.pdf");
+        let out = dir.path().join("out.pdf");
+        std::fs::write(&partial, b"keep").unwrap();
+        assert!(merge_pdfs(&[sample()], &out).is_err());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"keep");
+        assert!(!out.exists());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target");
+            std::fs::write(&target, b"target").unwrap();
+            std::fs::remove_file(&partial).unwrap();
+            std::os::unix::fs::symlink(&target, &partial).unwrap();
+            assert!(merge_pdfs(&[sample()], &out).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"target");
+            assert!(partial.symlink_metadata().unwrap().is_symlink());
+            assert!(!out.exists());
+        }
+    }
 
     #[test]
     fn parse_ranges_reads_lists_and_open_ends() {
