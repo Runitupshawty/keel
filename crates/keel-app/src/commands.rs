@@ -671,15 +671,7 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
         .chain(&a.save)
         .chain(&a.save_duplicates_to)
         .chain(&a.save_permissions_to)
-        .map(|p| {
-            let p = std::path::absolute(p).unwrap_or_else(|_| p.clone());
-            let p = p.to_string_lossy().into_owned();
-            if cfg!(windows) {
-                p.to_lowercase()
-            } else {
-                p
-            }
-        })
+        .map(|p| output_key(p))
         .collect();
     let outputs = targets.len();
     targets.sort();
@@ -731,6 +723,8 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
         Ok(())
     };
     let mut duplicates_summary = None;
+    // Written, but incomplete: printed always, exit PARTIAL under --strict.
+    let mut warnings: Vec<String> = Vec::new();
     if let (Some(path), Some(format)) = (&a.save_duplicates_to, duplicates_format) {
         use du::duplicates;
         let found = duplicates::find(
@@ -753,7 +747,17 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
             duplicates_summary = Some(json!({
                 "groups": found.groups.len(),
                 "reclaimable": found.reclaimable(),
+                "skipped": found.skipped.len(),
             }));
+        }
+        if let Some(first) = found.skipped.first() {
+            warnings.push(format!(
+                "{}: {} files could not be checked for duplicates (first: {}: {})",
+                path.display(),
+                found.skipped.len(),
+                first.path.display(),
+                first.reason
+            ));
         }
         results.push(("duplicates", path, saved));
     }
@@ -826,6 +830,12 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
         }
         return Ok(FAILED);
     }
+    for w in &warnings {
+        eprintln!("keel: {w}");
+    }
+    if a.strict && !warnings.is_empty() {
+        return Ok(PARTIAL);
+    }
     if a.strict && (!tree.info.complete || tree.info.unreadable > 0) {
         eprintln!(
             "keel: the scan is partial ({} folders could not be read{})",
@@ -839,6 +849,27 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
         return Ok(PARTIAL);
     }
     Ok(OK)
+}
+
+/// The file an output path names, for spotting two outputs that are one file: `..`
+/// resolved through the real parent folder, and case folded where disks usually ignore it.
+fn output_key(p: &std::path::Path) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let key = match (abs.parent(), abs.file_name()) {
+        (Some(dir), Some(name)) => dir
+            .canonicalize()
+            .unwrap_or_else(|_| dir.to_path_buf())
+            .join(name),
+        _ => abs,
+    };
+    let key = key.to_string_lossy().into_owned();
+    // shortcut: assumes the default case-blind disks on Windows and macOS; a case-sensitive
+    // APFS volume gets a false "same file" refusal, upgrade by probing the folder if it bites.
+    if cfg!(any(windows, target_os = "macos")) {
+        key.to_lowercase()
+    } else {
+        key
+    }
 }
 
 fn print_du_scan(s: &keel_vfs::du::Summary, out: &mut Out) {
@@ -2004,5 +2035,22 @@ mod etp_tests {
         assert_eq!((t.authority.as_deref(), t.tls), (Some("nas"), true));
         let (_d, c) = cfg("[search]\netp = \"h\"\netp_remote = \"missing\"\n");
         assert!(etp_target(&c, "", false, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod du_tests {
+    use super::output_key;
+
+    #[test]
+    fn output_key_folds_case_and_dot_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let key = |p: &str| output_key(&dir.path().join(p));
+        assert_eq!(key("x.csv"), key("sub/../x.csv"));
+        assert_ne!(key("x.csv"), key("sub/x.csv"));
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(key("x.csv"), key("X.CSV"));
+        }
     }
 }
