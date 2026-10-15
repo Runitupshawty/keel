@@ -233,6 +233,10 @@ pub enum Command {
     /// restore it to another drive (reading a drive needs administrator rights).
     #[command(subcommand)]
     Recover(RecoverCmd),
+    /// Merge and split PDFs (pages copied whole; an existing file is never replaced).
+    /// Exit codes: 0 ok, 1 failed, 2 usage.
+    #[command(subcommand)]
+    Pdf(PdfCmd),
     /// MCP server over stdio (for Claude Code, Codex and other MCP clients). `execute`
     /// asks the user to confirm each plan through the client (MCP elicitation).
     Mcp {
@@ -504,6 +508,30 @@ pub enum RecoverCmd {
         /// The list `keel recover scan --save` wrote (default: the last scan's).
         #[arg(long, value_name = "FILE")]
         from: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum PdfCmd {
+    /// Write the pages of two or more PDFs, in order, to a new PDF.
+    Merge {
+        /// The PDFs to merge, in order.
+        #[arg(required = true, num_args = 2..)]
+        inputs: Vec<PathBuf>,
+        /// The new PDF.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
+    /// Split a PDF into new files in a folder: one per range of --pages, else one per page
+    /// (`<name> - pages 1-3.pdf`, `<name> - page 5.pdf`).
+    Split {
+        input: PathBuf,
+        /// Page ranges, 1-based, each one a file: `1-3,5,7-` (7- runs to the last page).
+        #[arg(long, value_name = "SPEC")]
+        pages: Option<String>,
+        /// The folder the files are written to.
+        #[arg(short, long, value_name = "DIR")]
+        output: PathBuf,
     },
 }
 
@@ -2052,5 +2080,37 @@ mod tests {
         let dir = Path::new("/x y");
         assert_eq!(scoped_query(dir, "a b"), "in:\"/x y\" a b");
         assert_eq!(scoped_query(dir, "in:/other a"), "in:/other a");
+    }
+
+    #[test]
+    fn pdf_parses_merge_and_split() {
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&["pdf", "merge", "a.pdf", "b.pdf", "c.pdf", "-o", "all.pdf"]),
+            Command::Pdf(PdfCmd::Merge {
+                inputs: vec!["a.pdf".into(), "b.pdf".into(), "c.pdf".into()],
+                output: "all.pdf".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["pdf", "split", "a.pdf", "--pages", "1-3,5,7-", "--output", "out"]),
+            Command::Pdf(PdfCmd::Split {
+                input: "a.pdf".into(),
+                pages: Some("1-3,5,7-".into()),
+                output: "out".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["pdf", "split", "a.pdf", "-o", "out"]),
+            Command::Pdf(PdfCmd::Split {
+                input: "a.pdf".into(),
+                pages: None,
+                output: "out".into()
+            })
+        );
+        // Usage errors: one input to merge, no output.
+        assert!(parse(&["pdf", "merge", "a.pdf", "-o", "all.pdf"]).is_err());
+        assert!(parse(&["pdf", "merge", "a.pdf", "b.pdf"]).is_err());
+        assert!(parse(&["pdf", "split", "a.pdf"]).is_err());
     }
 }

@@ -5,11 +5,11 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
-static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
+pub(crate) static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
 /// Held for every use of `PDFIUM`: pdfium is not thread-safe, and pdfium-render's own
 /// `thread_safe` lock belongs to whoever made the `Pdfium`, so it guards nothing between the
 /// threads sharing this one (text readers, abandoned ones included, and previews).
-static LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static LOCK: Mutex<()> = Mutex::new(());
 /// The program `isolate_pdf_text` reads PDFs with (a RwLock so tests can change it).
 static CHILD: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// The child's own argument for `pdf_text_child`.

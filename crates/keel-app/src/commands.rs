@@ -5,8 +5,8 @@
 //! command line is the confirmation), except `keel plan`, whose plan `keel execute` runs.
 
 use crate::cli::{
-    Command, Conflict, DaemonCmd, DuArgs, LibraryCmd, LinkKind, OrganizeBy, PlanCmd, SourcesCmd,
-    TagCmd,
+    Command, Conflict, DaemonCmd, DuArgs, LibraryCmd, LinkKind, OrganizeBy, PdfCmd, PlanCmd,
+    SourcesCmd, TagCmd,
 };
 use keel_api::client::Client;
 use keel_api::config::HostConfig;
@@ -207,6 +207,9 @@ pub fn run(cmd: Command, profile: &str, json: bool) -> i32 {
     // Recovery reads volumes, not the library.
     let cmd = match cmd {
         Command::Recover(r) => return crate::recover_cli::run(r, json),
+        // PDFs are read in this process (pdfium was bound by main): a pdfium crash on a
+        // document ends only this command.
+        Command::Pdf(p) => return pdf(p),
         cmd => cmd,
     };
     let cfg = match HostConfig::load(profile) {
@@ -1287,11 +1290,38 @@ fn command(
         | Command::Filelist(_)
         | Command::Journal { .. }
         | Command::Es { .. }
-        | Command::Recover(_) => {
+        | Command::Recover(_)
+        | Command::Pdf(_) => {
             unreachable!("handled by run")
         }
     };
     Ok(doc.filter(|_| json))
+}
+
+/// `keel pdf merge` / `keel pdf split`: one line per file written.
+fn pdf(cmd: PdfCmd) -> i32 {
+    let written = match cmd {
+        PdfCmd::Merge { inputs, output } => keel_preview::merge_pdfs(&inputs, &output)
+            .map(|pages| vec![format!("{} ({pages} pages)", output.display())]),
+        PdfCmd::Split {
+            input,
+            pages,
+            output,
+        } => keel_preview::split_pdf(&input, pages.as_deref(), &output)
+            .map(|files| files.iter().map(|f| f.display().to_string()).collect()),
+    };
+    match written {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            OK
+        }
+        Err(e) => {
+            eprintln!("keel: {e}");
+            FAILED
+        }
+    }
 }
 
 /// Applies a previewed plan, waiting for its job unless `no_wait`: the finished job (or the
