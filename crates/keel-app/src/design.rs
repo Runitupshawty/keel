@@ -61,10 +61,10 @@ impl Style {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Style::Finder => "Finder-style",
-            Style::Classic => "Classic",
-        }
+        crate::i18n::tr(match self {
+            Style::Finder => "settings.appearance_page.style_finder",
+            Style::Classic => "settings.appearance_page.style_classic",
+        })
     }
 
     pub fn tokens(self) -> &'static Tokens {
@@ -93,12 +93,12 @@ pub enum Accent {
 
 impl Accent {
     pub fn label(self) -> &'static str {
-        match self {
-            Accent::Auto => "Automatic",
-            Accent::System => "System",
-            Accent::Theme => "Theme",
-            Accent::Custom(_) => "Custom",
-        }
+        crate::i18n::tr(match self {
+            Accent::Auto => "settings.appearance_page.accent_auto",
+            Accent::System => "settings.appearance_page.accent_system",
+            Accent::Theme => "settings.appearance_page.accent_theme",
+            Accent::Custom(_) => "settings.appearance_page.accent_custom",
+        })
     }
 }
 
