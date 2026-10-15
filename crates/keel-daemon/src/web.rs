@@ -116,8 +116,9 @@ struct Fails {
 }
 
 /// An IPv6 client owns a whole /64: lockouts follow the network, not the address.
+/// An IPv4 peer of a dual-stack socket (`::ffff:a.b.c.d`) is keyed as plain IPv4.
 fn network(ip: IpAddr) -> IpAddr {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V6(v6) => {
             let mut o = v6.octets();
             o[8..].fill(0);
@@ -990,6 +991,27 @@ mod tests {
         }
         assert!(g.check(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), t).is_err());
         assert!(g.check(ip("2001:db8:1:3::1"), t).is_ok());
+    }
+
+    #[test]
+    fn ipv4_mapped_peers_keep_their_own_auth_key() {
+        assert_eq!(network(ip("::ffff:10.0.0.1")), network(ip("10.0.0.1")));
+        assert_ne!(
+            network(ip("::ffff:10.0.0.1")),
+            network(ip("::ffff:10.0.0.2"))
+        );
+        assert_eq!(network(ip("2001:db8::1")), network(ip("2001:db8::ffff:1")));
+    }
+
+    #[test]
+    fn one_mapped_ipv4_guesser_does_not_lock_out_another() {
+        let g = AuthGuard::default();
+        let t = Instant::now();
+        for _ in 0..FREE_FAILS {
+            g.failed(ip("::ffff:10.0.0.1"), t);
+        }
+        assert!(g.check(ip("::ffff:10.0.0.1"), t).is_err());
+        assert!(g.check(ip("::ffff:10.0.0.2"), t).is_ok());
     }
 
     #[test]
