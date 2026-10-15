@@ -244,6 +244,11 @@ pub enum Action {
         format: crate::image_convert::Format,
         max: Option<u32>,
     },
+    ConvertVideo,
+    ConvertMedia {
+        src: Vec<PathBuf>,
+        format: crate::video_convert::Format,
+    },
     ZipTo {
         zip: PathBuf,
         src: Vec<PathBuf>,

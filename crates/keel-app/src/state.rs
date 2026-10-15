@@ -2809,6 +2809,27 @@ impl AppState {
                 self.undo.refuse("image conversion");
                 self.jobs.convert_images(src, format, max, self.tx.clone());
             }
+            Action::ConvertVideo => {
+                let paths = self.target_paths(p);
+                if paths.is_empty()
+                    || self
+                        .tab(p)
+                        .targets()
+                        .iter()
+                        .any(|e| e.kind == keel_vfs::Kind::Dir)
+                    || !paths.iter().all(crate::video_convert::supported)
+                {
+                    return self.toasts.error("Select local video or audio files");
+                }
+                let src = paths.iter().filter_map(VPath::to_local_path).collect();
+                self.dialog = Some(Dialog::ConvertVideo(
+                    crate::video_convert::ConvertDialog::new(src),
+                ));
+            }
+            Action::ConvertMedia { src, format } => {
+                self.undo.refuse("media conversion");
+                self.jobs.convert_media(src, format, self.tx.clone());
+            }
             Action::AddToZip | Action::CompressToZip => {
                 let Some(dir) = self.tab(p).dir.to_local_path() else {
                     return self.toasts.error("Zips can only be made in local folders");
