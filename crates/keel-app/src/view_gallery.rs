@@ -378,7 +378,7 @@ fn sidebar(ui: &mut egui::Ui, tab: &Tab, e: &Entry, cx: &mut ViewCx, out: &mut V
                 action(
                     ui,
                     "Convert video or audio…",
-                    "Convert to MP4 or M4A with ffmpeg",
+                    "Convert to MP4, M4A, MP3 or FLAC with ffmpeg",
                     Action::ConvertVideo,
                 );
             }

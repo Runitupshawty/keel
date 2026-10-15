@@ -1170,8 +1170,9 @@ pub fn ffmpeg_available() -> bool {
     find_tool("ffmpeg").is_some()
 }
 
-/// First `name` on PATH, then in FALLBACK_DIRS. On Windows `.cmd`/`.bat` count too (shims).
-/// Same lookup as keel-preview's video renderer.
+/// First `name` on PATH, then in FALLBACK_DIRS. On Windows a real `.exe` anywhere wins over
+/// a `.cmd`/`.bat` shim: killing a shim kills only cmd.exe, so cancel would wait for ffmpeg.
+/// keel-preview's video renderer uses this too.
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     let extensions: &[&str] = if cfg!(windows) {
         &["exe", "cmd", "bat"]
@@ -1179,12 +1180,19 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
         &[""]
     };
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path)
         .chain(FALLBACK_DIRS.iter().map(PathBuf::from))
-        .flat_map(|dir| {
-            extensions
-                .iter()
-                .map(move |ext| dir.join(name).with_extension(ext))
+        .collect();
+    find_in(name, &dirs, extensions)
+}
+
+/// The first `dir/name.ext` that is a file, trying every dir for one extension before the next.
+pub fn find_in(name: &str, dirs: &[PathBuf], extensions: &[&str]) -> Option<PathBuf> {
+    extensions
+        .iter()
+        .flat_map(|ext| {
+            dirs.iter()
+                .map(move |dir| dir.join(name).with_extension(ext))
         })
         .find(|candidate| candidate.is_file())
 }

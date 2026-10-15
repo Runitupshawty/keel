@@ -1,14 +1,13 @@
 use crate::{Preview, Request, Rgba};
+use keel_core::find_tool;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v"];
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Checked after PATH: GUI apps launched from Finder/Explorer often get a minimal PATH.
-const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", r"C:\ffmpeg\bin"];
 
 pub(crate) fn accepts(ext: &str) -> bool {
     VIDEO_EXTENSIONS.contains(&ext)
@@ -93,25 +92,6 @@ fn parse_probe(text: &str) -> (f64, String) {
         .map(|(w, h)| format!("{w}×{h}"));
     let meta: Vec<String> = size.into_iter().chain(value("codec_name")).collect();
     (duration, meta.join(" · "))
-}
-
-/// First `name` on PATH, then in FALLBACK_DIRS. On Windows `.cmd`/`.bat` count too
-/// (shims), which `Command::new("ffmpeg")` alone would not find.
-fn find_tool(name: &str) -> Option<PathBuf> {
-    let extensions: &[&str] = if cfg!(windows) {
-        &["exe", "cmd", "bat"]
-    } else {
-        &[""]
-    };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(FALLBACK_DIRS.iter().map(PathBuf::from))
-        .flat_map(|dir| {
-            extensions
-                .iter()
-                .map(move |ext| dir.join(name).with_extension(ext))
-        })
-        .find(|candidate| candidate.is_file())
 }
 
 type Output = (ExitStatus, Vec<u8>, Vec<u8>);
