@@ -1713,6 +1713,52 @@ impl LibSearch {
     }
 }
 
+/// The source, freeze and folder of a frozen library tab (`library://<source>@<freeze>/<rel>`);
+/// None for a live library folder or any other path.
+pub fn frozen_scope(dir: &VPath) -> Option<(SourceId, i64, String)> {
+    let (authority, rel) = vlib::split(dir)?;
+    match vlib::freeze_of(authority) {
+        (source, Some(f)) => Some((SourceId(source.into()), f, rel.to_owned())),
+        (_, None) => None,
+    }
+}
+
+/// A search started in a frozen library tab: the freeze's records under the tab's folder.
+pub struct FrozenSearch {
+    pub backend: LibraryBackend,
+    pub source: SourceId,
+    pub freeze: i64,
+    /// The tab's folder in the source ("" for its root).
+    pub rel: String,
+}
+
+impl Searcher for FrozenSearch {
+    // A freeze matches every word of the text in the name, so regex and whole-word toggles are ignored.
+    fn query(&self, q: &Query) -> anyhow::Result<Vec<Hit>> {
+        let mut hits = (self.backend).search_frozen(
+            &self.source,
+            self.freeze,
+            q.text.trim(),
+            q.max as usize,
+        )?;
+        // shortcut: the folder is kept after `max` caps the hits, so a busy freeze can return
+        // fewer than a page; pass the folder to `freezes.search` if that shows up.
+        if !self.rel.is_empty() {
+            let under = format!("{}/", self.rel);
+            hits.retain(|h| vlib::split(&h.path).is_some_and(|(_, rel)| rel.starts_with(&under)));
+        }
+        Ok(hits)
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "Library"
+    }
+}
+
 pub(crate) fn entry_of_time(t: Option<i64>) -> Option<std::time::SystemTime> {
     t.filter(|t| *t >= 0)
         .map(|t| std::time::UNIX_EPOCH + Duration::from_secs(t as u64))
