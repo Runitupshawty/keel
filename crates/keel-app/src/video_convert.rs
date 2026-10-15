@@ -61,6 +61,8 @@ pub fn args(ffmpeg_has_x264: bool, format: Format, input: &Path, output: &Path) 
             "0:v:0?",
             "-map",
             "0:a:0?",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v",
             "libx264",
             "-preset",
@@ -81,6 +83,8 @@ pub fn args(ffmpeg_has_x264: bool, format: Format, input: &Path, output: &Path) 
             "0:v:0?",
             "-map",
             "0:a:0?",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v",
             "mpeg4",
             "-q:v",
@@ -123,26 +127,14 @@ fn has_x264(ffmpeg: &Path) -> bool {
     })
 }
 
-/// Seconds of media, when ffprobe is installed and can read it.
+/// Seconds of media, when ffprobe is installed and can read it within keel-core's tool
+/// timeout (a stalled file must not block the job).
 fn duration(input: &Path) -> Option<f64> {
-    let out = command(&keel_core::find_tool("ffprobe")?)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(input)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .ok()
-        .filter(|d: &f64| *d > 0.0)
+    let v = keel_core::ffprobe_json(input).ok()?;
+    keel_core::parse_probe(&v)
+        .duration_ms
+        .map(|ms| ms as f64 / 1000.0)
+        .filter(|d| *d > 0.0)
 }
 
 pub struct ConvertDialog {
@@ -206,19 +198,30 @@ pub fn run(
             "Unsupported local video or audio file: {}",
             path.display()
         );
+        // A FIFO or device named like media would block ffprobe and ffmpeg.
+        anyhow::ensure!(
+            std::fs::metadata(path).is_ok_and(|m| m.is_file()),
+            "Unsupported local video or audio file: {}",
+            path.display()
+        );
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let output = reserve_output(path, format)
             .with_context(|| format!("Could not create the output for {}", path.display()))?;
         progress.current = format!("Converting {name}");
         report(progress.clone());
         let total = duration(path);
-        let result = convert(&ffmpeg, &args(x264, format, path, &output), cancel, |us| {
-            if let Some(total) = total {
-                let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
-                progress.current = format!("Converting {name} ({percent:.0}%)");
-                report(progress.clone());
-            }
-        });
+        // Cancel pressed while ffprobe ran: skip ffmpeg, clean up like any other failure.
+        let result = if cancelled() {
+            Err(anyhow::anyhow!("operation cancelled"))
+        } else {
+            convert(&ffmpeg, &args(x264, format, path, &output), cancel, |us| {
+                if let Some(total) = total {
+                    let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
+                    progress.current = format!("Converting {name} ({percent:.0}%)");
+                    report(progress.clone());
+                }
+            })
+        };
         if let Err(e) = result {
             let _ = std::fs::remove_file(&output);
             return Err(e).with_context(|| format!("Could not convert {}", path.display()));
@@ -323,6 +326,10 @@ mod tests {
     use super::*;
 
     fn test_clip(dir: &Path) -> Option<PathBuf> {
+        sized_clip(dir, "160x120")
+    }
+
+    fn sized_clip(dir: &Path, size: &str) -> Option<PathBuf> {
         let Some(ffmpeg) = keel_core::find_tool("ffmpeg") else {
             eprintln!("skipped: ffmpeg is not installed");
             return None;
@@ -330,7 +337,7 @@ mod tests {
         let out = dir.join("clip.mp4");
         let status = Command::new(ffmpeg)
             .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc=duration=1.5:size=160x120:rate=25")
+            .arg(format!("testsrc=duration=1.5:size={size}:rate=25"))
             .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1.5"])
             .args(["-c:v", "mpeg4", "-c:a", "aac", "-shortest"])
             .arg(&out)
@@ -372,6 +379,10 @@ mod tests {
         assert!(mpeg4.windows(2).any(|w| w == ["-c:v", "mpeg4"]));
         assert!(!mpeg4.contains(&"libx264".into()));
         assert!(m4a.contains(&"-vn".into()) && !m4a.contains(&"-c:v".into()));
+        let even = ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"];
+        assert!(x264.windows(2).any(|w| w == even));
+        assert!(mpeg4.windows(2).any(|w| w == even));
+        assert!(!m4a.contains(&"-vf".into()));
         assert_eq!(m4a.last().unwrap(), "out.m4a");
     }
 
@@ -485,5 +496,55 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.path().join("clip.m4a")).unwrap(), b"keep");
         assert_eq!(std::fs::read(&clip).unwrap(), original);
+    }
+
+    #[test]
+    fn converts_an_odd_sized_clip_to_mp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = sized_clip(dir.path(), "161x121") else {
+            return;
+        };
+        run(
+            std::slice::from_ref(&clip),
+            Format::Mp4,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = dir.path().join("clip - converted 1.mp4");
+        assert!(std::fs::metadata(out).unwrap().len() > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_refused_without_an_output() {
+        if keel_core::find_tool("ffmpeg").is_none() {
+            eprintln!("skipped: ffmpeg is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("x.mp4");
+        match Command::new("mkfifo").arg(&fifo).status() {
+            Ok(s) if s.success() => {}
+            _ => {
+                eprintln!("skipped: mkfifo is not available");
+                return;
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let input = fifo.clone();
+        std::thread::spawn(move || {
+            let r = run(&[input], Format::M4a, &|_| {}, &AtomicBool::new(false));
+            let _ = tx.send(r.is_err());
+        });
+        let failed = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("conversion of a named pipe hung");
+        assert!(failed);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["x.mp4"]);
     }
 }
