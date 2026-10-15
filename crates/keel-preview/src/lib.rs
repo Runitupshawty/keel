@@ -13,6 +13,7 @@ mod image;
 mod odf;
 mod office;
 mod pdf;
+mod pdf_edit; // `keel pdf`: merge and split
 mod pptx;
 #[cfg(feature = "probes")]
 pub mod probes;
@@ -23,6 +24,7 @@ mod xls; // the bound calamine needs before it opens an .xls
 
 pub use extract::{extract_text, extracts, text_extractor, Extracted, TextError, TEXT_EXTENSIONS};
 pub use pdf::{isolate_pdf_text, pdf_text_child};
+pub use pdf_edit::{merge_pdfs, parse_ranges, split_pdf};
 use std::path::{Path, PathBuf};
 
 pub const MAX_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
