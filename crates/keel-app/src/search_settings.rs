@@ -437,3 +437,25 @@ pub fn push(searcher: Option<std::sync::Arc<dyn keel_search::Searcher>>, setting
         .name("keel-index-settings".into())
         .spawn(move || searcher.set_index_settings(&settings));
 }
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn search_index_page_speaks_spanish() {
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, (s, page): &mut (crate::settings::Settings, super::SearchPage)| {
+                    super::settings_page(ui, s, page)
+                },
+                Default::default(),
+            );
+            let found = |label| h.query_by_label(label).is_some();
+            (found("Carpetas"), found("Folders"), found("Aplicar"))
+        };
+        assert_eq!(shows("es"), (true, false, true));
+        assert_eq!(shows("en"), (false, true, false));
+    }
+}

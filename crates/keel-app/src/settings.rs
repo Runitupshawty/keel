@@ -718,7 +718,7 @@ fn appearance_page(ui: &mut egui::Ui, s: &mut Settings) {
         .num_columns(2)
         .spacing([crate::design::space::XL, crate::design::space::M])
         .show(ui, |ui| {
-            ui.label("Style");
+            ui.label(tr("settings.appearance_page.style"));
             ui.horizontal(|ui| {
                 for style in Style::ALL {
                     ui.radio_value(&mut s.style, style, style.label());
@@ -727,11 +727,11 @@ fn appearance_page(ui: &mut egui::Ui, s: &mut Settings) {
             ui.end_row();
             ui.label("");
             ui.weak(match s.style {
-                Style::Finder => "Finder's spacing, corners and type; the Finder colors on the dark and light themes",
-                Style::Classic => "Keel's original look: egui's spacing and type, the theme's colors",
+                Style::Finder => tr("settings.appearance_page.finder_desc"),
+                Style::Classic => tr("settings.appearance_page.classic_desc"),
             });
             ui.end_row();
-            let label = ui.label("Accent color");
+            let label = ui.label(tr("settings.appearance_page.accent_color"));
             ui.horizontal(|ui| {
                 let combo = egui::ComboBox::from_id_salt("settings-accent")
                     .selected_text(s.accent.label())
@@ -756,35 +756,46 @@ fn appearance_page(ui: &mut egui::Ui, s: &mut Settings) {
                 let _ = combo.response.labelled_by(label.id);
                 if let Accent::Custom(c) = &mut s.accent {
                     let _ = egui::color_picker::color_edit_button_srgb(ui, c)
-                        .named("Custom accent color");
+                        .named(tr("settings.appearance_page.custom_accent"));
                 }
             });
             ui.end_row();
             ui.label("");
             ui.weak(match s.accent {
-                Accent::Auto => "The system accent in Finder-style on the dark and light themes, else the theme's",
-                Accent::System => "The accent color of the system (blue where it has none)",
-                Accent::Theme => "The color theme's accent",
-                Accent::Custom(_) => "Made darker or lighter where it would be hard to read",
+                Accent::Auto => tr("settings.appearance_page.auto_desc"),
+                Accent::System => tr("settings.appearance_page.system_desc"),
+                Accent::Theme => tr("settings.appearance_page.theme_desc"),
+                Accent::Custom(_) => tr("settings.appearance_page.custom_desc"),
             });
             ui.end_row();
             // Task 65: the Finder style's toolbar.
-            ui.label("Toolbar");
+            ui.label(tr("settings.appearance_page.toolbar"));
             ui.horizontal(|ui| {
-                ui.radio_value(&mut s.toolbar.labels, false, "Icon only");
-                ui.radio_value(&mut s.toolbar.labels, true, "Icon and text");
-                if ui.button("Customize toolbar…").clicked() {
+                ui.radio_value(
+                    &mut s.toolbar.labels,
+                    false,
+                    tr("settings.appearance_page.icon_only"),
+                );
+                ui.radio_value(
+                    &mut s.toolbar.labels,
+                    true,
+                    tr("settings.appearance_page.icon_and_text"),
+                );
+                if ui
+                    .button(tr("settings.appearance_page.customize_toolbar"))
+                    .clicked()
+                {
                     crate::toolbar::open_customize(ui.ctx());
                 }
             });
             ui.end_row();
             ui.label("");
             ui.weak(if cfg!(target_os = "macos") {
-                "Finder-style puts the toolbar in the title bar; a style change moves the title bar at the next start"
+                tr("settings.appearance_page.toolbar_macos")
             } else if cfg!(windows) {
-                "Finder-style puts the toolbar in the title bar, with the window buttons at its right"
+                tr("settings.appearance_page.toolbar_windows")
             } else {
-                "Finder-style shows the toolbar under the window manager's title bar"
+                tr("settings.appearance_page.toolbar_other")
             });
             ui.end_row();
         });
@@ -1049,6 +1060,26 @@ pub fn window(
 #[cfg(test)]
 mod tests {
     use super::{ArchiveFormat, ArchiveSettings, OpenWith, Settings};
+
+    #[test]
+    fn appearance_page_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, s: &mut Settings| super::appearance_page(ui, s),
+                Settings::default(),
+            );
+            let found = |label| h.query_by_label(label).is_some();
+            (
+                found("Barra de herramientas"),
+                found("Toolbar"),
+                found("Solo icono"),
+            )
+        };
+        assert_eq!(shows("es"), (true, false, true));
+        assert_eq!(shows("en"), (false, true, false));
+    }
 
     #[test]
     fn window_state_follows_keel_config_dir() {
