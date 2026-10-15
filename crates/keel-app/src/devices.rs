@@ -10,6 +10,7 @@
 //! live checks: the device gets a new identity each run).
 
 use crate::backend::{Remote, Rpc};
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::state::{AppState, Msg};
 use crate::worker;
@@ -120,16 +121,20 @@ fn sync_times<'a>(pairs: impl Iterator<Item = (&'a str, Option<i64>)>) -> HashMa
 pub fn sync_note(on: bool, last: Option<i64>, now: i64) -> String {
     let Some(t) = last.filter(|_| on) else {
         return match on {
-            true => "Not synced yet: turn it on on that device too".into(),
-            false => "Off".into(),
+            true => tr("settings.devices_page.sync_not_yet").into(),
+            false => tr("settings.devices_page.sync_off").into(),
         };
     };
     let ago = now.saturating_sub(t).max(0);
     match ago {
-        0..60 => "Last synced just now".into(),
-        60..3600 => format!("Last synced {} min ago", ago / 60),
-        3600..86_400 => format!("Last synced {} h ago", ago / 3600),
-        _ => format!("Last synced {}", crate::library::when(Some(t))),
+        0..60 => tr("settings.devices_page.sync_now").into(),
+        60..3600 => tr("settings.devices_page.sync_min").replace("{n}", &(ago / 60).to_string()),
+        3600..86_400 => {
+            tr("settings.devices_page.sync_h").replace("{n}", &(ago / 3600).to_string())
+        }
+        _ => {
+            tr("settings.devices_page.sync_when").replace("{when}", &crate::library::when(Some(t)))
+        }
     }
 }
 
@@ -1906,7 +1911,7 @@ fn offer_prompt(
 pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &Devices) {
     let ds = &mut s.devices;
     if ui
-        .checkbox(&mut ds.enabled, "Devices (pairing, shares, Spacedrop)")
+        .checkbox(&mut ds.enabled, tr("settings.devices_page.enable"))
         .changed()
     {
         ds.explicit = true;
@@ -1916,7 +1921,7 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
         .num_columns(2)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            ui.label("This device");
+            ui.label(tr("settings.devices_page.this_device"));
             let current = match (&d.node, &d.remote_self) {
                 (Some(n), _) => n.label(),
                 (None, Some((_, label))) => label.clone(),
@@ -1928,9 +1933,9 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
                     .desired_width(240.0),
             );
             ui.end_row();
-            ui.label("Inbox");
+            ui.label(tr("settings.devices_page.inbox"));
             let default = match &d.remote_self {
-                Some(_) => "keel-daemon's (the inbox in its data folder)".to_owned(),
+                Some(_) => tr("settings.devices_page.inbox_daemon").to_owned(),
                 None => DeviceSettings::default()
                     .inbox_dir()
                     .map(|p| p.display().to_string())
@@ -1945,26 +1950,26 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
             if ds.inbox.trim().is_empty() && downloads().is_none() && d.remote_self.is_none() {
                 ui.label("");
                 match ds.inbox_dir() {
-                    Some(dir) => ui.weak(format!(
-                        "No Downloads folder: drops go to {}",
-                        dir.display()
-                    )),
+                    Some(dir) => ui.weak(
+                        tr("settings.devices_page.no_downloads")
+                            .replace("{dir}", &dir.display().to_string()),
+                    ),
                     None => ui.colored_label(
                         ui.visuals().error_fg_color,
-                        "No inbox: drops are declined until you set one",
+                        tr("settings.devices_page.no_inbox"),
                     ),
                 };
                 ui.end_row();
             }
-            ui.label("Relays");
-            ui.checkbox(&mut ds.relay, "Use public relays when no direct path works")
-                .on_hover_text("Applies the next time devices start");
+            ui.label(tr("settings.devices_page.relays"));
+            ui.checkbox(&mut ds.relay, tr("settings.devices_page.relay_public"))
+                .on_hover_text(tr("settings.devices_page.relay_tip"));
             ui.end_row();
         });
     ui.add_space(6.0);
-    ui.strong("Always accept drops from");
+    ui.strong(tr("settings.devices_page.always_accept"));
     if ds.auto_accept.is_empty() {
-        ui.weak("Nobody: every drop asks first.");
+        ui.weak(tr("settings.devices_page.always_accept_none"));
     }
     let mut remove = None;
     for (i, id) in ds.auto_accept.iter().enumerate() {
@@ -1974,7 +1979,10 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
                 .map(|n| label_of(&d.peers, &PeerId(n)))
                 .unwrap_or_else(|_| id.clone());
             ui.label(label);
-            if ui.small_button("Remove").clicked() {
+            if ui
+                .small_button(tr("settings.devices_page.remove"))
+                .clicked()
+            {
                 remove = Some(i);
             }
         });
@@ -1983,9 +1991,9 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
         ds.auto_accept.remove(i);
     }
     ui.add_space(6.0);
-    ui.strong("Sync tags and favorites");
+    ui.strong(tr("settings.devices_page.sync_heading"));
     if d.peers.is_empty() {
-        ui.weak("No paired devices.");
+        ui.weak(tr("settings.devices_page.no_peers"));
     }
     let now = chrono::Utc::now().timestamp();
     for p in &d.peers {
@@ -1994,12 +2002,8 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
         ui.horizontal(|ui| {
             ui.label(&p.label);
             let switch = ui
-                .checkbox(&mut on, "Sync library with this device")
-                .on_hover_text(
-                    "Tags, tag assignments, favorites and the content ids of tagged files \
-                     follow you between the two devices. Turn it on on both; turning it off \
-                     (or forgetting the device) keeps what already arrived.",
-                );
+                .checkbox(&mut on, tr("settings.devices_page.sync_switch"))
+                .on_hover_text(tr("settings.devices_page.sync_tip"));
             if switch.changed() {
                 ds.sync.retain(|a| *a != id);
                 if on {
@@ -2011,19 +2015,47 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
     }
     if let Some(node) = &d.node {
         ui.add_space(6.0);
-        ui.weak(format!("Device id: {}", node.id()));
+        ui.weak(tr("settings.devices_page.device_id").replace("{id}", &node.id().to_string()));
     } else if let Some((id, _)) = &d.remote_self {
         ui.add_space(6.0);
-        ui.weak(format!(
-            "Device id: {id} (keel-daemon's: label, inbox and the always-accept list apply \
-             at once, relays when it starts again)"
-        ));
+        ui.weak(tr("settings.devices_page.device_id_daemon").replace("{id}", id));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_page_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let d = Devices::new(tx, egui::Context::default());
+            let h = egui_kittest::Harness::new_ui_state(
+                move |ui, s: &mut crate::settings::Settings| settings_page(ui, s, &d),
+                crate::settings::Settings::default(),
+            );
+            let found = |label| h.query_by_label(label).is_some();
+            (
+                found("No hay dispositivos emparejados."),
+                found("No paired devices."),
+                found("Aceptar siempre envíos de"),
+                found("Relays"),
+            )
+        };
+        assert_eq!(shows("es"), (true, false, true, false));
+        assert_eq!(shows("en"), (false, true, false, true));
+        crate::i18n::set("es");
+        let now = 1_800_000_000;
+        assert_eq!(sync_note(false, None, now), "Desactivado");
+        assert_eq!(
+            sync_note(true, Some(now - 600), now),
+            "Sincronizado hace 10 min"
+        );
+        crate::i18n::set("en");
+    }
 
     /// QA walkthrough 2026-10-10: the short code wrapped onto a second line at a hyphen.
     #[test]
