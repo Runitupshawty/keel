@@ -2739,3 +2739,43 @@ fn keel_folders_are_told_from_the_rest() {
         "unresolvable: counts as inside"
     );
 }
+
+#[test]
+fn search_within_keeps_hits_under_the_folder_before_the_page() {
+    let f = fixture(None);
+    let root = f.files.path();
+    for (dir, n) in [("outside", 6), ("inside", 2)] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        for i in 0..n {
+            std::fs::write(root.join(format!("{dir}/report-{i}.txt")), b"r").unwrap();
+        }
+    }
+    add_and_index(&f);
+    let inside = root.join("inside");
+    let hits = call(
+        &f.ctx,
+        "search",
+        json!({"query": "report", "max": 2, "within": s(&inside)}),
+    )
+    .unwrap();
+    let mut names: Vec<_> = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            let path = h["path"].as_str().unwrap();
+            assert!(path.starts_with(&s(&inside)), "{hits}");
+            h["name"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["report-0.txt", "report-1.txt"], "{hits}");
+
+    let err = call(
+        &f.ctx,
+        "search",
+        json!({"query": "report", "within": "inside"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ApiError::INVALID_PARAMS);
+}

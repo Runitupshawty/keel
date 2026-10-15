@@ -76,7 +76,7 @@ pub static OPS: &[Operation] = &[
         ThumbParams => Thumb, crate::files::thumb, json!({"path": example_file(), "size": "thumb256"})),
     now!("file.get", "A one-time download link (/file/<token> on keel-daemon's --web address, valid 60 s) for a file.",
         PathParams => FileLink, crate::files::file_get, json!({"path": example_file()})),
-    now!("search", "Searches the library index across all sources (words, \"phrases\", kind:, ext:, size:, dm:, source:, tag:); words also match the text inside documents (content:, -content:, name:, contents:off), and such hits carry a snippet of it.",
+    now!("search", "Searches the library index across all sources (words, \"phrases\", kind:, ext:, size:, dm:, source:, tag:); words also match the text inside documents (content:, -content:, name:, contents:off), and such hits carry a snippet of it; `within` (an absolute local folder) keeps only the hits under it.",
         SearchParams => Vec<Hit>, search, json!({"query": "invoice ext:pdf", "max": 20})),
     now!("files.names", "The full paths of indexed files in the online sources, each source's newest first, for a fuzzy file finder (at most `max`, default and largest 100000; `truncated` when there were more); read-only.",
         FileNamesParams => FileNames, files_names, json!({"max": 1000})),
@@ -721,6 +721,15 @@ fn search(ctx: &Ctx, p: SearchParams) -> Result<Vec<Hit>> {
     q.max = p.max.unwrap_or(100).clamp(1, 10_000);
     if p.contents == Some(false) {
         q.contents = false;
+    }
+    if let Some(dir) = p.within {
+        let dir = std::path::PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(ApiError::invalid_params(
+                "within must be an absolute folder",
+            ));
+        }
+        q.within = Some(dir);
     }
     // Snippets for the first page only, whatever `max` is.
     q.snippets = q.max.min(keel_core::SNIPPET_PAGE);

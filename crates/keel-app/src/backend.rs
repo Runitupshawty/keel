@@ -1490,7 +1490,13 @@ impl LibraryBackend {
             (Some(id), _) => r.call("collections.items", json!({ "id": id }))?,
             (_, FAVORITES_QUERY) => r.call("favorites.list", json!({}))?,
             (_, RECENTS_QUERY) => r.call("recents", json!({ "limit": q.max.max(1) }))?,
-            _ => r.call("search", json!({"query": text, "max": q.max.max(1)}))?,
+            _ => {
+                let mut params = json!({"query": text, "max": q.max.max(1)});
+                if let Some(dir) = &q.within {
+                    params["within"] = json!(dir.display().to_string());
+                }
+                r.call("search", params)?
+            }
         };
         Ok(hits
             .into_iter()
