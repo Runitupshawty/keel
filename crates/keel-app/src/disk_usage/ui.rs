@@ -114,6 +114,13 @@ pub fn window(
             None => du.open = false,
         }
     }
+    // Ctrl+C (Cmd+C) copies the cursor's path; egui-winit sends it as Event::Copy.
+    if keys && !typing && copy_pressed(ctx) {
+        let m = du.model.as_ref();
+        if let Some(path) = m.and_then(|m| m.cursor.and_then(|c| m.tree.path(c))) {
+            ctx.copy_text(path.display().to_string());
+        }
+    }
     if std::mem::take(&mut du.raise) {
         ctx.move_to_top(egui::LayerId::new(
             egui::Order::Middle,
@@ -1061,6 +1068,10 @@ fn row_menu(
             ui.ctx().copy_text(path.display().to_string());
             ui.close_menu();
         }
+        if ui.button("Copy as text").clicked() {
+            ui.ctx().copy_text(model.rows_text(id));
+            ui.close_menu();
+        }
         if container && model.expandable(id) && model.filter.is_none() {
             let open = model.expanded.contains(&id);
             if ui
@@ -1126,4 +1137,13 @@ fn tree_keys(ctx: &egui::Context, m: &mut Model, page: isize) -> bool {
         m.select_all();
     }
     moved
+}
+
+/// Takes this frame's copy shortcut (Event::Copy, or a plain Ctrl/Cmd+C key event).
+fn copy_pressed(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let n = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Copy));
+        i.consume_key(Modifiers::COMMAND, Key::C) || i.events.len() != n
+    })
 }

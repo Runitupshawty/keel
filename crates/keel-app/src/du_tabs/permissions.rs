@@ -1,6 +1,6 @@
 //! **Permissions**: each folder's owner and access entries (Windows ACLs; owner, group and
 //! mode on Unix), with explicit entries, broken inheritance and world-writable folders
-//! flagged, and a CSV export.
+//! flagged, and a CSV or JSON export.
 
 use super::{changed, error_line, Export, Outcome, Worker};
 use crate::a11y::Named;
@@ -101,6 +101,19 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                 .start(ui.ctx(), "permissions.csv".into(), "CSV", "csv", move |w| {
                     Ok(permissions::write_csv(&r, w)?)
                 });
+        }
+        if ui
+            .add_enabled(!state.export.busy(), egui::Button::new("Save JSON…"))
+            .clicked()
+        {
+            let r = report.clone();
+            state.export.start(
+                ui.ctx(),
+                "permissions.json".into(),
+                "JSON",
+                "json",
+                move |w| Ok(permissions::write_json(&r, w)?),
+            );
         }
     });
     state.export.ui(ui);

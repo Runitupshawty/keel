@@ -341,9 +341,83 @@ fn the_window_draws_the_tree_and_takes_its_keys() {
     let m = h.state().0.model.as_ref().unwrap();
     assert_eq!(&*m.tree.node(m.cursor.unwrap()).name, "large.bin");
     assert_eq!(m.highlight_extensions, BTreeSet::from(["bin".to_owned()]));
+    // Ctrl+C (Cmd+C) copies the cursor's path, as a key or as egui-winit's Copy event.
+    let copied = |h: &Harness<State>| -> Vec<String> {
+        (h.output().platform_output.commands.iter())
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let want = dir.path().join("large.bin").display().to_string();
+    h.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::C); // steps once itself
+    assert_eq!(copied(&h), std::slice::from_ref(&want));
+    h.input_mut().events.push(egui::Event::Copy);
+    h.step();
+    assert_eq!(copied(&h), [want]);
     h.press_key(egui::Key::Escape);
     h.run_steps(2);
     assert!(!h.state().0.open);
+}
+
+fn fields(text: &str) -> Vec<Vec<String>> {
+    (text.lines())
+        .map(|l| l.split('\t').map(str::to_owned).collect())
+        .collect()
+}
+
+#[test]
+fn copy_as_text_lists_the_row_and_its_children() {
+    let (dir, mut model) = fixture();
+    let nested = id(&model, dir.path(), "nested");
+    let rows = fields(&model.rows_text(nested));
+    assert_eq!(rows[0], ["Name", "Size", "On disk", "Files", "Percent"]);
+    let other = model.tree.node(id(&model, dir.path(), "nested/other.txt"));
+    let want = format!("{:.1}", 100.0 * 31.0 / 246.0);
+    assert_eq!(
+        rows[1][..4],
+        [
+            "nested",
+            "31",
+            &model.tree.node(nested).allocated.to_string(),
+            "2"
+        ]
+    );
+    assert_eq!(rows[1][4], want);
+    // Children biggest first, sizes in bytes, Files blank for a file.
+    assert_eq!(
+        rows[2],
+        [
+            "other.txt",
+            "30",
+            &other.allocated.to_string(),
+            "",
+            &format!("{:.1}", 3000.0 / 31.0)
+        ]
+    );
+    assert_eq!(rows[3][0], "deeper");
+    assert_eq!(rows[3][3], "1");
+    assert_eq!(rows.len(), 4);
+    // The tree's sort is followed.
+    let root = model.tree.roots()[0].node;
+    model.set_sort(Column::Name);
+    let names: Vec<_> = fields(&model.rows_text(root))[2..]
+        .iter()
+        .map(|r| r[0].clone())
+        .collect();
+    assert_eq!(names, ["large.bin", "nested", "README", "small.TXT"]);
+}
+
+#[test]
+fn copy_as_text_of_a_file_is_one_row() {
+    let (dir, model) = fixture();
+    let large = id(&model, dir.path(), "large.bin");
+    let alloc = model.tree.node(large).allocated;
+    assert_eq!(
+        model.rows_text(large),
+        format!("Name\tSize\tOn disk\tFiles\tPercent\nlarge.bin\t200\t{alloc}\t\t81.3\n")
+    );
 }
 
 fn delete(paths: &[&Path]) -> keel_core::Op {

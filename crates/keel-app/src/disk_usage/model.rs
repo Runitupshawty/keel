@@ -231,6 +231,34 @@ impl Model {
         }
     }
 
+    /// "Copy as text": a tab-separated header, `id`'s row, then its children in the tree's
+    /// sort. Sizes are plain bytes so a spreadsheet can sum them; Percent is the share of
+    /// the parent in the current size kind; Files is blank for a file, as in the tree.
+    pub fn rows_text(&self, id: NodeId) -> String {
+        let mut out = String::from("Name\tSize\tOn disk\tFiles\tPercent\n");
+        let mut children: Vec<NodeId> = self.tree.children(id).collect();
+        children.sort_by(|&a, &b| self.compare(a, b));
+        for row in std::iter::once(id).chain(children) {
+            let n = self.tree.node(row);
+            let (size, disk) = if n.has(flag::HARDLINK_DUP) {
+                (0, 0)
+            } else {
+                (n.size, n.allocated)
+            };
+            let files = if n.is_container() {
+                n.files.to_string()
+            } else {
+                String::new()
+            };
+            let percent = 100.0 * self.fraction(row, true);
+            out.push_str(&format!(
+                "{}\t{size}\t{disk}\t{files}\t{percent:.1}\n",
+                n.name.replace(['\t', '\n', '\r'], " ")
+            ));
+        }
+        out
+    }
+
     pub fn toggle(&mut self, id: NodeId) {
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);

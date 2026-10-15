@@ -727,12 +727,15 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
     let mut warnings: Vec<String> = Vec::new();
     if let (Some(path), Some(format)) = (&a.save_duplicates_to, duplicates_format) {
         use du::duplicates;
+        let handle = du::ScanHandle::new();
+        let ticker = (!a.quiet).then(|| Ticker::start(&handle)).flatten();
         let found = duplicates::find(
             &tree,
             &duplicates::Options::default(),
             &duplicates::HashCache::new(),
-            &du::ScanHandle::new(),
+            &handle,
         );
+        drop(ticker);
         let saved = export::atomic_write(path, |w| {
             match format {
                 export::Format::Csv => {
@@ -763,7 +766,10 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
     }
     if let (Some(path), Some(format)) = (&a.save_permissions_to, permissions_format) {
         use du::permissions;
-        let found = permissions::scan(&tree, true, &du::ScanHandle::new());
+        let handle = du::ScanHandle::new();
+        let ticker = (!a.quiet).then(|| Ticker::start(&handle)).flatten();
+        let found = permissions::scan(&tree, true, &handle);
+        drop(ticker);
         let saved = export::atomic_write(path, |w| {
             match format {
                 export::Format::Csv => {
