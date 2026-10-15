@@ -3,6 +3,7 @@ use crate::index::tests::{id_of, walk, write};
 use crate::library::tests::folder;
 use crate::SourceDef;
 use keel_search::Searcher;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -1132,4 +1133,78 @@ fn bughunt_photo_kind_excludes_video_extensions() {
         sorted(&f.lib, "kind:photo"),
         ["alpha.jpg", "bravo.jpg", "charlie.jpg", "echo.jpg"]
     );
+}
+
+// --- Backlog 13: a pane's folder (`within`) filters in the query, before the page ---
+
+/// One source holding `files` (relative paths), walked: the library, its source's root.
+fn one_source(files: &[&str]) -> (tempfile::TempDir, tempfile::TempDir, Library, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    for f in files {
+        write(&root.join(f), "x");
+    }
+    let data = tempfile::tempdir().unwrap();
+    let lib = Library::open(data.path(), "s").unwrap();
+    let src = lib
+        .source(&lib.add_source(folder("R", &root)).unwrap())
+        .unwrap();
+    walk(&src, &lib.router()).unwrap();
+    let root = src.def.root.to_local_path().unwrap();
+    (dir, data, lib, root)
+}
+
+fn within(lib: &Library, q: &str, max: usize, dir: &Path) -> Vec<String> {
+    let mut lq = LibraryQuery::parse(q, 0).unwrap();
+    lq.max = max;
+    lq.within = Some(dir.to_path_buf());
+    let mut names: Vec<String> = lib
+        .search(&lq)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn within_filters_in_the_query_before_the_page() {
+    let mut files: Vec<String> = (0..30).map(|i| format!("a/f{i}.txt")).collect();
+    files.extend((0..5).map(|i| format!("deep/sub/g{i}.txt")));
+    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+    let (_d, _data, lib, root) = one_source(&refs);
+    let deep = root.join("deep/sub");
+    let want: Vec<String> = (0..5).map(|i| format!("g{i}.txt")).collect();
+    assert_eq!(within(&lib, "txt", 5, &deep), want, "a bare word");
+    assert_eq!(within(&lib, "ext:txt", 5, &deep), want, "filters only");
+}
+
+#[test]
+fn within_matches_whole_folder_names_only() {
+    let (_d, _data, lib, root) = one_source(&["doc/a.txt", "docs/x.txt"]);
+    assert_eq!(within(&lib, "txt", 50, &root.join("doc")), ["a.txt"]);
+    assert_eq!(within(&lib, "txt", 50, &root), ["a.txt", "x.txt"]);
+    let outside = root.parent().unwrap().join("elsewhere");
+    assert!(within(&lib, "txt", 50, &outside).is_empty());
+    // An ancestor of the root holds all of it.
+    assert_eq!(
+        within(&lib, "txt", 50, root.parent().unwrap()),
+        ["a.txt", "x.txt"]
+    );
+}
+
+#[test]
+fn within_works_with_filter_only_queries() {
+    let (_d, _data, lib, root) = one_source(&["doc/a.txt", "doc/b.pdf", "docs/x.txt"]);
+    assert_eq!(within(&lib, "ext:txt", 50, &root.join("doc")), ["a.txt"]);
+    // Through the Searcher adapter (the pane's folder from keel_search::Query).
+    let q = keel_search::Query {
+        text: "ext:txt".into(),
+        within: Some(root.join("docs")),
+        ..Default::default()
+    };
+    let hits = LibrarySearcher(Arc::new(lib)).query(&q).unwrap();
+    let names: Vec<&str> = hits.iter().map(|h| h.path.name()).collect();
+    assert_eq!(names, ["x.txt"]);
 }
