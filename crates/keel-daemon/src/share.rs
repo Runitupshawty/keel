@@ -332,7 +332,11 @@ pub(crate) fn boundary(content_type: &str) -> Option<String> {
 /// keel-mount's portable-name rules, and never a staging name or the claim mark.
 fn safe_name(raw: &str) -> Option<String> {
     keel_mount::path::safe_name(raw)
-        .filter(|n| !n.starts_with(".keel-partial-") && n != CLAIMED_MARK)
+        // Case-blind: APFS and NTFS would store `.Claimed` over the claim mark.
+        .filter(|n| {
+            !n.to_ascii_lowercase().starts_with(".keel-partial-")
+                && !n.eq_ignore_ascii_case(CLAIMED_MARK)
+        })
 }
 
 /// `name`, or `name (1).ext`, … : the first that is not in `dir` yet.
@@ -762,5 +766,15 @@ mod tests {
         let _again = Uploads::open(dir.path().into());
         assert!(path.exists());
         assert!(!dir.path().join(left).exists());
+    }
+
+    #[test]
+    fn uploads_named_like_the_claimed_mark_in_any_case_are_refused() {
+        for bad in [".claimed", ".Claimed", ".CLAIMED", ".Keel-Partial-x"] {
+            assert_eq!(safe_name(bad), None, "{bad}");
+        }
+        for ok in [".claimedx", "claimed"] {
+            assert_eq!(safe_name(ok).as_deref(), Some(ok));
+        }
     }
 }

@@ -518,11 +518,13 @@ pub const RECENT_MAX: usize = 20_000;
 /// daemon's user can read; the daemon token, which is the whole API anyway, is not held
 /// to it.
 #[derive(Default)]
-pub struct Recent(
-    parking_lot::Mutex<(
-        std::collections::VecDeque<String>,
-        std::collections::HashSet<String>,
-    )>,
+pub struct Recent(parking_lot::Mutex<RecentState>);
+
+/// The order of listings, each key's latest generation, and the last generation given out.
+type RecentState = (
+    std::collections::VecDeque<(String, u64)>,
+    std::collections::HashMap<String, u64>,
+    u64,
 );
 
 impl Recent {
@@ -535,22 +537,29 @@ impl Recent {
         }
     }
 
-    /// Remembers `path`, forgetting the oldest beyond [`RECENT_MAX`].
+    /// Remembers `path` as the newest, forgetting the oldest beyond [`RECENT_MAX`].
+    /// A path listed again moves to the back: its older queue entry goes stale.
     pub fn remember(&self, path: &str) {
         let key = Self::key(path);
         let mut g = self.0.lock();
-        if g.1.insert(key.clone()) {
-            g.0.push_back(key);
-            while g.0.len() > RECENT_MAX {
-                if let Some(old) = g.0.pop_front() {
-                    g.1.remove(&old);
+        let (order, latest, next) = &mut *g;
+        *next += 1;
+        latest.insert(key.clone(), *next);
+        order.push_back((key, *next));
+        while latest.len() > RECENT_MAX {
+            if let Some((old, gen)) = order.pop_front() {
+                if latest.get(&old) == Some(&gen) {
+                    latest.remove(&old);
                 }
             }
+        }
+        if order.len() > 2 * RECENT_MAX {
+            order.retain(|(k, gen)| latest.get(k) == Some(gen));
         }
     }
 
     pub fn contains(&self, path: &str) -> bool {
-        self.0.lock().1.contains(&Self::key(path))
+        self.0.lock().1.contains_key(&Self::key(path))
     }
 }
 
@@ -835,5 +844,29 @@ mod tests {
         assert!(r.contains("/f/0") && r.contains(&format!("/f/{}", RECENT_MAX - 1)));
         let g = r.0.lock();
         assert_eq!((g.0.len(), g.1.len()), (RECENT_MAX, RECENT_MAX));
+    }
+
+    #[test]
+    fn relisted_paths_are_kept_as_recent() {
+        let r = Recent::default();
+        for i in 0..RECENT_MAX {
+            r.remember(&format!("/f/{i}"));
+        }
+        r.remember("/f/0");
+        r.remember("/f/new");
+        assert!(r.contains("/f/0"), "listed again, so newest");
+        assert!(!r.contains("/f/1"), "now the oldest, so gone");
+        assert!(r.contains("/f/new") && r.contains("/f/2"));
+    }
+
+    #[test]
+    fn relisting_does_not_grow_without_bound() {
+        let r = Recent::default();
+        for _ in 0..3 * RECENT_MAX {
+            r.remember("/f/0");
+        }
+        assert!(r.contains("/f/0"));
+        let g = r.0.lock();
+        assert!(g.0.len() <= 2 * RECENT_MAX && g.1.len() == 1);
     }
 }
