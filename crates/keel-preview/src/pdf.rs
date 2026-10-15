@@ -2,8 +2,8 @@ use crate::{Preview, Request, Rgba};
 use pdfium_render::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 
 static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
 /// Held for every use of `PDFIUM`: pdfium is not thread-safe, and pdfium-render's own
@@ -14,8 +14,11 @@ static LOCK: Mutex<()> = Mutex::new(());
 static CHILD: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// The child's own argument for `pdf_text_child`.
 const CHILD_ARG: &str = "--pdf-text-child";
-/// How long past the text cap a child may run before it is killed.
-const CHILD_GRACE: Duration = Duration::from_secs(10);
+/// How long past the text cap a child may run before it is killed. Must stay below keel_core's
+/// `ABANDON_AFTER` (5 s), so the child is killed and the reader returns before the job gives up.
+const CHILD_GRACE: Duration = Duration::from_secs(3);
+/// How long a preview waits for a text reader or another preview to let go of pdfium.
+const PREVIEW_WAIT: Duration = Duration::from_secs(10);
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -38,10 +41,26 @@ pub(crate) fn render(req: &Request) -> Preview {
     let Some(pdfium) = PDFIUM.get().and_then(Option::as_ref) else {
         return Preview::Missing(missing());
     };
-    let _pdfium = lock();
+    // A render hung in pdfium holds the lock for good: give up instead of queueing forever.
+    let Some(_pdfium) = lock_within(PREVIEW_WAIT) else {
+        return Preview::Error("PDF reader busy".into());
+    };
     match render_inner(req, pdfium) {
         Ok(preview) => preview,
         Err(error) => Preview::Error(error),
+    }
+}
+
+/// `lock()`, or None when `LOCK` stays held for `wait`.
+fn lock_within(wait: Duration) -> Option<MutexGuard<'static, ()>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match LOCK.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
     }
 }
 
@@ -116,7 +135,7 @@ pub(crate) fn text(path: &Path, out: &mut crate::extract::Sink) -> Result<(), cr
 }
 
 /// From now on `extract_text` reads PDFs in a child process, `program --pdf-text-child
-/// <path> <max_chars> <time_ms>`, whose `main` calls `pdf_text_child` first: a pdfium crash
+/// <path> <max_chars> <time_ms> <max_pdf_bytes>`, whose `main` calls `pdf_text_child` first: a pdfium crash
 /// or hang then ends only the child (`TextError::Failed`), never the window or the daemon.
 pub fn isolate_pdf_text(program: PathBuf) {
     *CHILD.write().unwrap_or_else(|e| e.into_inner()) = Some(program);
@@ -131,13 +150,20 @@ pub fn pdf_text_child() {
     if args.next().as_deref() != Some(CHILD_ARG.as_ref()) {
         return;
     }
-    let (Some(path), Some(max_chars), Some(time_ms)) = (
+    let (Some(path), Some(max_chars), Some(time_ms), Some(max_pdf_bytes)) = (
         args.next().map(PathBuf::from),
+        args.next().and_then(|a| a.to_str()?.parse().ok()),
         args.next().and_then(|a| a.to_str()?.parse().ok()),
         args.next().and_then(|a| a.to_str()?.parse().ok()),
     ) else {
         std::process::exit(64);
     };
+    // The child ends itself when its parent is gone (nobody left to kill it): a pdfium call
+    // hung on one page never gets back to the time check between pages.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(time_ms) + CHILD_GRACE + Duration::from_secs(1));
+        std::process::exit(5);
+    });
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
@@ -147,11 +173,12 @@ pub fn pdf_text_child() {
     }
     let cap = keel_core::TextCaps {
         max_chars,
+        max_pdf_bytes,
         time: Duration::from_millis(time_ms),
         ..keel_core::TEXT_CAPS
     };
     // Exit codes: 0 the text (after a truncated flag), 2 failed (the reason), 3 no reader,
-    // 4 too large (the size).
+    // 4 too large (the size), 5 out of time (the watchdog above).
     let (code, out) = match crate::extract::extract_text(&path, "pdf", &cap) {
         Ok(e) => (0, format!("{}{}", u8::from(e.truncated), e.text)),
         Err(crate::TextError::Failed(why)) => (2, why),
@@ -177,7 +204,8 @@ pub(crate) fn text_in_child(
         .arg(CHILD_ARG)
         .arg(path)
         .arg(cap.max_chars.to_string())
-        .arg(cap.time.as_millis().to_string());
+        .arg(cap.time.as_millis().to_string())
+        .arg(cap.max_pdf_bytes.to_string());
     let crashed = || Failed("the PDF reader crashed".into());
     Some(
         match crate::video::run_until(command, cap.time + CHILD_GRACE) {
@@ -200,6 +228,23 @@ pub(crate) fn text_in_child(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn child_is_killed_before_the_job_abandons_it() {
+        // keel_core's text_job ABANDON_AFTER: a child outliving it counts as an abandoned reader.
+        assert!(super::CHILD_GRACE < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn preview_lock_wait_gives_up() {
+        let held = super::lock();
+        let waited = std::thread::spawn(|| super::lock_within(Duration::from_millis(50)).is_none());
+        assert!(waited.join().unwrap());
+        drop(held);
+        assert!(super::lock_within(Duration::from_secs(5)).is_some());
+    }
+
     #[test]
     fn missing_pdfium_names_the_running_program() {
         let exe = std::env::current_exe().unwrap();

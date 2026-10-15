@@ -59,10 +59,11 @@ fn a_crashing_pdf_reader_ends_only_its_child() {
     assert_eq!(
         std::fs::read_to_string(&args).unwrap(),
         format!(
-            "--pdf-text-child\n{}\n{}\n{}\n",
+            "--pdf-text-child\n{}\n{}\n{}\n{}\n",
             pdf.display(),
             TEXT_CAPS.max_chars,
-            TEXT_CAPS.time.as_millis()
+            TEXT_CAPS.time.as_millis(),
+            TEXT_CAPS.max_pdf_bytes
         )
     );
     // A program that is not there.
