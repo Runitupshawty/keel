@@ -4149,6 +4149,32 @@ fn convert_image() {
     assert!(s(&h).dialog.is_none());
 }
 
+/// The convert dialog opens from the context menu and the palette; no conversion runs.
+#[test]
+fn convert_video() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("clip.mp4"), b"not really a video").unwrap();
+    let mut h = app(dir.path(), dir.path());
+    right_click_row(&mut h, "clip.mp4");
+    click(&mut h, "Convert video or audio…");
+    assert!(matches!(
+        s(&h).dialog,
+        Some(crate::dialogs::Dialog::ConvertVideo(_))
+    ));
+    click(&mut h, "Cancel");
+    assert!(s(&h).dialog.is_none());
+    sm(&mut h).tab_mut(0).click("clip.mp4", false, false);
+    key(&mut h, CMD_SHIFT, Key::P);
+    type_text(&mut h, "Convert video");
+    click(&mut h, "Convert video or audio…");
+    assert!(matches!(
+        s(&h).dialog,
+        Some(crate::dialogs::Dialog::ConvertVideo(_))
+    ));
+    click(&mut h, "Cancel");
+    assert!(s(&h).dialog.is_none());
+}
+
 /// The Azure account form is reachable through the cloud wizard and names each field.
 #[test]
 fn cloud_wizard_offers_azure_blob_and_its_key_fields() {
