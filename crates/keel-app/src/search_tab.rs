@@ -368,7 +368,12 @@ pub fn bar(
         "" => d.display(),
         name => name.to_owned(),
     });
-    let remote_scope = within.as_ref().is_some_and(|d| d.to_local_path().is_none());
+    // Backlog 2: a frozen library tab searches the freeze (`FrozenSearch`), never the platform's.
+    let frozen = within
+        .as_ref()
+        .and_then(crate::library::frozen_scope)
+        .is_some();
+    let remote_scope = !frozen && within.as_ref().is_some_and(|d| d.to_local_path().is_none());
     // Task 77: a file list tab searches its list: (shown, entries in the list).
     let list = (tab.filelist.as_ref()).map(|s| (s.label().to_owned(), s.len()));
     let shared = crate::bookmarks::published(ui.ctx()); // Task 76
@@ -384,13 +389,16 @@ pub fn bar(
         if backends {
             let combo = egui::ComboBox::from_id_salt("search-backend")
                 .width(110.0)
-                .selected_text(if tab.library_search {
+                .selected_text(if tab.library_search || frozen {
                     crate::i18n::tr("tab.library")
                 } else {
                     platform
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut tab.library_search, false, platform);
+                    ui.add_enabled_ui(!frozen, |ui| {
+                        ui.selectable_value(&mut tab.library_search, false, platform)
+                            .on_disabled_hover_text(crate::i18n::tr("search_tab.frozen_tip"));
+                    });
                     // The library keeps to local folders only (`LibSearch`).
                     ui.add_enabled_ui(library && !remote_scope, |ui| {
                         ui.selectable_value(

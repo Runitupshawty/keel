@@ -1283,3 +1283,127 @@ fn collection_tabs_and_their_drops() {
     tab.library_search = false;
     assert_eq!(crate::pane::collection_drop(&drag, 0, &tab, None), None);
 }
+
+/// A freeze's index under `<tmp>/data`: source `Docs` held `docs/a-report.txt` and
+/// `b-report.txt` when frozen; `docs/a-report.txt` has gone from disk (and the live index) since.
+fn frozen_fixture(name: &str) -> (PathBuf, Arc<Library>, SourceId, i64) {
+    let tmp = temp(name);
+    let src = tmp.join("src");
+    std::fs::create_dir_all(src.join("docs")).unwrap();
+    std::fs::write(src.join("docs").join("a-report.txt"), "a").unwrap();
+    std::fs::write(src.join("b-report.txt"), "b").unwrap();
+    let lib = Library::open(&tmp.join("data"), "test").unwrap();
+    lib.set_hash_after_walk(false);
+    let id = lib
+        .add_source(SourceDef {
+            label: "Docs".into(),
+            root: VPath::local(&src),
+            kind: SourceKind::Folder,
+            include_hidden: false,
+            ignore: Vec::new(),
+            poll_secs: None,
+            hash_shares: false,
+        })
+        .unwrap();
+    let index = |lib: &Library| {
+        let job = lib.index(&id).unwrap();
+        assert_eq!(lib.jobs().wait(job).unwrap().status, JobStatus::Done);
+    };
+    index(&lib);
+    let freeze = lib.freeze(&id).unwrap().id;
+    std::fs::remove_file(src.join("docs").join("a-report.txt")).unwrap();
+    index(&lib);
+    (tmp, Arc::new(lib), id, freeze)
+}
+
+#[test]
+fn frozen_search_keeps_to_the_freeze_and_the_folder() {
+    let (_tmp, lib, id, freeze) = frozen_fixture("frozen-search");
+    let search = |rel: &str| {
+        let s = FrozenSearch {
+            backend: LibraryBackend::InProcess(lib.clone()),
+            source: id.clone(),
+            freeze,
+            rel: rel.into(),
+        };
+        let q = Query {
+            text: " report ".into(),
+            max: 100,
+            ..Query::default()
+        };
+        let mut paths: Vec<String> = (s.query(&q).unwrap().iter())
+            .map(|h| h.path.display())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let at = |rel: &str| vlib::path(&vlib::frozen(&id.0, freeze), rel).display();
+    assert_eq!(
+        search(""),
+        [at("b-report.txt"), at("docs/a-report.txt")],
+        "the freeze still holds the deleted file"
+    );
+    assert_eq!(search("docs"), [at("docs/a-report.txt")]);
+    assert!(search("doc").is_empty(), "whole folder names");
+}
+
+/// A pane's search in a frozen library tab runs on the freeze, not the platform's searcher.
+#[test]
+fn search_in_a_frozen_tab_uses_the_freeze() {
+    struct Platform;
+    impl Searcher for Platform {
+        fn query(&self, _: &Query) -> anyhow::Result<Vec<Hit>> {
+            Ok(vec![Hit {
+                path: VPath::local(std::env::temp_dir().join("platform-report.txt")),
+                is_dir: false,
+                size: 1,
+                modified: None,
+                snippet: None,
+            }])
+        }
+        fn available(&self) -> bool {
+            true
+        }
+    }
+    let (tmp, lib, id, freeze) = frozen_fixture("frozen-tab");
+    let mut s = state_with(&lib, &tmp);
+    s.searcher = Some(Arc::new(Platform));
+    s.tab_mut(0).dir = vlib::path(&vlib::frozen(&id.0, freeze), "docs");
+    s.run(0, Action::SearchIn("report".into()));
+    if let TabKind::Search { due, .. } = &mut s.tab_mut(0).kind {
+        *due = Some(Instant::now());
+    }
+    s.tick();
+    pump_until(&mut s, "searched", |s| !s.tab(0).loading);
+    let tab = s.tab(0);
+    assert!(tab.error.is_none(), "{:?}", tab.error);
+    let paths: Vec<String> = tab.entries().iter().map(|e| e.path.display()).collect();
+    assert_eq!(
+        paths,
+        [vlib::path(&vlib::frozen(&id.0, freeze), "docs/a-report.txt").display()]
+    );
+
+    // No library open: the tab says so rather than searching the machine.
+    s.library.backend = None;
+    s.run(0, Action::SearchIn("report".into()));
+    if let TabKind::Search { due, .. } = &mut s.tab_mut(0).kind {
+        *due = Some(Instant::now());
+    }
+    s.tick();
+    assert_eq!(s.tab(0).error.as_deref(), Some("The library is not open"));
+}
+
+#[test]
+fn frozen_scope_names_a_frozen_folder_only() {
+    let at = |s: &str| VPath::parse(s).unwrap();
+    assert_eq!(
+        frozen_scope(&at("library://src@3/docs")),
+        Some((SourceId("src".into()), 3, "docs".into()))
+    );
+    assert_eq!(
+        frozen_scope(&at("library://src@3/")),
+        Some((SourceId("src".into()), 3, String::new()))
+    );
+    assert_eq!(frozen_scope(&at("library://src/docs")), None);
+    assert_eq!(frozen_scope(&VPath::local(std::env::temp_dir())), None);
+}

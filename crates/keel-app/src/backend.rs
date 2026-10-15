@@ -577,6 +577,49 @@ impl LibraryBackend {
         }
     }
 
+    /// The records freeze `freeze` of `source` holds whose names contain every word of
+    /// `text`, on `library://<source>@<freeze>/<rel>` paths (the daemon's `freezes.search`).
+    pub fn search_frozen(
+        &self,
+        source: &SourceId,
+        freeze: i64,
+        text: &str,
+        max: usize,
+    ) -> Result<Vec<keel_search::Hit>> {
+        let auth = keel_vfs::library::frozen(&source.0, freeze);
+        let hit = |path, is_dir, size, modified| keel_search::Hit {
+            path,
+            is_dir,
+            size,
+            modified: crate::library::entry_of_time(modified),
+            snippet: None,
+        };
+        match self {
+            LibraryBackend::InProcess(lib) => {
+                let src = lib
+                    .source(source)
+                    .context("this source is no longer in the library")?;
+                let hits = lib.search_frozen(source, freeze, text, max)?;
+                Ok(hits
+                    .into_iter()
+                    .map(|h| {
+                        let rel = src.relative(&h.path).unwrap_or_default();
+                        let path = keel_vfs::library::path(&auth, &rel);
+                        hit(path, h.is_dir, h.size, h.modified)
+                    })
+                    .collect())
+            }
+            LibraryBackend::Daemon(r) => {
+                let params = json!({"id": source.0, "freeze": freeze, "query": text, "max": max});
+                let hits: Vec<api::EntryInfo> = r.call("freezes.search", params)?;
+                Ok(hits
+                    .into_iter()
+                    .map(|e| hit(vpath_of(&e.path), e.is_dir, e.size, e.modified))
+                    .collect())
+            }
+        }
+    }
+
     /// The real path of a `library://` path, or why it cannot be reached now.
     pub fn resolve(&self, source: &str, rel: &str) -> Result<VPath> {
         let (label, root, status) = match self {

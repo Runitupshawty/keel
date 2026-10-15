@@ -1188,11 +1188,24 @@ impl AppState {
             .then(|| self.library.backend.clone())
             .flatten()
             .map(|b| Arc::new(crate::library::LibSearch(b)) as Arc<dyn Searcher>);
+        // Backlog 2: a frozen library tab searches the freeze under its folder, not the machine.
+        let scope = within.as_ref().and_then(crate::library::frozen_scope);
+        let frozen = (scope.clone()).zip(self.library.backend.clone()).map(
+            |((source, freeze, rel), backend)| {
+                Arc::new(crate::library::FrozenSearch {
+                    backend,
+                    source,
+                    freeze,
+                    rel,
+                }) as Arc<dyn Searcher>
+            },
+        );
         // Task 77: a file list tab searches the list's entries (an empty query lists them all).
         let filelist = (tab.filelist.clone()).map(|s| s as Arc<dyn Searcher>);
         let searcher = match self.searcher.clone() {
+            _ if frozen.is_some() => frozen,
             _ if filelist.is_some() => filelist,
-            _ if tab.library_search && library.is_none() => {
+            _ if scope.is_some() || (tab.library_search && library.is_none()) => {
                 tab.loading = false;
                 tab.error = Some("The library is not open".into());
                 *due = None;
@@ -1214,7 +1227,7 @@ impl AppState {
         // Task 76: the tab's filter and match toggles; a filter alone also searches.
         use crate::search_filters::Target;
         let target = match &searcher {
-            _ if tab.library_search => Target::Library,
+            _ if tab.library_search || scope.is_some() => Target::Library,
             Some(s) => Target::system(s.name()),
             None => Target::Plain,
         };
