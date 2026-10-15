@@ -31,6 +31,7 @@ pub use model::{Column, FileType, Model};
 use keel_vfs::du::{self, NodeId, Root, ScanHandle, ScanOptions, Tree};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -204,6 +205,66 @@ impl DuSettings {
     }
 }
 
+/// What the Export menu saves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    Items,
+    FileTypes,
+    Largest,
+    Report,
+}
+
+impl ExportKind {
+    pub const ALL: [Self; 4] = [Self::Items, Self::FileTypes, Self::Largest, Self::Report];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Items => "Items…",
+            Self::FileTypes => "File types…",
+            Self::Largest => "Largest files…",
+            Self::Report => "HTML report…",
+        }
+    }
+
+    pub fn default_name(self) -> &'static str {
+        match self {
+            Self::Items => "disk-usage.csv",
+            Self::FileTypes => "file-types.csv",
+            Self::Largest => "largest-files.csv",
+            Self::Report => "disk-usage.html",
+        }
+    }
+}
+
+/// Saves `kind` of `tree` to `path` (atomically): a list as CSV or JSON by the file's
+/// extension, the report as HTML.
+pub fn export_to(
+    tree: &Tree,
+    kind: ExportKind,
+    path: &Path,
+    size_on_disk: bool,
+) -> anyhow::Result<()> {
+    use du::export::{self, List};
+    let options = export::Options {
+        size_on_disk,
+        ..Default::default()
+    };
+    let list = match kind {
+        ExportKind::Items => List::Tree,
+        ExportKind::FileTypes => List::Types,
+        ExportKind::Largest => List::Largest,
+        ExportKind::Report => {
+            let ext = path.extension().and_then(|e| e.to_str());
+            let ext = ext.map(str::to_ascii_lowercase);
+            if !matches!(ext.as_deref(), Some("html" | "htm")) {
+                anyhow::bail!("{}: a report ends in .html or .htm", path.display());
+            }
+            return du::report::save(tree, options, path);
+        }
+    };
+    export::save(tree, list, options, path)
+}
+
 /// A scan on its worker.
 struct Scanning {
     roots: Vec<Root>,
@@ -271,6 +332,10 @@ pub struct DiskUsage {
     pub fallback: Option<steps::Fallback>,
     /// The last steps' outcome, shown until dismissed.
     pub note: Option<String>,
+    /// An export on its worker: the file's name and its outcome.
+    exporting: Option<(String, Receiver<anyhow::Result<()>>)>,
+    /// The last export's outcome ("Saved disk-usage.csv"), in the status line.
+    pub message: Option<String>,
 }
 
 impl DiskUsage {
@@ -344,6 +409,31 @@ impl DiskUsage {
         }
     }
 
+    /// Saves `kind` of the shown scan to `path` on a worker (a big scan never blocks the
+    /// UI); [`poll`](Self::poll) takes in the outcome. Ignored while an export runs.
+    pub fn export(&mut self, kind: ExportKind, path: PathBuf, physical: bool) {
+        let Some(model) = &self.model else { return };
+        if self.exporting.is_some() {
+            return;
+        }
+        let tree = model.tree.clone();
+        let name = (path.file_name()).map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into(),
+        );
+        let (tx, rx) = channel();
+        crate::worker::spawn("keel-du-export", move || {
+            let _ = tx.send(export_to(&tree, kind, &path, physical));
+        });
+        self.message = None;
+        self.exporting = Some((name, rx));
+    }
+
+    /// An export is running.
+    pub fn is_exporting(&self) -> bool {
+        self.exporting.is_some()
+    }
+
     /// Takes in a finished scan and finished metadata reads. Called every frame the
     /// window is open; repaints while a scan runs.
     pub fn poll(&mut self, ctx: &egui::Context, settings: &DuSettings) {
@@ -379,6 +469,24 @@ impl DiskUsage {
                 Err(TryRecvError::Disconnected) => self.meta = None,
             }
         }
+        if let Some((name, rx)) = &self.exporting {
+            let result = match rx.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("The export stopped unexpectedly"))
+                }
+            };
+            match result {
+                Ok(()) => self.message = Some(format!("Saved {name}")),
+                Err(e) => self.error = Some(format!("Could not export: {e:#}")),
+            }
+            self.exporting = None;
+            ctx.request_repaint();
+        }
     }
 
     fn show(&mut self, scanned: Scanned, roots: Vec<Root>, settings: &DuSettings) {
@@ -393,6 +501,7 @@ impl DiskUsage {
         self.descriptions = scanned.descriptions;
         self.roots = roots;
         self.types_key = None;
+        self.message = None;
         self.generation += 1;
         self.meta_asked.clear();
     }

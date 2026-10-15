@@ -1,5 +1,5 @@
 use super::model::{attributes, Column, Model, NO_EXTENSION, UNREGISTERED};
-use super::{DiskUsage, DuCmd, DuSettings, Layout};
+use super::{export_to, DiskUsage, DuCmd, DuSettings, ExportKind, Layout};
 use crate::keys::Action;
 use keel_vfs::du::{self, NodeId, Root, ScanHandle, ScanOptions};
 use std::collections::BTreeSet;
@@ -541,4 +541,74 @@ fn the_chart_follows_the_tree_lists_selection() {
         h.state().0.chart.highlighted(),
         ["bin".to_owned()].as_slice()
     );
+}
+
+#[test]
+fn export_to_writes_every_list_and_the_report() {
+    let (_dir, model) = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let tree = &model.tree;
+
+    let items = out.path().join("items.csv");
+    export_to(tree, ExportKind::Items, &items, false).unwrap();
+    let text = std::fs::read_to_string(&items).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].to_ascii_lowercase().contains("path"),
+        "a header: {}",
+        lines[0]
+    );
+    // root, nested, deeper and five files at least.
+    assert!(lines.len() > 8, "a row per item: {text}");
+    assert!(text.contains("other.txt") && text.contains("a.log"));
+
+    let types = out.path().join("types.json");
+    export_to(tree, ExportKind::FileTypes, &types, false).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&types).unwrap()).unwrap();
+    assert!(json.to_string().contains("bin"));
+
+    let largest = out.path().join("largest.csv");
+    export_to(tree, ExportKind::Largest, &largest, false).unwrap();
+    let text = std::fs::read_to_string(&largest).unwrap();
+    let first = text.lines().nth(1).unwrap();
+    assert!(
+        first.contains("large.bin"),
+        "the biggest file first: {text}"
+    );
+
+    let report = out.path().join("report.html");
+    export_to(tree, ExportKind::Report, &report, false).unwrap();
+    let html = std::fs::read_to_string(&report).unwrap();
+    assert!(html.to_ascii_lowercase().starts_with("<!doctype html>"));
+
+    let txt = out.path().join("report.txt");
+    assert!(export_to(tree, ExportKind::Report, &txt, false).is_err());
+    assert!(!txt.exists());
+}
+
+#[test]
+fn window_export_runs_off_the_ui_thread() {
+    let (_dir, model) = fixture();
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("disk-usage.csv");
+    let mut du = DiskUsage {
+        model: Some(model),
+        ..Default::default()
+    };
+    du.export(ExportKind::Items, path.clone(), false);
+    assert!(du.is_exporting());
+    let ctx = egui::Context::default();
+    let settings = DuSettings::default();
+    for _ in 0..500 {
+        du.poll(&ctx, &settings);
+        if du.message.is_some() || du.error.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(du.error, None);
+    assert_eq!(du.message.as_deref(), Some("Saved disk-usage.csv"));
+    assert!(!du.is_exporting());
+    assert!(path.exists());
 }
