@@ -79,6 +79,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
 pub struct FileRow {
     /// Valid for the tree the row was made from (until it is compacted).
     pub node: NodeId,
+    #[serde(serialize_with = "super::lossy_path")]
     pub path: PathBuf,
     /// Lowercase, "" for none.
     pub extension: String,

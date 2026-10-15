@@ -113,6 +113,7 @@ impl Group {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Skipped {
+    #[serde(serialize_with = "super::lossy_path")]
     pub path: PathBuf,
     pub reason: String,
 }

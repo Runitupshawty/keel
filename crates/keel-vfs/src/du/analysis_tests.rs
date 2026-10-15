@@ -734,3 +734,58 @@ fn permissions_json_has_the_csv_rows() {
     let json_paths: Vec<&str> = rows.iter().map(|r| r["path"].as_str().unwrap()).collect();
     assert_eq!(csv_paths, json_paths);
 }
+
+/// A path that is not UTF-8 (never created on disk: APFS refuses such names).
+#[cfg(unix)]
+fn non_utf8_path() -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_vec(b"/x/bad\xff.txt".to_vec()))
+}
+
+#[cfg(unix)]
+#[test]
+fn duplicates_json_takes_non_utf8_paths() {
+    let row = analysis::FileRow {
+        node: 0,
+        path: non_utf8_path(),
+        extension: "txt".into(),
+        bytes: 1,
+        allocated: 1,
+        modified_ns: None,
+    };
+    let report = duplicates::Report {
+        groups: vec![duplicates::Group {
+            files: vec![row.clone(), row],
+            algorithm: Algorithm::default(),
+            digest: "d".into(),
+            probable: false,
+        }],
+        skipped: vec![duplicates::Skipped {
+            path: non_utf8_path(),
+            reason: "r".into(),
+        }],
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    duplicates::write_json(&report, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out.matches("bad\u{fffd}.txt").count(), 3, "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn permissions_json_takes_non_utf8_paths() {
+    let report = permissions::Report {
+        rows: vec![permissions::Row {
+            node: 0,
+            path: non_utf8_path(),
+            permissions: None,
+            error: None,
+        }],
+        cancelled: false,
+    };
+    let mut out = Vec::new();
+    permissions::write_json(&report, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("bad\u{fffd}.txt"), "{out}");
+}
