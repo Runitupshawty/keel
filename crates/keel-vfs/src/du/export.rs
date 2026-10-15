@@ -367,14 +367,35 @@ pub fn write(
 }
 
 /// Writes `path` through a temporary file next to it, replacing it only once everything
-/// was written.
+/// was written. An existing file keeps its mode, a new one gets the process umask, and a
+/// symbolic link is written through (its target is replaced, the link stays).
+// shortcut: a hard-linked file is still split from its other links on overwrite; write in
+// place if that ever matters.
 pub fn atomic_write(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+    let is_link = path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink());
+    // A dangling link has no target to resolve: replace the link itself, as before.
+    let resolved = is_link.then(|| std::fs::canonicalize(path).ok()).flatten();
+    let path = resolved.as_deref().unwrap_or(path);
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    let tmp = tempfile::NamedTempFile::new_in(dir)
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // tempfile passes this to open(2), so the umask applies (it defaults to 0600).
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let tmp = builder
+        .tempfile_in(dir)
         .with_context(|| format!("cannot write in {}", dir.display()))?;
+    #[cfg(unix)]
+    if let Ok(old) = std::fs::metadata(path) {
+        tmp.as_file().set_permissions(old.permissions())?;
+    }
     {
         let mut w = BufWriter::new(tmp.as_file());
         write(&mut w)?;
