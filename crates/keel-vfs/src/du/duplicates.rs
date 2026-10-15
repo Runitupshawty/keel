@@ -11,7 +11,7 @@
 //! an action.
 
 use super::analysis::{csv_cell, hex, FileRow};
-use super::{attr, flag, NodeKind, ScanHandle, Tree};
+use super::{attr, flag, NodeId, NodeKind, ScanHandle, Tree};
 use serde::Serialize;
 use sha2::Digest as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -141,25 +141,31 @@ type Key = [u8; 32];
 pub fn find(tree: &Tree, options: &Options, cache: &HashCache, handle: &ScanHandle) -> Report {
     handle.start();
     let mut out = Report::default();
-    let mut by_size: BTreeMap<u64, Vec<FileRow>> = BTreeMap::new();
+    let mut by_size: BTreeMap<u64, Vec<NodeId>> = BTreeMap::new();
     let mut names = HashSet::new();
     for (id, n) in tree.nodes() {
         if n.kind != NodeKind::File || n.size < options.min_size.max(1) {
             continue;
         }
         // Placeholders, links followed to a file, and the further names of a hard-linked
-        // file (the first name stands for it).
-        if n.has(flag::CLOUD | flag::FOLLOWED | flag::HARDLINK_DUP)
+        // file: the first real name stands for it. Not HARDLINK_DUP: with links followed,
+        // a followed link can be the group's first name and the real file a "dup".
+        if n.has(flag::CLOUD | flag::FOLLOWED)
             || n.attributes & attr::CLOUD != 0
             || tree.link_id(id).is_some_and(|k| !names.insert(k))
         {
             continue;
         }
-        if let Some(row) = FileRow::from_tree(tree, id) {
-            by_size.entry(n.size).or_default().push(row);
-        }
+        by_size.entry(n.size).or_default().push(id);
     }
-    'sizes: for files in by_size.into_values().rev().filter(|v| v.len() > 1) {
+    // Rows (owned paths) only for sizes shared by two or more files.
+    let by_size = by_size.into_values().rev().filter(|v| v.len() > 1);
+    let by_size = by_size.map(|ids| -> Vec<FileRow> {
+        (ids.into_iter())
+            .filter_map(|id| FileRow::from_tree(tree, id))
+            .collect()
+    });
+    'sizes: for files in by_size.filter(|v| v.len() > 1) {
         let mut prefix: BTreeMap<Key, Vec<FileRow>> = BTreeMap::new();
         for file in files {
             if handle.is_cancelled() {
