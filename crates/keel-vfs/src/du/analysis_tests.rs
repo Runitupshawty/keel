@@ -406,6 +406,28 @@ fn duplicates_by_size_prefix_and_full_hash() {
     assert_eq!(blake.groups[0].digest, blake3::hash(&big).to_hex().as_str());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_followed_link_listed_first_does_not_hide_a_duplicate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    let bytes = pattern(4_000, 7);
+    put(&r.join("z.txt"), &bytes);
+    put(&r.join("y.txt"), &bytes);
+    std::os::unix::fs::symlink(r.join("z.txt"), r.join("a-link")).unwrap();
+    let opts = ScanOptions {
+        follow_symlinks: true,
+        count_hard_links_once: true,
+        ..ScanOptions::default()
+    };
+    let t = scan_at(r, &opts);
+    let rep = duplicates::find(&t, &dup_options(), &HashCache::new(), &ScanHandle::new());
+    assert_eq!(rep.groups.len(), 1, "{:?}", rep.groups);
+    let mut names = group_names(&rep.groups[0]);
+    names.sort();
+    assert_eq!(names, ["y.txt", "z.txt"]);
+}
+
 #[test]
 fn duplicates_sparse_hashing_marks_probable_and_verify_reads_whole() {
     let tmp = tempfile::tempdir().unwrap();
