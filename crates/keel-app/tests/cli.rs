@@ -921,6 +921,101 @@ fn du_exports_and_report_unattended() {
     assert_eq!(v["excluded"], 1, "{v}");
 }
 
+/// `--save-duplicates-to` and `--save-permissions-to` export the duplicate files and the
+/// permissions of a scan.
+#[test]
+fn du_exports_duplicates_and_permissions() {
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, body: &[u8]| std::fs::write(dir.path().join(name), body).unwrap();
+    file("copy-a.txt", b"the same bytes");
+    file("copy-b.txt", b"the same bytes");
+    file("unique.txt", b"different bytes");
+    let out = tempfile::tempdir().unwrap();
+    let o = |name: &str| s(&out.path().join(name));
+    let root = s(dir.path());
+    let (dups, perms) = (o("d.csv"), o("p.csv"));
+    let run = env.run(&[
+        "du",
+        "--scan",
+        &root,
+        "--save-duplicates-to",
+        &dups,
+        "--save-permissions-to",
+        &perms,
+        "--quiet",
+    ]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run.stdout.is_empty());
+    let csv = std::fs::read_to_string(&dups).unwrap();
+    assert!(csv.starts_with("group,status,"), "{csv}");
+    assert!(
+        csv.contains("copy-a.txt") && csv.contains("copy-b.txt"),
+        "{csv}"
+    );
+    assert!(!csv.contains("unique.txt"), "{csv}");
+    let csv = std::fs::read_to_string(&perms).unwrap();
+    assert!(csv.starts_with("path,owner,"), "{csv}");
+    for name in ["copy-a.txt", "copy-b.txt", "unique.txt"] {
+        assert!(csv.lines().any(|l| l.contains(name)), "{name}: {csv}");
+    }
+
+    // JSON duplicates, and --bom on the permissions CSV.
+    let (json, bom) = (o("d.json"), o("bom.csv"));
+    let args = [
+        "du",
+        "--scan",
+        &root,
+        "--save-duplicates-to",
+        &json,
+        "--save-permissions-to",
+        &bom,
+        "--bom",
+        "-q",
+    ];
+    env.ok(&args);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    assert!(v.to_string().contains("copy-b.txt"), "{v}");
+    assert!(!v.to_string().contains("unique.txt"), "{v}");
+    let csv = std::fs::read_to_string(&bom).unwrap();
+    assert!(csv.starts_with("\u{feff}path,owner,"), "{csv}");
+
+    // Usage errors: nothing is written.
+    let code = |args: &[&str]| env.run(args).status.code();
+    let pj = o("p.json");
+    let run = env.run(&["du", "--scan", &root, "--save-permissions-to", &pj]);
+    assert_eq!(run.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("permissions are exported as CSV"),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let dt = o("d.txt");
+    assert_eq!(
+        code(&["du", "--scan", &root, "--save-duplicates-to", &dt]),
+        Some(2)
+    );
+    let same = o("same.csv");
+    let twice = [
+        "du",
+        "--scan",
+        &root,
+        "--save-duplicates-to",
+        &same,
+        "--save-permissions-to",
+        &same,
+    ];
+    assert_eq!(code(&twice), Some(2));
+    for f in ["p.json", "d.txt", "same.csv"] {
+        assert!(!out.path().join(f).exists(), "{f}");
+    }
+}
+
 /// Task 86: `--strict` exits 3 when a folder could not be read (0 without it).
 #[test]
 fn du_strict_exits_3_for_a_partial_scan() {
