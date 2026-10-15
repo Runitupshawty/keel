@@ -675,3 +675,40 @@ fn counted_files_leave_out_further_hard_link_names() {
     let counted = (t.nodes()).filter(|(id, _)| counted_file(&t, *id)).count();
     assert_eq!(counted, 1);
 }
+
+#[test]
+fn permissions_json_has_the_csv_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    put(&r.join("sub/file.txt"), b"x");
+    put(&r.join("other.txt"), b"y");
+    let t = scan_at(r, &ScanOptions::default());
+    let rep = permissions::scan(&t, true, &ScanHandle::new());
+    assert_eq!(rep.rows.len(), 4);
+
+    let mut csv = Vec::new();
+    permissions::write_csv(&rep, &mut csv).unwrap();
+    let csv = String::from_utf8(csv).unwrap();
+    let mut json = Vec::new();
+    permissions::write_json(&rep, &mut json).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let rows = json["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), rep.rows.len());
+
+    // The CSV has one line per entry, one for an item without entries.
+    let lines: Vec<&str> = csv.lines().skip(1).collect();
+    let entries: usize = (rows.iter())
+        .map(|r| {
+            r["permissions"]["entries"]
+                .as_array()
+                .map_or(1, |e| e.len().max(1))
+        })
+        .sum();
+    assert_eq!(lines.len(), entries);
+    let mut csv_paths: Vec<&str> = (lines.iter())
+        .map(|l| l.split(',').next().unwrap().trim_matches('"'))
+        .collect();
+    csv_paths.dedup();
+    let json_paths: Vec<&str> = rows.iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(csv_paths, json_paths);
+}

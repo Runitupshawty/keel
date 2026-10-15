@@ -1921,6 +1921,10 @@ pub enum DuList {
     Largest,
     /// The HTML report (format is ignored).
     Report,
+    /// The duplicate files, by group (hashes file contents: can take a while).
+    Duplicates,
+    /// Each file's and folder's owner and permissions.
+    Permissions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

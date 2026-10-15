@@ -209,6 +209,35 @@ pub(crate) fn export(ctx: &Ctx, p: DuExportParams) -> Result<DuExport> {
             options.top = p.top.unwrap_or(20);
             du::report::write(&tree, options, &mut out)
         }
+        DuList::Duplicates | DuList::Permissions => (|| -> anyhow::Result<()> {
+            use std::io::Write;
+            let csv = format == DuFormat::Csv;
+            if csv && p.bom {
+                out.write_all("\u{feff}".as_bytes())?;
+            }
+            if p.list == DuList::Duplicates {
+                use du::duplicates;
+                let found = duplicates::find(
+                    &tree,
+                    &duplicates::Options::default(),
+                    &duplicates::HashCache::new(),
+                    &du::ScanHandle::new(),
+                );
+                if csv {
+                    duplicates::write_csv(&found, &mut out)?;
+                } else {
+                    duplicates::write_json(&found, &mut out)?;
+                }
+            } else {
+                let found = du::permissions::scan(&tree, true, &du::ScanHandle::new());
+                if csv {
+                    du::permissions::write_csv(&found, &mut out)?;
+                } else {
+                    du::permissions::write_json(&found, &mut out)?;
+                }
+            }
+            Ok(())
+        })(),
         list => {
             let list = match list {
                 DuList::Tree => List::Tree,

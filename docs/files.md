@@ -490,7 +490,7 @@ One scan can write several files, for a spreadsheet, a script or a person:
 - `--save-types-to FILE.csv|.json`: the file types, one row per extension with its files, size, size on disk and share.
 - `--save-largest-to FILE.csv|.json`: the largest files (`--top N`, 100 by default; `--top 0` all).
 - `--save-duplicates-to FILE.csv|.json`: the duplicate files of the scan (same size, then the same BLAKE3 hash; a file over 64 MiB is compared by 16 samples and marked probable). CSV has one row per file with its group number, status (duplicates or probable duplicates), hash algorithm and digest, full path, extension, size and size on disk; JSON holds the groups with their files and the files that could not be read.
-- `--save-permissions-to FILE.csv`: each file's and folder's owner, group, mode (Unix), inheritance, whether anyone can write to it, and one row per access entry (trustee, SID, allow or deny, access, inherited, applies to); an item that could not be read has its error. Permissions are exported as CSV only.
+- `--save-permissions-to FILE.csv|.json`: each file's and folder's owner, group, mode (Unix), inheritance, whether anyone can write to it, and one row per access entry (trustee, SID, allow or deny, access, inherited, applies to); an item that could not be read has its error. JSON holds one object per item with its access entries nested.
 - `--report FILE.html`: a report to read in any browser: the totals, each scanned folder or drive, the top folders with a bar chart, the file types and the largest files (`--top N`, 20 by default). It is one file with no scripts and nothing loaded from elsewhere, and it follows the system's light or dark mode. `--mail` then opens a new mail in the default mail client with a short summary and where the report was saved; nothing is attached or sent, so attach the report before sending it.
 
 CSV files are UTF-8 with every field quoted and Windows line ends; `--bom` starts them with a byte order mark, which Excel needs to read non-English names correctly. A name starting with `=`, `+`, `-` or `@` gets a leading `'` in CSV so a spreadsheet shows it rather than running it as a formula. Hard-link names counted elsewhere are left out of the file types and largest files. Every file is written in one step (a temporary file renamed), so an existing file is replaced only by a complete one.
@@ -501,7 +501,9 @@ For scheduled runs: the output paths and filters are checked before the scan sta
 keel du --scan D:\ --exclude-path D:\Backups --report D:\Reports\disk.html --save-types-to D:\Reports\types.csv --bom --quiet --strict
 ```
 
-Scripts and agents can also run scans through the API: `du.scan`, `du.result` and `du.export` ([api.md](api.md#operations)).
+With `--json`, the summary also gives the number of duplicate groups and the bytes they would free (`duplicates`: `groups`, `reclaimable`) when the duplicates were exported.
+
+Scripts and agents can also run scans through the API: `du.scan`, `du.result` and `du.export`, which also exports the duplicate files and the permissions ([api.md](api.md#operations)).
 
 A folder that cannot be read counts as empty and the last line says how many there were; folders deeper than 512 levels are not entered.
 

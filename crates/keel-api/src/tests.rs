@@ -2597,6 +2597,41 @@ fn disk_usage_scan_result_and_export() {
     assert_eq!(done(&ids[crate::du::KEEP])["state"], "done");
 }
 
+/// `du.export` lists the duplicate files and the permissions as CSV and JSON.
+#[test]
+fn du_export_lists_duplicates_and_permissions() {
+    let f = fixture(None);
+    let ctx = &f.ctx;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, body: &[u8]| std::fs::write(dir.path().join(name), body).unwrap();
+    file("copy-a.txt", b"the same bytes");
+    file("copy-b.txt", b"the same bytes");
+    file("unique.txt", b"different bytes");
+    let started = call(ctx, "du.scan", json!({"paths": [s(dir.path())]})).unwrap();
+    let id = started["id"].clone();
+    let r = call(ctx, "du.result", json!({"id": id, "wait_ms": 10_000})).unwrap();
+    assert_eq!(r["state"], "done", "{r}");
+    let export = |list: &str, format: &str| -> String {
+        let params = json!({"id": id, "list": list, "format": format});
+        let e = call(ctx, "du.export", params).unwrap();
+        assert_eq!(e["format"], format);
+        e["content"].as_str().unwrap().to_owned()
+    };
+    let csv = export("duplicates", "csv");
+    assert!(
+        csv.contains("copy-a.txt") && csv.contains("copy-b.txt"),
+        "{csv}"
+    );
+    assert!(!csv.contains("unique.txt"), "{csv}");
+    let json: Value = serde_json::from_str(&export("duplicates", "json")).unwrap();
+    assert_eq!(json["groups"].as_array().unwrap().len(), 1, "{json}");
+    let csv = export("permissions", "csv");
+    assert!(csv.starts_with("path,owner,"), "{csv}");
+    assert!(csv.contains("unique.txt"), "{csv}");
+    let json: Value = serde_json::from_str(&export("permissions", "json")).unwrap();
+    assert!(!json["rows"].as_array().unwrap().is_empty(), "{json}");
+}
+
 /// Task 76: views (bookmarks) are created, updated and deleted through the API, preview
 /// first; refused input is a typed error at the preview; MCP lists the new tools.
 #[test]

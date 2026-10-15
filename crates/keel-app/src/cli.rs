@@ -286,8 +286,8 @@ pub struct DuArgs {
     /// algorithm and digest) to FILE.csv or FILE.json.
     #[arg(long, value_name = "FILE")]
     pub save_duplicates_to: Option<PathBuf>,
-    /// Export each file's and folder's owner and permissions to FILE.csv.
-    #[arg(long, value_name = "FILE.csv")]
+    /// Export each file's and folder's owner and permissions to FILE.csv or FILE.json.
+    #[arg(long, value_name = "FILE")]
     pub save_permissions_to: Option<PathBuf>,
     /// Write an HTML report (totals, top folders, file types, largest files, a chart).
     #[arg(long, value_name = "FILE.html")]
@@ -1157,7 +1157,7 @@ mod tests {
         // Folder sizes from the index export nothing.
         assert!(parse(&["du", "x", "--save-duplicates-to", "d.csv"]).is_err());
         assert!(parse(&["du", "x", "--save-permissions-to", "p.csv"]).is_err());
-        // A .json permissions file and one file for two outputs are usage errors when
+        // A .txt export file and one file for two outputs are usage errors when
         // the scan starts (exit 2): tests/cli.rs du_exports_duplicates_and_permissions.
     }
 

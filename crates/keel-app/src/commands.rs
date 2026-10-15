@@ -653,14 +653,9 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
     let duplicates_format = (a.save_duplicates_to.as_ref())
         .map(|p| export::Format::from_path(p).map_err(|e| usage(format!("{e:#}"))))
         .transpose()?;
-    if let Some(p) = &a.save_permissions_to {
-        if export::Format::from_path(p).ok() != Some(export::Format::Csv) {
-            return Err(usage(format!(
-                "{}: permissions are exported as CSV",
-                p.display()
-            )));
-        }
-    }
+    let permissions_format = (a.save_permissions_to.as_ref())
+        .map(|p| export::Format::from_path(p).map_err(|e| usage(format!("{e:#}"))))
+        .transpose()?;
     if let Some(r) = &a.report {
         let html = (r.extension().and_then(|e| e.to_str()))
             .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
@@ -735,6 +730,7 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
         }
         Ok(())
     };
+    let mut duplicates_summary = None;
     if let (Some(path), Some(format)) = (&a.save_duplicates_to, duplicates_format) {
         use du::duplicates;
         let found = duplicates::find(
@@ -753,13 +749,26 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
             }
             Ok(())
         });
+        if saved.is_ok() {
+            duplicates_summary = Some(json!({
+                "groups": found.groups.len(),
+                "reclaimable": found.reclaimable(),
+            }));
+        }
         results.push(("duplicates", path, saved));
     }
-    if let Some(path) = &a.save_permissions_to {
-        let found = du::permissions::scan(&tree, true, &du::ScanHandle::new());
+    if let (Some(path), Some(format)) = (&a.save_permissions_to, permissions_format) {
+        use du::permissions;
+        let found = permissions::scan(&tree, true, &du::ScanHandle::new());
         let saved = export::atomic_write(path, |w| {
-            bom(w)?;
-            Ok(du::permissions::write_csv(&found, w)?)
+            match format {
+                export::Format::Csv => {
+                    bom(w)?;
+                    permissions::write_csv(&found, w)?;
+                }
+                export::Format::Json => permissions::write_json(&found, w)?,
+            }
+            Ok(())
         });
         results.push(("permissions", path, saved));
     }
@@ -798,6 +807,9 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
         v["written"] = (written.iter())
             .map(|(what, path)| json!({"what": what, "path": path.display().to_string()}))
             .collect();
+        if let Some(d) = duplicates_summary {
+            v["duplicates"] = d;
+        }
         if !errors.is_empty() {
             v["errors"] = json!(errors);
         }

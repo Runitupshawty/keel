@@ -987,11 +987,11 @@ fn du_exports_duplicates_and_permissions() {
 
     // Usage errors: nothing is written.
     let code = |args: &[&str]| env.run(args).status.code();
-    let pj = o("p.json");
-    let run = env.run(&["du", "--scan", &root, "--save-permissions-to", &pj]);
+    let pt = o("p.txt");
+    let run = env.run(&["du", "--scan", &root, "--save-permissions-to", &pt]);
     assert_eq!(run.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&run.stderr).contains("permissions are exported as CSV"),
+        String::from_utf8_lossy(&run.stderr).contains("ends in .csv or .json"),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
@@ -1011,9 +1011,48 @@ fn du_exports_duplicates_and_permissions() {
         &same,
     ];
     assert_eq!(code(&twice), Some(2));
-    for f in ["p.json", "d.txt", "same.csv"] {
+    for f in ["p.txt", "d.txt", "same.csv"] {
         assert!(!out.path().join(f).exists(), "{f}");
     }
+}
+
+#[test]
+fn du_saves_permissions_as_json() {
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, body: &[u8]| std::fs::write(dir.path().join(name), body).unwrap();
+    file("copy-a.txt", b"the same bytes");
+    file("copy-b.txt", b"the same bytes");
+    file("unique.txt", b"different bytes");
+    let out = tempfile::tempdir().unwrap();
+    let (perms, dups) = (out.path().join("p.json"), out.path().join("d.csv"));
+    let (perms, dups) = (s(&perms), s(&dups));
+    let root = s(dir.path());
+    let args = [
+        "du",
+        "--scan",
+        &root,
+        "--save-permissions-to",
+        &perms,
+        "--save-duplicates-to",
+        &dups,
+        "--json",
+    ];
+    let summary: Value = serde_json::from_str(&env.ok(&args)).unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&perms).unwrap()).unwrap();
+    let rows = v["rows"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{v}");
+    for name in ["copy-a.txt", "copy-b.txt", "unique.txt"] {
+        let has = |r: &Value| r["path"].as_str().is_some_and(|p| p.ends_with(name));
+        assert!(rows.iter().any(has), "{name}: {v}");
+    }
+    // The summary counts the duplicates exported.
+    assert_eq!(summary["duplicates"]["groups"], 1, "{summary}");
+    assert_eq!(
+        summary["duplicates"]["reclaimable"],
+        b"the same bytes".len(),
+        "{summary}"
+    );
 }
 
 /// Task 86: `--strict` exits 3 when a folder could not be read (0 without it).
