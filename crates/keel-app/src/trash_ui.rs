@@ -1,6 +1,7 @@
 //! The Recycle Bin / Trash as a folder (`trash://`, keel-vfs `trashbin`): its context menu,
 //! confirmations, and the column text that differs from an ordinary folder.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use keel_vfs::{trashbin, Entry};
 
@@ -10,17 +11,25 @@ pub fn menu(on_item: bool) -> Vec<(String, &'static str, Action)> {
     let mut items = Vec::new();
     if on_item {
         items.push((restore_label().to_owned(), "", Action::RestoreTrash));
-        items.push(("Delete permanently".to_owned(), "Del", Action::Delete));
+        items.push((tr("trash_ui.delete").to_owned(), "Del", Action::Delete));
         items.push((String::new(), "", Action::Refresh));
     }
     items.push((
-        format!("Empty {}", trashbin::label()),
+        tr("trash_ui.empty").replace("{bin}", trashbin::label()),
         "",
         Action::EmptyTrash,
     ));
     items.push((String::new(), "", Action::Refresh));
-    items.push(("Select all".to_owned(), "Ctrl+A", Action::SelectAll));
-    items.push(("Invert selection".to_owned(), "", Action::InvertSelection));
+    items.push((
+        tr("trash_ui.select_all").to_owned(),
+        "Ctrl+A",
+        Action::SelectAll,
+    ));
+    items.push((
+        tr("trash_ui.invert").to_owned(),
+        "",
+        Action::InvertSelection,
+    ));
     items
 }
 
@@ -42,28 +51,27 @@ pub fn context_menu(ui: &mut egui::Ui, entry: Option<&Entry>, out: &mut Vec<Acti
 /// "Restore" puts items back where they came from; on macOS, whose Trash does not record
 /// that, "Restore to…" asks for a folder.
 pub fn restore_label() -> &'static str {
-    if trashbin::KNOWS_ORIGIN {
-        "Restore"
+    tr(if trashbin::KNOWS_ORIGIN {
+        "trash_ui.restore"
     } else {
-        "Restore to\u{2026}"
-    }
+        "trash_ui.restore_to"
+    })
 }
 
 /// Delete in a trash tab: gone for good, so say so.
 pub fn delete_text(n: usize) -> String {
-    format!(
-        "Permanently delete {} from the {}? This cannot be undone.",
-        crate::jobs::items(n),
-        trashbin::label()
-    )
+    confirm("trash_ui.delete_confirm", n)
 }
 
 pub fn empty_text(n: usize) -> String {
-    format!(
-        "Permanently delete {} in the {}? This cannot be undone.",
-        crate::jobs::items(n),
-        trashbin::label()
-    )
+    confirm("trash_ui.empty_confirm", n)
+}
+
+/// The bin's name (`trashbin::label`) stays English in every language.
+fn confirm(key: &str, n: usize) -> String {
+    tr(key)
+        .replace("{items}", &crate::i18n::items(n))
+        .replace("{bin}", trashbin::label())
 }
 
 /// The "Original location" cell: the folder the item was deleted from.
@@ -150,5 +158,25 @@ mod tests {
         assert!(delete_text(2).contains("2 items"));
         assert!(empty_text(1).contains("1 item "));
         assert!(empty_text(5).contains(trashbin::label()));
+    }
+
+    #[test]
+    fn trash_menu_in_spanish() {
+        crate::i18n::set("es");
+        let texts: Vec<String> = menu(true).into_iter().map(|(t, ..)| t).collect();
+        crate::i18n::set("en");
+        assert!(texts.iter().any(|t| t == "Eliminar permanentemente"));
+        assert!(texts.iter().any(|t| t == "Seleccionar todo"));
+        assert!(texts.contains(&format!("Vaciar {}", trashbin::label())));
+        assert!(texts.iter().any(|t| t.starts_with("Restaurar")));
+        crate::i18n::set("es");
+        let (del, empty) = (delete_text(2), empty_text(1));
+        crate::i18n::set("en");
+        assert!(
+            del.starts_with("¿Eliminar permanentemente 2 elementos"),
+            "{del}"
+        );
+        assert!(empty.contains("1 elemento ") && empty.contains(trashbin::label()));
+        assert!(delete_text(2).starts_with("Permanently delete 2 items"));
     }
 }
