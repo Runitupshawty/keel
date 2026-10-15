@@ -1735,19 +1735,13 @@ pub struct FrozenSearch {
 impl Searcher for FrozenSearch {
     // A freeze matches every word of the text in the name, so regex and whole-word toggles are ignored.
     fn query(&self, q: &Query) -> anyhow::Result<Vec<Hit>> {
-        let mut hits = (self.backend).search_frozen(
+        (self.backend).search_frozen(
             &self.source,
             self.freeze,
             q.text.trim(),
+            &self.rel,
             q.max as usize,
-        )?;
-        // shortcut: the folder is kept after `max` caps the hits, so a busy freeze can return
-        // fewer than a page; pass the folder to `freezes.search` if that shows up.
-        if !self.rel.is_empty() {
-            let under = format!("{}/", self.rel);
-            hits.retain(|h| vlib::split(&h.path).is_some_and(|(_, rel)| rel.starts_with(&under)));
-        }
-        Ok(hits)
+        )
     }
 
     fn available(&self) -> bool {

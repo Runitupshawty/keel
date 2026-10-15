@@ -1284,14 +1284,22 @@ fn collection_tabs_and_their_drops() {
     assert_eq!(crate::pane::collection_drop(&drag, 0, &tab, None), None);
 }
 
-/// A freeze's index under `<tmp>/data`: source `Docs` held `docs/a-report.txt` and
-/// `b-report.txt` when frozen; `docs/a-report.txt` has gone from disk (and the live index) since.
+/// A freeze's index under `<tmp>/data`: source `Docs` held `docs/a-report.txt`,
+/// `b-report.txt`, `a-song.mp3`, `docs/song.mp3` and `docs/song.txt` when frozen;
+/// `docs/a-report.txt` has gone from disk (and the live index) since.
 fn frozen_fixture(name: &str) -> (PathBuf, Arc<Library>, SourceId, i64) {
     let tmp = temp(name);
     let src = tmp.join("src");
     std::fs::create_dir_all(src.join("docs")).unwrap();
-    std::fs::write(src.join("docs").join("a-report.txt"), "a").unwrap();
-    std::fs::write(src.join("b-report.txt"), "b").unwrap();
+    for f in [
+        "docs/a-report.txt",
+        "b-report.txt",
+        "a-song.mp3",
+        "docs/song.mp3",
+        "docs/song.txt",
+    ] {
+        std::fs::write(src.join(f), "a").unwrap();
+    }
     let lib = Library::open(&tmp.join("data"), "test").unwrap();
     lib.set_hash_after_walk(false);
     let id = lib
@@ -1345,6 +1353,66 @@ fn frozen_search_keeps_to_the_freeze_and_the_folder() {
     );
     assert_eq!(search("docs"), [at("docs/a-report.txt")]);
     assert!(search("doc").is_empty(), "whole folder names");
+}
+
+/// The tab's folder goes into the freeze's query, so hits outside it never use up `max`.
+#[test]
+fn frozen_search_finds_hits_under_the_tab_folder() {
+    let (_tmp, lib, id, freeze) = frozen_fixture("frozen-search-folder");
+    let s = FrozenSearch {
+        backend: LibraryBackend::InProcess(lib.clone()),
+        source: id.clone(),
+        freeze,
+        rel: "docs".into(),
+    };
+    let q = Query {
+        text: "song".into(),
+        max: 1,
+        ..Query::default()
+    };
+    let paths: Vec<String> = (s.query(&q).unwrap().iter())
+        .map(|h| h.path.display())
+        .collect();
+    let at = |rel: &str| vlib::path(&vlib::frozen(&id.0, freeze), rel).display();
+    assert_eq!(
+        paths,
+        [at("docs/song.mp3")],
+        "a-song.mp3 sorts first but is outside"
+    );
+}
+
+/// A built-in filter in a frozen tab keeps hits by extension; a filter alone asks for a name.
+#[test]
+fn a_filter_in_a_frozen_tab_keeps_matching_hits() {
+    let (tmp, lib, id, freeze) = frozen_fixture("frozen-tab-filter");
+    let mut s = state_with(&lib, &tmp);
+    s.tab_mut(0).dir = vlib::path(&vlib::frozen(&id.0, freeze), "docs");
+    let run = |s: &mut AppState, text: &str| {
+        s.run(0, Action::SearchIn(text.into()));
+        s.tab_mut(0).search_filter = "Audio".into();
+        if let TabKind::Search { query, due, .. } = &mut s.tab_mut(0).kind {
+            *query = text.into();
+            *due = Some(Instant::now());
+        }
+        s.tick();
+    };
+    run(&mut s, "song");
+    pump_until(&mut s, "searched", |s| !s.tab(0).loading);
+    let tab = s.tab(0);
+    assert!(tab.error.is_none(), "{:?}", tab.error);
+    let paths: Vec<String> = tab.entries().iter().map(|e| e.path.display()).collect();
+    assert_eq!(
+        paths,
+        [vlib::path(&vlib::frozen(&id.0, freeze), "docs/song.mp3").display()]
+    );
+
+    run(&mut s, "");
+    let tab = s.tab(0);
+    assert!(tab.entries().is_empty());
+    assert_eq!(
+        tab.error.as_deref(),
+        Some("Type part of a name to search this freeze")
+    );
 }
 
 /// A pane's search in a frozen library tab runs on the freeze, not the platform's searcher.

@@ -2,7 +2,7 @@
 
 import Foundation
 
-// API schema fingerprint: 60880a1e46b9caae148eae71c317f8f22627b2edd971dab0cd656fbfe7e6f7e6
+// API schema fingerprint: 59991001a04f6d8d6bd8b44216160cb17cce5f4b2d2c4840a9f1bd987673a31c
 
 /// Arbitrary JSON, including heterogeneous unions and exact 64-bit integers.
 public indirect enum JSONValue: Codable, Sendable, Equatable {
@@ -2099,11 +2099,13 @@ public struct FreezesSearchParams: Codable, Sendable {
     public var `id`: String
     public var `max`: UInt64?
     public var `query`: String
-    public init(`freeze`: Int64, `id`: String, `max`: UInt64? = nil, `query`: String) {
+    public var `within`: String?
+    public init(`freeze`: Int64, `id`: String, `max`: UInt64? = nil, `query`: String, `within`: String? = nil) {
         self.`freeze` = `freeze`
         self.`id` = `id`
         self.`max` = `max`
         self.`query` = `query`
+        self.`within` = `within`
     }
 }
 
@@ -4637,7 +4639,7 @@ extension KeelClient {
     public func freezes_list(_ params: FreezesListParams) async throws -> [FreezesListResultItem] {
         try await call("freezes.list", params: params, result: [FreezesListResultItem].self)
     }
-    /// Searches a freeze of a source by name (every word of the query in the name, ignoring case), folders first, by name.
+    /// Searches a freeze of a source by name (every word of the query in the name, ignoring case), optionally within one of its folders, folders first, by name.
     public func freezes_search(_ params: FreezesSearchParams) async throws -> [FreezesSearchResultItem] {
         try await call("freezes.search", params: params, result: [FreezesSearchResultItem].self)
     }

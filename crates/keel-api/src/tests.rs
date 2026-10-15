@@ -1817,6 +1817,12 @@ fn freezes_are_made_listed_browsed_and_deleted() {
     );
     assert_eq!(search("notes missing", freeze).unwrap(), json!([]));
     assert!(search("notes", freeze + 1).is_err());
+    let within = |dir: &str| {
+        let q = json!({"id": id, "freeze": freeze, "query": "notes", "within": dir});
+        call(&f.ctx, "freezes.search", q).unwrap()
+    };
+    assert_eq!(within("docs")[0]["name"], "notes.txt");
+    assert_eq!(within("doc"), json!([]), "whole folder names");
     apply(
         &f.ctx,
         "freezes.delete",
