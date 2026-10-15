@@ -201,6 +201,31 @@ fn permissions_tab_reads_folders() {
 }
 
 #[test]
+fn permissions_tab_offers_json() {
+    use egui_kittest::kittest::Queryable;
+    let (_tmp, t) = fixture();
+    // The JSON the button saves parses.
+    let report = keel_vfs::du::permissions::scan(&t, false, &ScanHandle::new());
+    let mut json = Vec::new();
+    keel_vfs::du::permissions::write_json(&report, &mut json).unwrap();
+    serde_json::from_slice::<serde_json::Value>(&json).unwrap();
+    let mut h = egui_kittest::Harness::new_ui_state(
+        |ui, st: &mut permissions::State| {
+            permissions::ui(ui, &t, st);
+        },
+        permissions::State::default(),
+    );
+    h.get_by_label("Read permissions").click();
+    let start = Instant::now();
+    while h.query_by_label("Save JSON…").is_none() {
+        assert!(start.elapsed().as_secs() < 20, "timed out");
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.get_by_label("Save CSV…");
+}
+
+#[test]
 fn reports_are_saved_whole_or_not_at_all() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("report.csv");
