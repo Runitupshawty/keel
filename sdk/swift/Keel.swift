@@ -2,7 +2,7 @@
 
 import Foundation
 
-// API schema fingerprint: 0e6c3d12bebae882ff9afda23b99fea2ca739c553ab3680a850d139031bb58ea
+// API schema fingerprint: 60880a1e46b9caae148eae71c317f8f22627b2edd971dab0cd656fbfe7e6f7e6
 
 /// Arbitrary JSON, including heterogeneous unions and exact 64-bit integers.
 public indirect enum JSONValue: Codable, Sendable, Equatable {
@@ -4809,7 +4809,7 @@ extension KeelClient {
     public func du_result(_ params: DuResultParams) async throws -> DuResultResult {
         try await call("du.result", params: params, result: DuResultResult.self)
     }
-    /// A finished disk usage scan as text: every item (`tree`; JSON is a scan file `keel du --load-from` reads), the file types (`types`), the largest files (`largest`, `top` default 100) as CSV or JSON, or the HTML report (`report`). At most 64 MB. Read-only.
+    /// A finished disk usage scan as text: every item (`tree`; JSON is a scan file `keel du --load-from` reads), the file types (`types`), the largest files (`largest`, `top` default 100), the duplicate files (`duplicates`; hashing reads file contents and can take a while) or each item's owner and permissions (`permissions`) as CSV or JSON, or the HTML report (`report`). At most 64 MB. Read-only.
     public func du_export(_ params: DuExportParams) async throws -> DuExportResult {
         try await call("du.export", params: params, result: DuExportResult.self)
     }

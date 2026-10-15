@@ -512,3 +512,8 @@ pub fn write_csv(report: &Report, mut w: impl Write) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// The report as JSON: one object per item, its access entries nested (the CSV's columns).
+pub fn write_json(report: &Report, w: impl Write) -> serde_json::Result<()> {
+    serde_json::to_writer_pretty(w, report)
+}

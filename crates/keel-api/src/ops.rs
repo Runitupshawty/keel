@@ -232,7 +232,7 @@ pub static OPS: &[Operation] = &[
         DuScanParams => DuScanStarted, crate::du::scan, json!({"paths": [example_dir()], "exclude_names": ["*.tmp"], "min_size": 4096})),
     now!("du.result", "A disk usage scan's state (running, done, failed) and progress, and when done its totals and each root's biggest items (`top`, default 20; size_on_disk ranks by bytes on disk); wait_ms waits up to 10 s for it to finish. Read-only.",
         DuResultParams => DuResult, crate::du::result, json!({"id": "0123456789abcdef", "top": 10, "wait_ms": 1000})),
-    now!("du.export", "A finished disk usage scan as text: every item (`tree`; JSON is a scan file `keel du --load-from` reads), the file types (`types`), the largest files (`largest`, `top` default 100) as CSV or JSON, or the HTML report (`report`). At most 64 MB. Read-only.",
+    now!("du.export", "A finished disk usage scan as text: every item (`tree`; JSON is a scan file `keel du --load-from` reads), the file types (`types`), the largest files (`largest`, `top` default 100), the duplicate files (`duplicates`; hashing reads file contents and can take a while) or each item's owner and permissions (`permissions`) as CSV or JSON, or the HTML report (`report`). At most 64 MB. Read-only.",
         DuExportParams => DuExport, crate::du::export, json!({"id": "0123456789abcdef", "list": "types", "format": "csv"})),
 ];
 
