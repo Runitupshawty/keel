@@ -188,18 +188,21 @@ impl Remotes {
         let id = tab.dir.authority.as_str();
         let label = self.label(id);
         if tab.is_search() {
-            return Some(format!(
-                "Remote search: names under {} on {label} (first {SEARCH_LIMIT} entries)",
-                tab.dir.path
-            ));
+            return Some(
+                tr("remotes.search_note")
+                    .replace("{path}", &tab.dir.path)
+                    .replace("{label}", label)
+                    .replace("{limit}", &SEARCH_LIMIT.to_string()),
+            );
         }
-        Some(match self.state(id)? {
+        let key = match self.state(id)? {
             ConnStatus::Connected => return None,
-            ConnStatus::Connecting => format!("Connecting to {label}…"),
-            ConnStatus::Failed => format!("Reconnecting to {label}… (showing the last listing)"),
-            ConnStatus::Disconnected if tab.loading => format!("Connecting to {label}…"),
-            ConnStatus::Disconnected => format!("Disconnected from {label}; F5 reconnects"),
-        })
+            ConnStatus::Connecting => "remotes.connecting",
+            ConnStatus::Failed => "remotes.reconnecting",
+            ConnStatus::Disconnected if tab.loading => "remotes.connecting",
+            ConnStatus::Disconnected => "remotes.disconnected_banner",
+        };
+        Some(tr(key).replace("{label}", label))
     }
 
     /// Answers the oldest host-key prompt (the provider's worker is waiting on it).
@@ -976,10 +979,9 @@ pub fn ssh_command(h: &RemoteHost) -> Option<String> {
 }
 
 pub fn delete_text(n: usize, label: &str) -> String {
-    format!(
-        "Delete {} on {label}? This cannot be undone.",
-        crate::jobs::items(n)
-    )
+    tr("remotes.delete_confirm")
+        .replace("{items}", &crate::i18n::items(n))
+        .replace("{label}", label)
 }
 
 /// Paths on a remote host or cloud account (no trash there, downloads for previews).
@@ -1127,7 +1129,8 @@ impl AppState {
                 match status {
                     ConnStatus::Connected => {
                         self.remotes.retry_at.remove(&host_id);
-                        self.toasts.info(format!("Connected to {label}"));
+                        self.toasts
+                            .info(tr("remotes.connected").replace("{label}", &label));
                         // Tabs that failed while the host was away list again.
                         for p in 0..2 {
                             for t in 0..self.panes[p].tabs.len() {
@@ -1142,9 +1145,9 @@ impl AppState {
                         }
                     }
                     ConnStatus::Failed => self.toasts.error(format!("{label}: {detail}")),
-                    ConnStatus::Disconnected if before == Some(ConnStatus::Connected) => {
-                        self.toasts.info(format!("Disconnected from {label}"))
-                    }
+                    ConnStatus::Disconnected if before == Some(ConnStatus::Connected) => self
+                        .toasts
+                        .info(tr("remotes.disconnected").replace("{label}", &label)),
                     _ => {}
                 }
             }
@@ -1231,9 +1234,7 @@ impl AppState {
             return;
         }
         let Some(host) = self.remotes.host(&id).cloned() else {
-            return self
-                .toasts
-                .error("That remote host is no longer configured");
+            return self.toasts.error(tr("remotes.gone"));
         };
         let provider = self.remotes.conns.read().get(&id).cloned();
         match cmd {
@@ -1248,9 +1249,9 @@ impl AppState {
                     }
                 });
             }
-            RemoteCmd::Terminal if host.protocol != RemoteProtocol::Sftp => self
-                .toasts
-                .error("FTP remotes have no terminal (ssh needs SFTP)"),
+            RemoteCmd::Terminal if host.protocol != RemoteProtocol::Sftp => {
+                self.toasts.error(tr("remotes.ftp_no_terminal"))
+            }
             RemoteCmd::Edit => self.remotes.editor = Some(Editor::edit(&host)),
             RemoteCmd::Terminal => match ssh_command(&host) {
                 Some(line) => {
@@ -1262,13 +1263,11 @@ impl AppState {
                     self.terminal
                         .type_line(&line, cwd, &self.settings, &self.tx, &self.ctx);
                 }
-                None => self
-                    .toasts
-                    .error("The host or user name has characters ssh cannot take"),
+                None => self.toasts.error(tr("remotes.ssh_bad_chars")),
             },
             RemoteCmd::CopyAddress => {
                 self.ctx.copy_text(address(&host));
-                self.toasts.info("Copied address");
+                self.toasts.info(tr("remotes.copied_address"));
             }
             RemoteCmd::Add => {}
         }
@@ -1312,6 +1311,52 @@ mod tests {
         assert_eq!(tr("remotes.add_host"), "Add host…");
         assert_eq!(auth_name(&ssh), "SSH agent");
         assert_eq!(Editor::default().build(&[]).unwrap_err(), "Enter a label");
+    }
+
+    #[test]
+    fn remote_banner_and_toasts_follow_the_language() {
+        let dir = VPath::local(std::env::temp_dir());
+        let mut state = AppState::new(egui::Context::default(), Arc::new(Router::new()), dir);
+        state.settings.remotes = vec![host("nas", RemoteAuth::Agent)];
+        state.remote_tick();
+        let mut tab = Tab::new(VPath::parse("sftp://nas/srv").unwrap());
+        tab.loading = false;
+        let banner = |state: &mut AppState, status| {
+            (state.remotes.status).insert("nas".into(), (status, String::new()));
+            state.remotes.banner(&tab).unwrap()
+        };
+        crate::i18n::set("es");
+        assert_eq!(
+            banner(&mut state, ConnStatus::Connecting),
+            "Conectando con Box nas…"
+        );
+        assert_eq!(
+            banner(&mut state, ConnStatus::Failed),
+            "Reconectando con Box nas… (se muestra el último listado)"
+        );
+        assert_eq!(
+            banner(&mut state, ConnStatus::Disconnected),
+            "Desconectado de Box nas; F5 vuelve a conectar"
+        );
+        assert_eq!(
+            delete_text(2, "Box nas"),
+            "¿Eliminar 2 elementos en Box nas? No se puede deshacer."
+        );
+        state.remote_cmd("gone".into(), RemoteCmd::CopyAddress);
+        assert!(state
+            .toasts
+            .list
+            .iter()
+            .any(|t| t.text == "Ese host remoto ya no está configurado"));
+        crate::i18n::set("en");
+        assert_eq!(
+            banner(&mut state, ConnStatus::Disconnected),
+            "Disconnected from Box nas; F5 reconnects"
+        );
+        assert_eq!(
+            delete_text(1, "Box nas"),
+            "Delete 1 item on Box nas? This cannot be undone."
+        );
     }
 
     #[test]
