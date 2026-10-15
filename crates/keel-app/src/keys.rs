@@ -249,6 +249,12 @@ pub enum Action {
         src: Vec<PathBuf>,
         format: crate::video_convert::Format,
     },
+    MergePdfs,
+    /// The Merge PDFs dialog's answer: `src` in page order, `name` the new file's name.
+    MergePdfsInto {
+        src: Vec<PathBuf>,
+        name: String,
+    },
     ZipTo {
         zip: PathBuf,
         src: Vec<PathBuf>,

@@ -54,6 +54,7 @@ mod mount_ui;
 mod palette;
 mod pane;
 mod path_bar; // Phase 14 Task 67
+mod pdf_merge; // Merge PDFs from the file list
 mod permanent_delete; // Task 85: Delete permanently
 mod platform;
 mod preview_panel;
