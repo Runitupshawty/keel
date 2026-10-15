@@ -49,9 +49,9 @@ pub fn supported(path: &VPath) -> bool {
     })
 }
 
-/// The ffmpeg command line; `-n` makes ffmpeg refuse to replace an existing output.
+/// The ffmpeg command line; `-y` writes over `output`, which `reserve_output` created empty.
 pub fn args(ffmpeg_has_x264: bool, format: Format, input: &Path, output: &Path) -> Vec<OsString> {
-    let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error", "-n", "-i"]
+    let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]
         .map(OsString::from)
         .into();
     a.push(input.into());
@@ -206,24 +206,9 @@ pub fn run(
             "Unsupported local video or audio file: {}",
             path.display()
         );
-        let stem = path
-            .file_stem()
-            .ok_or_else(|| anyhow::anyhow!("file has no name"))?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        // An existing path (the input included) always gets the next " - converted N".
-        // shortcut: a file created between this check and ffmpeg's start is refused by `-n`
-        // but then removed as a partial output; fine for a desktop file manager.
-        let output = (0..)
-            .map(|number| {
-                let mut name = stem.to_os_string();
-                if number > 0 {
-                    name.push(format!(" - converted {number}"));
-                }
-                name.push(format!(".{}", format.extension()));
-                path.with_file_name(name)
-            })
-            .find(|p| !p.exists())
-            .expect("unbounded names");
+        let output = reserve_output(path, format)
+            .with_context(|| format!("Could not create the output for {}", path.display()))?;
         progress.current = format!("Converting {name}");
         report(progress.clone());
         let total = duration(path);
@@ -243,6 +228,32 @@ pub fn run(
         report(progress.clone());
     }
     Ok(())
+}
+
+/// Creates the first free `stem[ - converted N].ext` beside `path` with `create_new`, so
+/// no other process's file (or the input) is ever chosen; the empty file is ours to fill.
+fn reserve_output(path: &Path, format: Format) -> std::io::Result<PathBuf> {
+    let stem = path
+        .file_stem()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "file has no name"))?;
+    for number in 0.. {
+        let mut name = stem.to_os_string();
+        if number > 0 {
+            name.push(format!(" - converted {number}"));
+        }
+        name.push(format!(".{}", format.extension()));
+        let p = path.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+        {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("unbounded names")
 }
 
 /// Runs ffmpeg, passing each `out_time_us` to `on_time`, and kills it on cancel.
@@ -347,7 +358,7 @@ mod tests {
                     "-nostdin",
                     "-v",
                     "error",
-                    "-n",
+                    "-y",
                     "-i",
                     "in.mkv"
                 ]
@@ -362,6 +373,29 @@ mod tests {
         assert!(!mpeg4.contains(&"libx264".into()));
         assert!(m4a.contains(&"-vn".into()) && !m4a.contains(&"-c:v".into()));
         assert_eq!(m4a.last().unwrap(), "out.m4a");
+    }
+
+    #[test]
+    fn output_name_is_reserved_before_ffmpeg_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        std::fs::write(&clip, b"video").unwrap();
+        std::fs::write(dir.path().join("clip - converted 1.mp4"), b"keep").unwrap();
+        let first = reserve_output(&clip, Format::M4a).unwrap();
+        let second = reserve_output(&clip, Format::M4a).unwrap();
+        assert_eq!(first, dir.path().join("clip.m4a"));
+        assert_eq!(second, dir.path().join("clip - converted 1.m4a"));
+        assert!(first.exists() && second.exists());
+        // The input and an existing output are skipped, never reused.
+        assert_eq!(
+            reserve_output(&clip, Format::Mp4).unwrap(),
+            dir.path().join("clip - converted 2.mp4")
+        );
+        assert_eq!(std::fs::read(&clip).unwrap(), b"video");
+        assert_eq!(
+            std::fs::read(dir.path().join("clip - converted 1.mp4")).unwrap(),
+            b"keep"
+        );
     }
 
     #[test]

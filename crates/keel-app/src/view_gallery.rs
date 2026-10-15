@@ -374,6 +374,14 @@ fn sidebar(ui: &mut egui::Ui, tab: &Tab, e: &Entry, cx: &mut ViewCx, out: &mut V
                     Action::ConvertImage,
                 );
             }
+            if e.kind != Kind::Dir && crate::video_convert::supported(&e.path) {
+                action(
+                    ui,
+                    "Convert video or audio…",
+                    "Convert to MP4 or M4A with ffmpeg",
+                    Action::ConvertVideo,
+                );
+            }
             if crate::jobs::is_archive_file(e) {
                 action(
                     ui,
