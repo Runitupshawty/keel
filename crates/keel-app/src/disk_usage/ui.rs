@@ -3,7 +3,7 @@
 
 use super::model::{attributes, Column, FileType, Model};
 use super::picker::Answer;
-use super::{DiskUsage, DuSettings, Layout, Tab, TITLE};
+use super::{DiskUsage, DuSettings, ExportKind, Layout, Tab, TITLE};
 use crate::a11y::Named;
 use crate::keys::Action;
 use crate::theme::Theme;
@@ -335,6 +335,27 @@ fn toolbar(
             ui.checkbox(&mut settings.stripes, "Striped rows");
             ui.checkbox(&mut settings.seconds, "Seconds in times");
         });
+        let can_export = du.model.is_some() && du.scanning().is_none() && !du.is_exporting();
+        ui.add_enabled_ui(can_export, |ui| {
+            ui.menu_button("Export", |ui| {
+                for kind in ExportKind::ALL {
+                    if ui.button(kind.label()).clicked() {
+                        ui.close_menu();
+                        let picked = crate::platform::file_dialog("Export disk usage", |d| {
+                            let d = d.set_file_name(kind.default_name());
+                            match kind {
+                                ExportKind::Report => d.add_filter("HTML", &["html", "htm"]),
+                                _ => d.add_filter("CSV", &["csv"]).add_filter("JSON", &["json"]),
+                            }
+                            .save_file()
+                        });
+                        if let Some(path) = picked {
+                            du.export(kind, path, settings.physical);
+                        }
+                    }
+                }
+            });
+        });
     });
 }
 
@@ -379,6 +400,10 @@ fn status(ui: &mut Ui, du: &DiskUsage) {
             ui.separator();
             let list: Vec<String> = f.iter().map(|e| format!(".{e}")).collect();
             ui.label(format!("Showing only {}", list.join(" ")));
+        }
+        if let Some(msg) = &du.message {
+            ui.separator();
+            ui.label(msg);
         }
     });
 }
