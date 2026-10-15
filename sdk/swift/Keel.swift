@@ -2,7 +2,7 @@
 
 import Foundation
 
-// API schema fingerprint: c1de2f6b577d6a11262ae1f901c112911eb5f1cebd57271caf6b4d329d744f21
+// API schema fingerprint: 685ded02d831d7e9e19457f06185b59b9615272fd7d297fbfc213e11f440accb
 
 /// Arbitrary JSON, including heterogeneous unions and exact 64-bit integers.
 public indirect enum JSONValue: Codable, Sendable, Equatable {
@@ -2089,6 +2089,36 @@ public struct FreezesListResultItem: Codable, Sendable {
         self.`files` = `files`
         self.`id` = `id`
         self.`records` = `records`
+    }
+}
+
+public struct FreezesSearchParams: Codable, Sendable {
+    public var `freeze`: Int64
+    public var `id`: String
+    public var `max`: UInt64?
+    public var `query`: String
+    public init(`freeze`: Int64, `id`: String, `max`: UInt64? = nil, `query`: String) {
+        self.`freeze` = `freeze`
+        self.`id` = `id`
+        self.`max` = `max`
+        self.`query` = `query`
+    }
+}
+
+public struct FreezesSearchResultItem: Codable, Sendable {
+    public var `hidden`: Bool?
+    public var `is_dir`: Bool
+    public var `modified`: Int64?
+    public var `name`: String
+    public var `path`: String
+    public var `size`: UInt64
+    public init(`hidden`: Bool? = nil, `is_dir`: Bool, `modified`: Int64? = nil, `name`: String, `path`: String, `size`: UInt64) {
+        self.`hidden` = `hidden`
+        self.`is_dir` = `is_dir`
+        self.`modified` = `modified`
+        self.`name` = `name`
+        self.`path` = `path`
+        self.`size` = `size`
     }
 }
 
@@ -4604,6 +4634,10 @@ extension KeelClient {
     /// A source's freezes (dated states of its index, browsed as library://<source>@<freeze>/), newest first.
     public func freezes_list(_ params: FreezesListParams) async throws -> [FreezesListResultItem] {
         try await call("freezes.list", params: params, result: [FreezesListResultItem].self)
+    }
+    /// Searches a freeze of a source by name (every word of the query in the name, ignoring case), folders first, by name.
+    public func freezes_search(_ params: FreezesSearchParams) async throws -> [FreezesSearchResultItem] {
+        try await call("freezes.search", params: params, result: [FreezesSearchResultItem].self)
     }
     /// Freezes a source's index as it is now (refused while it is being walked); only rows that change later are copied.
     public func freezes_add(_ params: FreezesAddParams) async throws -> FreezesAddResult {

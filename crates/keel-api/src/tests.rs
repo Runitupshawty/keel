@@ -145,6 +145,7 @@ fn registry_is_preview_first() {
         "du.result",
         "du.export",
         "freezes.list",
+        "freezes.search",
         "freezes.add",
         "freezes.delete",
         "devices.settings",
@@ -1800,6 +1801,22 @@ fn freezes_are_made_listed_browsed_and_deleted() {
     );
     let all = call(&f.ctx, "freezes.list", json!({"id": id})).unwrap();
     assert_eq!(all[0]["id"], freeze, "{all}");
+    let search = |query: &str, freeze: i64| {
+        call(
+            &f.ctx,
+            "freezes.search",
+            json!({"id": id, "freeze": freeze, "query": query}),
+        )
+    };
+    let found = search("NOTES", freeze).unwrap();
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found[0]["name"], "notes.txt");
+    assert_eq!(
+        found[0]["path"],
+        format!("library://{id}@{freeze}/docs/notes.txt")
+    );
+    assert_eq!(search("notes missing", freeze).unwrap(), json!([]));
+    assert!(search("notes", freeze + 1).is_err());
     apply(
         &f.ctx,
         "freezes.delete",

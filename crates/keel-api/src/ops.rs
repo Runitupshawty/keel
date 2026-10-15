@@ -146,6 +146,8 @@ pub static OPS: &[Operation] = &[
         SetCommentParams => CommentInfo, set_comment_preview, set_comment, json!({"path": example_file(), "comment": "Send to the printer"})),
     now!("freezes.list", "A source's freezes (dated states of its index, browsed as library://<source>@<freeze>/), newest first.",
         SourceIdParams => Vec<FreezeInfo>, freezes_list, json!({"id": "0123456789abcdef0123456789abcdef"})),
+    now!("freezes.search", "Searches a freeze of a source by name (every word of the query in the name, ignoring case), folders first, by name.",
+        FreezeSearchParams => Vec<EntryInfo>, freezes_search, json!({"id": "0123456789abcdef0123456789abcdef", "freeze": 1, "query": "invoice"})),
     previewed!("freezes.add", "Freezes a source's index as it is now (refused while it is being walked); only rows that change later are copied.",
         SourceIdParams => FreezeInfo, freezes_add_preview, freezes_add, json!({"id": "0123456789abcdef0123456789abcdef"})),
     previewed!("freezes.delete", "Deletes a freeze of a source (the files and the live index are not touched).",
@@ -1939,6 +1941,32 @@ fn freezes_list(ctx: &Ctx, p: SourceIdParams) -> Result<Vec<FreezeInfo>> {
     find_source(ctx, &p.id)?;
     let all = ctx.lib.freezes(&SourceId(p.id))?;
     Ok(all.into_iter().map(freeze_info).collect())
+}
+
+fn freezes_search(ctx: &Ctx, p: FreezeSearchParams) -> Result<Vec<EntryInfo>> {
+    find_source(ctx, &p.id)?;
+    let source = SourceId(p.id);
+    let src = ctx
+        .lib
+        .source(&source)
+        .ok_or_else(|| ApiError::not_found(format!("no source {}", source.0)))?;
+    let hits = ctx
+        .lib
+        .search_frozen(&source, p.freeze, &p.query, p.max.unwrap_or(1000))
+        .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+    let auth = keel_vfs::library::frozen(&source.0, p.freeze);
+    Ok(hits
+        .into_iter()
+        .map(|h| EntryInfo {
+            path: keel_vfs::library::path(&auth, &src.relative(&h.path).unwrap_or_default())
+                .display(),
+            name: h.name,
+            is_dir: h.is_dir,
+            size: h.size,
+            modified: h.modified,
+            hidden: false,
+        })
+        .collect())
 }
 
 fn freezes_add_preview(ctx: &Ctx, p: &SourceIdParams) -> Result<Preview> {

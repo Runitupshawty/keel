@@ -1083,6 +1083,19 @@ pub struct FreezeParams {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct FreezeSearchParams {
+    /// The source.
+    pub id: String,
+    pub freeze: i64,
+    /// Words that must all be in a name (ignoring case).
+    pub query: String,
+    /// At most this many entries (default 1000, at most 10000).
+    #[serde(default)]
+    pub max: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IndexParams {
     pub id: String,
     /// Index whatever is at the root now, for a source held offline because another folder
