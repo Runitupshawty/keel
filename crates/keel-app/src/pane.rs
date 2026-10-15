@@ -765,6 +765,12 @@ pub fn context_menu(
         }) {
             item(ui, "Convert video or audio…", "", Action::ConvertVideo);
         }
+        if entry.is_some() && {
+            let targets = tab.targets();
+            targets.len() >= 2 && targets.iter().all(|e| crate::pdf_merge::is_pdf(&e.path))
+        } {
+            item(ui, "Merge PDFs…", "", Action::MergePdfs);
+        }
         ui.separator();
         item(ui, tr("menu.copy"), "Ctrl+C", Action::Copy);
         item(ui, tr("menu.cut"), "Ctrl+X", Action::Cut);

@@ -537,6 +537,26 @@ impl Jobs {
         )
     }
 
+    /// Merge PDFs: a toast names the new file and its folder is refreshed.
+    pub fn merge_pdfs(&mut self, src: Vec<PathBuf>, name: String, tx: Sender<Msg>) -> u64 {
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        self.spawn(
+            format!("Merging {} PDFs", src.len()),
+            tx,
+            move |report, cancel| {
+                let out = crate::pdf_merge::run(&src, &name, report, cancel)?;
+                let file = out.file_name().unwrap_or_default().to_string_lossy();
+                let note = format!("Merged {} PDFs into {file}", src.len());
+                send(&ntx, &ctx, Msg::Note(note));
+                if let Some(dir) = out.parent() {
+                    let dir = VPath::local(dir);
+                    send(&ntx, &ctx, Msg::Changed { dir });
+                }
+                Ok(())
+            },
+        )
+    }
+
     pub(crate) fn spawn(
         &mut self,
         title: String,

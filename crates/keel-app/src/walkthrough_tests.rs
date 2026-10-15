@@ -4175,6 +4175,31 @@ fn convert_video() {
     assert!(s(&h).dialog.is_none());
 }
 
+/// Merge PDFs… shows in the context menu only with two PDFs selected; nothing is merged.
+#[test]
+fn merge_pdfs_opens_from_two_selected_pdfs() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.pdf", "b.PDF", "notes.txt"] {
+        std::fs::write(dir.path().join(name), b"not really a pdf").unwrap();
+    }
+    let mut h = app(dir.path(), dir.path());
+    right_click_row(&mut h, "a.pdf");
+    assert!(!has(&h, "Merge PDFs…"), "one PDF is not enough");
+    key(&mut h, NONE, Key::Escape);
+    sm(&mut h).tab_mut(0).click("a.pdf", false, false);
+    sm(&mut h).tab_mut(0).click("b.PDF", true, false);
+    right_click_row(&mut h, "a.pdf");
+    click(&mut h, "Merge PDFs…");
+    assert!(matches!(
+        s(&h).dialog,
+        Some(crate::dialogs::Dialog::MergePdfs(_))
+    ));
+    click(&mut h, "Cancel");
+    assert!(s(&h).dialog.is_none());
+    let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(names.len(), 3, "nothing written");
+}
+
 /// The Azure account form is reachable through the cloud wizard and names each field.
 #[test]
 fn cloud_wizard_offers_azure_blob_and_its_key_fields() {

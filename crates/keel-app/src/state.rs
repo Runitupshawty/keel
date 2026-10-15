@@ -2830,6 +2830,18 @@ impl AppState {
                 self.undo.refuse("media conversion");
                 self.jobs.convert_media(src, format, self.tx.clone());
             }
+            Action::MergePdfs => {
+                let paths = self.target_paths(p);
+                if paths.len() < 2 || !paths.iter().all(crate::pdf_merge::is_pdf) {
+                    return self.toasts.error("Select two or more local PDFs");
+                }
+                let src = paths.iter().filter_map(VPath::to_local_path).collect();
+                self.dialog = Some(Dialog::MergePdfs(crate::pdf_merge::MergeDialog::new(src)));
+            }
+            Action::MergePdfsInto { src, name } => {
+                self.undo.refuse("PDF merge");
+                self.jobs.merge_pdfs(src, name, self.tx.clone());
+            }
             Action::AddToZip | Action::CompressToZip => {
                 let Some(dir) = self.tab(p).dir.to_local_path() else {
                     return self.toasts.error("Zips can only be made in local folders");
