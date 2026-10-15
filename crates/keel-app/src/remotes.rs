@@ -4,6 +4,7 @@
 //! disconnect, ssh in the terminal, name search, download progress). No IO here runs on the
 //! UI thread.
 
+use crate::i18n::tr;
 use crate::settings::Settings;
 use crate::state::{AppState, Msg};
 use crate::tab::Tab;
@@ -242,33 +243,26 @@ impl Remotes {
             ui.set_width(440.0);
             match &p.problem {
                 None => {
-                    ui.strong(format!("First connection to {label}"));
+                    ui.strong(tr("remotes.first_connection").replace("{label}", &label));
                     ui.label(&p.endpoint);
                     ui.add_space(4.0);
-                    ui.label(
-                        "This host's key is not in ~/.ssh/known_hosts yet. Check that the \
-                         fingerprint matches the server's before trusting it:",
-                    );
+                    ui.label(tr("remotes.first_connection_body"));
                 }
                 Some(problem) => {
-                    ui.strong(format!("Unverified certificate on {label}"));
+                    ui.strong(tr("remotes.unverified_cert").replace("{label}", &label));
                     ui.label(&p.endpoint);
                     ui.add_space(4.0);
-                    ui.label(format!(
-                        "The server's TLS certificate could not be verified ({problem}). \
-                         Check that its SHA-256 fingerprint matches the server's certificate \
-                         before trusting it; Keel then remembers it for this server:"
-                    ));
+                    ui.label(tr("remotes.unverified_cert_body").replace("{problem}", problem));
                 }
             }
             ui.add_space(4.0);
             ui.monospace(&p.fingerprint);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Trust and connect").clicked() {
+                if ui.button(tr("remotes.trust")).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("remotes.cancel")).clicked() {
                     answer = Some(false);
                 }
             });
@@ -285,14 +279,11 @@ impl Remotes {
 
     /// Settings → Remotes: the host list with Add / Edit / Remove.
     pub fn settings_page(&mut self, ui: &mut egui::Ui, s: &mut Settings, tx: &Sender<Msg>) {
-        ui.checkbox(
-            &mut s.remote_thumbnails,
-            "Thumbnails for remote and cloud files",
-        )
-        .on_hover_text("Grid view then downloads every image and video it shows");
+        ui.checkbox(&mut s.remote_thumbnails, tr("remotes.thumbnails"))
+            .on_hover_text(tr("remotes.thumbnails_tip"));
         ui.add_space(6.0);
         if s.remotes.is_empty() {
-            ui.weak("No remote hosts yet.");
+            ui.weak(tr("remotes.empty"));
         }
         let mut remove = None;
         egui::Grid::new("settings-remotes")
@@ -313,14 +304,14 @@ impl Remotes {
                     }
                     ui.weak(auth_name(h));
                     ui.horizontal(|ui| {
-                        if ui.button("Edit…").clicked() {
+                        if ui.button(tr("remotes.edit")).clicked() {
                             self.editor = Some(Editor::edit(h));
                         }
                         let confirming = self.confirm_remove.as_deref() == Some(h.id.as_str());
                         let text = if confirming {
-                            "Really remove?"
+                            tr("remotes.remove_confirm")
                         } else {
-                            "Remove"
+                            tr("remotes.remove")
                         };
                         if ui.button(text).clicked() {
                             if confirming {
@@ -347,7 +338,7 @@ impl Remotes {
             });
         }
         ui.add_space(6.0);
-        if ui.button("Add host…").clicked() {
+        if ui.button(tr("remotes.add_host")).clicked() {
             self.editor = Some(Editor::default());
         }
     }
@@ -356,14 +347,14 @@ impl Remotes {
 fn auth_name(h: &RemoteHost) -> &'static str {
     if h.protocol != RemoteProtocol::Sftp {
         return match is_anonymous(&h.user) {
-            true => "Anonymous",
-            false => "Password (keychain)",
+            true => tr("remotes.auth_anonymous"),
+            false => tr("remotes.auth_password"),
         };
     }
     match &h.auth {
-        RemoteAuth::Agent => "SSH agent",
-        RemoteAuth::KeyFile { .. } => "Key file",
-        RemoteAuth::PasswordInKeyring => "Password (keychain)",
+        RemoteAuth::Agent => tr("remotes.ssh_agent"),
+        RemoteAuth::KeyFile { .. } => tr("remotes.key_file"),
+        RemoteAuth::PasswordInKeyring => tr("remotes.auth_password"),
     }
 }
 
@@ -553,14 +544,14 @@ impl Editor {
         let host = self.host.trim();
         let user = self.user.trim();
         if label.is_empty() {
-            return Err("Enter a label".into());
+            return Err(tr("remotes.err_label").into());
         }
         if !valid_host(host) {
-            return Err("Enter a host name or IP address (no spaces)".into());
+            return Err(tr("remotes.err_host").into());
         }
         let port: u16 = match self.port.trim().parse() {
             Ok(p) if p > 0 => p,
-            _ => return Err("The port must be 1-65535".into()),
+            _ => return Err(tr("remotes.err_port").into()),
         };
         let ftp = self.protocol != RemoteProtocol::Sftp;
         let user = match ftp && self.anonymous {
@@ -569,15 +560,15 @@ impl Editor {
         };
         if ftp {
             if !valid_ftp_user(user) {
-                return Err("Enter a user name (no spaces), or sign in anonymously".into());
+                return Err(tr("remotes.err_ftp_user").into());
             }
         // With ~/.ssh/config an empty user comes from the config (or the local account).
         } else if !(valid_user(user) || user.is_empty() && self.use_ssh_config) {
-            return Err("Enter a user name (letters, digits, . _ -)".into());
+            return Err(tr("remotes.err_user").into());
         }
         let home = self.home.trim();
         if !home.is_empty() && !home.starts_with('/') {
-            return Err("The initial folder must start with /".into());
+            return Err(tr("remotes.err_home").into());
         }
         let mut bookmarks = Vec::new();
         for (name, path) in &self.bookmarks {
@@ -586,7 +577,7 @@ impl Editor {
                 continue;
             }
             if !path.starts_with('/') {
-                return Err(format!("Bookmark \"{name}\": the path must start with /"));
+                return Err(tr("remotes.err_bookmark").replace("{name}", name));
             }
             let name = if name.is_empty() { path } else { name };
             bookmarks.push((name.to_owned(), path.to_owned()));
@@ -612,7 +603,7 @@ impl Editor {
             ),
             Some(AuthKind::Password) => {
                 if new && secret.is_none() {
-                    return Err("Enter the password (it is kept in the OS keychain)".into());
+                    return Err(tr("remotes.err_password").into());
                 }
                 (
                     RemoteAuth::PasswordInKeyring,
@@ -626,7 +617,7 @@ impl Editor {
             && self.passphrase_in_keyring
             && secret.is_none()
         {
-            return Err("Enter the key passphrase (it is kept in the OS keychain)".into());
+            return Err(tr("remotes.err_passphrase").into());
         }
         let taken: Vec<String> = existing.iter().map(|h| h.id.clone()).collect();
         let id = self.id.clone().unwrap_or_else(|| slug(label, &taken));
@@ -657,9 +648,9 @@ impl Editor {
         self.refresh_summary(ctx);
         let mut outcome = EditorOutcome::Open;
         let title = if self.id.is_some() {
-            "Edit remote host"
+            tr("remotes.edit_title")
         } else {
-            "Add remote host"
+            tr("remotes.add_title")
         };
         let modal = Modal::new(Id::new("keel-remote-editor")).show(ctx, |ui| {
             ui.set_width(460.0);
@@ -678,8 +669,8 @@ impl Editor {
                         );
                         ui.end_row();
                     };
-                    field(ui, "Label", &mut self.label, "Mac mini");
-                    ui.label("Protocol");
+                    field(ui, tr("remotes.label"), &mut self.label, "Mac mini");
+                    ui.label(tr("remotes.protocol"));
                     ui.vertical(|ui| {
                         let before = self.protocol;
                         ui.horizontal(|ui| {
@@ -705,7 +696,7 @@ impl Editor {
                                 );
                             }
                             RemoteProtocol::Ftps => {
-                                ui.weak("TLS from the start on port 990, else AUTH TLS");
+                                ui.weak(tr("remotes.ftps_note"));
                             }
                             RemoteProtocol::Sftp => {}
                         }
@@ -713,14 +704,14 @@ impl Editor {
                     ui.end_row();
                     let ftp = self.protocol != RemoteProtocol::Sftp;
                     let hint = match ftp {
-                        true => "host name or IP",
-                        false => "host name, IP or ~/.ssh/config alias",
+                        true => tr("remotes.host_hint_ftp"),
+                        false => tr("remotes.host_hint_sftp"),
                     };
-                    field(ui, "Host", &mut self.host, hint);
+                    field(ui, tr("remotes.host"), &mut self.host, hint);
                     if !ftp {
                         ui.label("");
                         ui.vertical(|ui| {
-                            ui.checkbox(&mut self.use_ssh_config, "Use ~/.ssh/config");
+                            ui.checkbox(&mut self.use_ssh_config, tr("remotes.use_ssh_config"));
                             if !self.summary.is_empty() {
                                 ui.add(
                                     egui::Label::new(egui::RichText::new(&self.summary).small())
@@ -731,40 +722,45 @@ impl Editor {
                         ui.end_row();
                     }
                     let port_hint = self.protocol.default_port().to_string();
-                    field(ui, "Port", &mut self.port, &port_hint);
+                    field(ui, tr("remotes.port"), &mut self.port, &port_hint);
                     if ftp {
-                        ui.label("Sign in");
-                        ui.checkbox(&mut self.anonymous, "Anonymously");
+                        ui.label(tr("remotes.sign_in"));
+                        ui.checkbox(&mut self.anonymous, tr("remotes.anonymously"));
                         ui.end_row();
                         if !self.anonymous {
-                            field(ui, "User", &mut self.user, "");
-                            ui.label("Password");
+                            field(ui, tr("remotes.user"), &mut self.user, "");
+                            ui.label(tr("remotes.password"));
                             secret_field(ui, &mut self.secret, self.id.is_some());
                             ui.end_row();
                         }
-                        field(ui, "Initial folder", &mut self.home, "/ (optional)");
+                        field(
+                            ui,
+                            tr("remotes.initial_folder"),
+                            &mut self.home,
+                            tr("remotes.initial_folder_hint"),
+                        );
                         return;
                     }
-                    field(ui, "User", &mut self.user, "");
-                    ui.label("Sign in with");
+                    field(ui, tr("remotes.user"), &mut self.user, "");
+                    ui.label(tr("remotes.sign_in_with"));
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.auth, AuthKind::KeyFile, "Key file");
-                        ui.radio_value(&mut self.auth, AuthKind::Agent, "SSH agent");
-                        ui.radio_value(&mut self.auth, AuthKind::Password, "Password");
+                        ui.radio_value(&mut self.auth, AuthKind::KeyFile, tr("remotes.key_file"));
+                        ui.radio_value(&mut self.auth, AuthKind::Agent, tr("remotes.ssh_agent"));
+                        ui.radio_value(&mut self.auth, AuthKind::Password, tr("remotes.password"));
                     });
                     ui.end_row();
                     match self.auth {
                         AuthKind::KeyFile => {
-                            ui.label("Key file");
+                            ui.label(tr("remotes.key_file"));
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.key_path)
-                                        .hint_text("default keys in ~/.ssh")
+                                        .hint_text(tr("remotes.key_hint"))
                                         .desired_width(220.0),
                                 );
                                 let busy = self.picker.is_some();
                                 if ui
-                                    .add_enabled(!busy, egui::Button::new("Browse…"))
+                                    .add_enabled(!busy, egui::Button::new(tr("remotes.browse")))
                                     .clicked()
                                 {
                                     self.picker = Some(pick_key(ctx.clone()));
@@ -774,37 +770,42 @@ impl Editor {
                             ui.label("");
                             ui.checkbox(
                                 &mut self.passphrase_in_keyring,
-                                "Key has a passphrase (kept in the OS keychain)",
+                                tr("remotes.has_passphrase"),
                             );
                             ui.end_row();
                             if self.passphrase_in_keyring {
-                                ui.label("Passphrase");
+                                ui.label(tr("remotes.passphrase"));
                                 secret_field(ui, &mut self.secret, self.id.is_some());
                                 ui.end_row();
                             }
                         }
                         AuthKind::Password => {
-                            ui.label("Password");
+                            ui.label(tr("remotes.password"));
                             secret_field(ui, &mut self.secret, self.id.is_some());
                             ui.end_row();
                         }
                         AuthKind::Agent => {}
                     }
-                    field(ui, "Initial folder", &mut self.home, "/ (optional)");
+                    field(
+                        ui,
+                        tr("remotes.initial_folder"),
+                        &mut self.home,
+                        tr("remotes.initial_folder_hint"),
+                    );
                 });
             ui.add_space(4.0);
-            ui.label("Bookmarks");
+            ui.label(tr("remotes.bookmarks"));
             let mut drop_row = None;
             for (i, (name, path)) in self.bookmarks.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(name)
-                            .hint_text("label")
+                            .hint_text(tr("remotes.bookmark_name_hint"))
                             .desired_width(120.0),
                     );
                     ui.add(
                         egui::TextEdit::singleline(path)
-                            .hint_text("/remote/path")
+                            .hint_text(tr("remotes.bookmark_path_hint"))
                             .desired_width(250.0),
                     );
                     if ui.small_button("×").clicked() {
@@ -815,7 +816,7 @@ impl Editor {
             if let Some(i) = drop_row {
                 self.bookmarks.remove(i);
             }
-            if ui.small_button("Add bookmark").clicked() {
+            if ui.small_button(tr("remotes.add_bookmark")).clicked() {
                 self.bookmarks.push(Default::default());
             }
             if let Some(e) = &self.error {
@@ -824,13 +825,13 @@ impl Editor {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
+                if ui.button(tr("remotes.save")).clicked() {
                     match self.build(existing) {
                         Ok((host, secret)) => outcome = EditorOutcome::Save(Box::new(host), secret),
                         Err(e) => self.error = Some(e),
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("remotes.cancel")).clicked() {
                     outcome = EditorOutcome::Cancel;
                 }
             });
@@ -885,7 +886,7 @@ impl Editor {
 
 fn secret_field(ui: &mut egui::Ui, secret: &mut String, editing: bool) {
     let hint = if editing {
-        "leave empty to keep the stored one"
+        tr("remotes.secret_keep_hint")
     } else {
         ""
     };
@@ -1295,6 +1296,22 @@ mod tests {
             use_ssh_config: false,
             protocol: Default::default(),
         }
+    }
+
+    #[test]
+    fn remotes_page_speaks_spanish() {
+        let ssh = host("nas", RemoteAuth::Agent);
+        crate::i18n::set("es");
+        assert_eq!(tr("remotes.add_host"), "Añadir host…");
+        assert_eq!(auth_name(&ssh), "Agente SSH");
+        assert_eq!(
+            Editor::default().build(&[]).unwrap_err(),
+            "Escribe una etiqueta"
+        );
+        crate::i18n::set("en");
+        assert_eq!(tr("remotes.add_host"), "Add host…");
+        assert_eq!(auth_name(&ssh), "SSH agent");
+        assert_eq!(Editor::default().build(&[]).unwrap_err(), "Enter a label");
     }
 
     #[test]
