@@ -212,7 +212,7 @@ Everything else is read-only: 7z, tar and RAR archives, an archive inside an arc
 
 ### PDF merge and split
 
-**Merge PDFs…** (right-click with two or more PDFs in a local folder selected) joins their pages into a new PDF beside the first one. The dialog lists the files in selection order; **Up** and **Down** change the order, and the name defaults to `Merged.pdf` (`.pdf` is added when missing). A taken name becomes `Merged 2.pdf`, `Merged 3.pdf` and so on, so no existing file is replaced. The merge runs as a job and a note names the new file when it is done; a failed merge leaves nothing behind.
+**Merge PDFs…** (right-click with two or more PDFs in a local folder selected) joins their pages into a new PDF beside the first one. The dialog lists the files in selection order; **Up** and **Down** change the order, and the name defaults to `Merged.pdf` (`.pdf` is added when missing). A taken name becomes `Merged 2.pdf`, `Merged 3.pdf` and so on, so no existing file is replaced. The merge runs as a job and a note names the new file when it is done; a failed merge leaves nothing behind. The merge runs in a separate process, so **Cancel** stops it and PDF previews keep working meanwhile.
 
 Merge and split also work from the command line, with the pdfium that PDF previews use (split has no window yet):
 
