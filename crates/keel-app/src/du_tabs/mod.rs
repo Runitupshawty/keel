@@ -17,6 +17,7 @@ pub mod storage;
 mod tests;
 
 use crate::a11y::Named;
+use crate::i18n::tr;
 use egui_extras::{Column, TableBuilder};
 use humansize::{format_size, DECIMAL};
 use keel_vfs::du::analysis::{FileRow, SizeRange};
@@ -76,11 +77,11 @@ impl<T: Send + 'static> Worker<T> {
             crate::anim::spinner(ui);
             let mut text = format!("{} {what}", crate::library::count(p.files));
             if p.bytes > 0 {
-                text += &format!(", {} read", format_size(p.bytes, DECIMAL));
+                text += &tr("du_tabs.read").replace("{size}", &format_size(p.bytes, DECIMAL));
             }
             ui.label(text);
-            let cancel = ui.add_enabled(!p.cancelled, egui::Button::new("Cancel"));
-            if cancel.named("Cancel").clicked() {
+            let cancel = ui.add_enabled(!p.cancelled, egui::Button::new(tr("disk_usage.cancel")));
+            if cancel.named(tr("disk_usage.cancel")).clicked() {
                 self.handle.cancel();
             }
         });
@@ -123,25 +124,33 @@ impl SizeFields {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
         let enter =
             |r: &egui::Response| r.lost_focus() && r.ctx.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.label("Size from");
+        ui.label(tr("du_tabs.size_from"));
         let a = ui.add(
             egui::TextEdit::singleline(&mut self.min)
                 .desired_width(70.0)
                 .hint_text("0"),
         );
-        let a = a.named("Minimum size");
-        ui.label("to");
+        let a = a.named(tr("du_tabs.min_size"));
+        ui.label(tr("du_tabs.size_to"));
         let b = ui.add(
             egui::TextEdit::singleline(&mut self.max)
                 .desired_width(70.0)
-                .hint_text("any"),
+                .hint_text(tr("du_tabs.size_any")),
         );
-        let b = b.named("Maximum size");
+        let b = b.named(tr("du_tabs.max_size"));
         (a.changed() || b.changed(), enter(&a) || enter(&b))
     }
 
     pub fn range(&self) -> Result<SizeRange, String> {
         SizeRange::parse(&self.min, &self.max)
+    }
+}
+
+/// "1 file" / "1,234 files": the text of key `one` for one, else of key `many` with `{n}`.
+pub fn counted(n: u64, one: &str, many: &str) -> String {
+    match n {
+        1 => tr(one).to_owned(),
+        n => tr(many).replace("{n}", &crate::library::count(n)),
     }
 }
 
@@ -198,7 +207,13 @@ pub fn file_table(
     }
     table
         .header(20.0, |mut h| {
-            for title in ["Name", "Size", "On disk", "Modified", "Folder"] {
+            for title in [
+                tr("disk_usage.col_name"),
+                tr("disk_usage.col_size"),
+                tr("du_tabs.on_disk"),
+                tr("du_tabs.modified"),
+                tr("du_tabs.folder"),
+            ] {
                 h.col(|ui| {
                     ui.strong(title);
                 });
@@ -219,10 +234,10 @@ pub fn file_table(
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 row.col(|ui| {
                     let r = ui.selectable_label(false, &name);
-                    let r = r.named(&format!(
-                        "{name}, {}: select in the tree",
-                        size_text(f.bytes)
-                    ));
+                    let r = r.named(
+                        &(tr("du_tabs.select_in_tree").replace("{name}", &name))
+                            .replace("{size}", &size_text(f.bytes)),
+                    );
                     if r.on_hover_text(f.path.display().to_string()).clicked() {
                         picked = Some(f.node);
                     }
@@ -279,9 +294,11 @@ impl Export {
             return;
         }
         self.status.clear();
+        // Read here: the worker thread's language is English.
+        let title = tr("du_tabs.save_report").to_owned();
         self.job = Some(Worker::spawn(ctx, "keel-du-export", move |_| {
             // The OS dialog blocks: on this worker, never the UI thread.
-            let Some(path) = crate::platform::file_dialog("Save report", |d| {
+            let Some(path) = crate::platform::file_dialog(&title, |d| {
                 d.set_file_name(name).add_filter(kind, &[ext]).save_file()
             }) else {
                 return Ok(None);
@@ -298,15 +315,17 @@ impl Export {
                 None => {
                     ui.horizontal(|ui| {
                         crate::anim::spinner(ui);
-                        ui.label("Saving the report…");
+                        ui.label(tr("du_tabs.saving_report"));
                     });
                     ui.ctx().request_repaint_after(Duration::from_millis(100));
                 }
                 Some(r) => {
                     self.status = match r {
-                        Ok(Some(p)) => format!("Saved {}", p.display()),
+                        Ok(Some(p)) => {
+                            tr("disk_usage.saved").replace("{name}", &p.display().to_string())
+                        }
                         Ok(None) => String::new(),
-                        Err(e) => format!("Could not save the report: {e:#}"),
+                        Err(e) => tr("du_tabs.save_failed").replace("{error}", &format!("{e:#}")),
                     };
                     self.job = None;
                 }

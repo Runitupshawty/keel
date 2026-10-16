@@ -4,6 +4,7 @@
 
 use super::{changed, error_line, Export, Outcome, Worker};
 use crate::a11y::Named;
+use crate::i18n::tr;
 use egui_extras::{Column, TableBuilder};
 use keel_vfs::du::permissions::{self, Report, Row};
 use keel_vfs::du::Tree;
@@ -46,7 +47,10 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
         state.selected = None;
     }
     ui.horizontal_wrapped(|ui| {
-        let read = ui.add_enabled(state.job.is_none(), egui::Button::new("Read permissions"));
+        let read = ui.add_enabled(
+            state.job.is_none(),
+            egui::Button::new(tr("du_tabs.read_permissions")),
+        );
         if read.clicked() {
             let (tree, files) = (tree.clone(), state.files);
             state.error.clear();
@@ -55,14 +59,14 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                 Ok(permissions::scan(&tree, files, &h))
             }));
         }
-        ui.checkbox(&mut state.files, "Files too");
+        ui.checkbox(&mut state.files, tr("du_tabs.files_too"));
         ui.separator();
-        ui.selectable_value(&mut state.show, Show::All, "All");
-        ui.selectable_value(&mut state.show, Show::Flagged, "Flagged");
+        ui.selectable_value(&mut state.show, Show::All, tr("du_tabs.all"));
+        ui.selectable_value(&mut state.show, Show::Flagged, tr("du_tabs.flagged"));
     });
     if let Some(job) = &state.job {
         match job.poll() {
-            None => job.progress(ui, "items read"),
+            None => job.progress(ui, tr("du_tabs.items_read")),
             Some(r) => {
                 match r {
                     Ok(report) => state.report = Some(report),
@@ -77,22 +81,23 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
     let c = report.counts();
     ui.horizontal_wrapped(|ui| {
         let count = |n: u64| crate::library::count(n);
-        let mut text = format!(
-            "{} read · {} writable by everyone · {} not inheriting · {} with explicit entries",
-            count(report.rows.len() as u64),
-            count(c.world_writable),
-            count(c.protected),
-            count(c.explicit),
-        );
+        let mut text = (tr("du_tabs.permissions_summary"))
+            .replace("{n}", &count(report.rows.len() as u64))
+            .replace("{world}", &count(c.world_writable))
+            .replace("{protected}", &count(c.protected))
+            .replace("{explicit}", &count(c.explicit));
         if c.errors > 0 {
-            text += &format!(" · {} not read", count(c.errors));
+            text += &tr("du_tabs.errors_n").replace("{n}", &count(c.errors));
         }
         if report.cancelled {
-            text += " · cancelled: incomplete";
+            text += tr("du_tabs.cancelled");
         }
         ui.label(text);
         if ui
-            .add_enabled(!state.export.busy(), egui::Button::new("Save CSV…"))
+            .add_enabled(
+                !state.export.busy(),
+                egui::Button::new(tr("du_tabs.save_csv")),
+            )
             .clicked()
         {
             let r = report.clone();
@@ -103,7 +108,10 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                 });
         }
         if ui
-            .add_enabled(!state.export.busy(), egui::Button::new("Save JSON…"))
+            .add_enabled(
+                !state.export.busy(),
+                egui::Button::new(tr("du_tabs.save_json")),
+            )
             .clicked()
         {
             let r = report.clone();
@@ -134,7 +142,13 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
             .column(Column::initial(70.0))
             .column(Column::remainder().clip(true))
             .header(20.0, |mut h| {
-                for t in ["Path", "Owner", "Inheritance", "Explicit", "Notes"] {
+                for t in [
+                    tr("du_tabs.path"),
+                    tr("disk_usage.col_owner"),
+                    tr("du_tabs.inheritance"),
+                    tr("du_tabs.col_explicit"),
+                    tr("du_tabs.notes"),
+                ] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -158,9 +172,9 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                                 if let Some(mode) = p.mode {
                                     ui.monospace(format!("{mode:04o}"));
                                 } else if p.protected {
-                                    ui.colored_label(warn, "Broken");
+                                    ui.colored_label(warn, tr("du_tabs.broken"));
                                 } else {
-                                    ui.label("Inherits");
+                                    ui.label(tr("du_tabs.inherits"));
                                 }
                             });
                             row.col(|ui| {
@@ -169,10 +183,10 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                             row.col(|ui| {
                                 let mut notes = Vec::new();
                                 if p.world_writable {
-                                    notes.push("Writable by everyone");
+                                    notes.push(tr("du_tabs.writable_by_everyone"));
                                 }
                                 if !p.fully_decoded {
-                                    notes.push("Some entries not decoded");
+                                    notes.push(tr("du_tabs.not_decoded"));
                                 }
                                 if notes.is_empty() {
                                     ui.label("");
@@ -188,7 +202,7 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                                 });
                             }
                             row.col(|ui| {
-                                let e = r.error.as_deref().unwrap_or("not read");
+                                let e = r.error.as_deref().unwrap_or(tr("du_tabs.not_read"));
                                 ui.colored_label(ui.visuals().error_fg_color, e);
                             });
                         }
@@ -207,13 +221,14 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
         .and_then(|r| r.permissions.as_ref())
     {
         ui.separator();
-        let mut head = format!("Owner {} ({})", p.owner, p.owner_id);
+        let mut head =
+            (tr("du_tabs.owner_head").replace("{owner}", &p.owner)).replace("{id}", &p.owner_id);
         if let Some(g) = &p.group {
-            head += &format!(" · group {g}");
+            head += &tr("du_tabs.group_head").replace("{group}", g);
         }
         ui.strong(head);
         if p.entries.is_empty() && p.mode.is_none() {
-            ui.label("No access entries: nobody but the owner and administrators has access.");
+            ui.label(tr("du_tabs.no_entries"));
         }
         ui.push_id("du-perm-entries", |ui| {
             TableBuilder::new(ui)
@@ -224,7 +239,13 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                 .column(Column::initial(80.0))
                 .column(Column::remainder().clip(true))
                 .header(20.0, |mut h| {
-                    for t in ["Who", "Type", "Access", "Source", "Applies to"] {
+                    for t in [
+                        tr("du_tabs.who"),
+                        tr("du_tabs.type"),
+                        tr("du_tabs.access"),
+                        tr("du_tabs.source"),
+                        tr("du_tabs.applies_to"),
+                    ] {
                         h.col(|ui| {
                             ui.strong(t);
                         });
@@ -245,7 +266,11 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                                     .on_hover_text(format!("{:#x}", e.mask));
                             });
                             row.col(|ui| {
-                                ui.label(if e.inherited { "Inherited" } else { "Explicit" });
+                                ui.label(tr(if e.inherited {
+                                    "du_tabs.inherited"
+                                } else {
+                                    "du_tabs.explicit"
+                                }));
                             });
                             row.col(|ui| {
                                 ui.label(e.applies_to.as_str());

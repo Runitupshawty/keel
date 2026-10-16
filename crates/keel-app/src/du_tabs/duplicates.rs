@@ -7,8 +7,9 @@
 //! (the others go to the trash; with hard links, each is then made again as a hard link to
 //! the kept file), each confirmed before it runs.
 
-use super::{changed, error_line, file_table, size_text, Export, Outcome, Worker};
+use super::{changed, counted, error_line, file_table, size_text, Export, Outcome, Worker};
 use crate::a11y::Named;
+use crate::i18n::tr;
 use egui_extras::{Column, TableBuilder};
 use keel_core::Op;
 use keel_vfs::du::duplicates::{self, Algorithm, HashCache, Report};
@@ -78,7 +79,7 @@ impl State {
             s => match parse_size(s) {
                 Some(n) => n.max(1),
                 None => {
-                    self.error = format!("{s} is not a size like 1 KB");
+                    self.error = tr("du_tabs.not_a_size").replace("{size}", s);
                     return;
                 }
             },
@@ -126,11 +127,11 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
     }
     ui.horizontal_wrapped(|ui| {
         let idle = !state.busy();
-        let find = ui.add_enabled(idle, egui::Button::new("Find duplicates"));
+        let find = ui.add_enabled(idle, egui::Button::new(tr("du_tabs.find_duplicates")));
         if find.clicked() {
             state.start(ui.ctx(), tree);
         }
-        ui.label("Hash");
+        ui.label(tr("du_tabs.hash"));
         egui::ComboBox::from_id_salt("du-dup-algorithm")
             .selected_text(state.algorithm.label())
             .show_ui(ui, |ui| {
@@ -139,18 +140,16 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                 }
             })
             .response
-            .named("Hash algorithm");
-        ui.checkbox(&mut state.sparse, "Sample files over 64 MiB")
-            .on_hover_text(
-            "Faster; such files are listed as probable duplicates and read whole before any action",
-        );
-        ui.label("Smallest file");
+            .named(tr("du_tabs.hash_algorithm"));
+        ui.checkbox(&mut state.sparse, tr("du_tabs.sample_large"))
+            .on_hover_text(tr("du_tabs.sample_large_tip"));
+        ui.label(tr("du_tabs.smallest_file"));
         let r = ui.add(egui::TextEdit::singleline(&mut state.min_size).desired_width(60.0));
-        r.named("Smallest file");
+        r.named(tr("du_tabs.smallest_file"));
     });
     if let Some(job) = &state.job {
         match job.poll() {
-            None => job.progress(ui, "files hashed"),
+            None => job.progress(ui, tr("du_tabs.files_hashed")),
             Some(r) => {
                 match r {
                     Ok(report) => state.report = Some(report),
@@ -162,7 +161,7 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
     }
     if let Some(job) = &state.verify {
         match job.poll() {
-            None => job.progress(ui, "files read again"),
+            None => job.progress(ui, tr("du_tabs.files_read_again")),
             Some(r) => {
                 match r {
                     Ok(ops) => out = Some(Outcome::Plans(ops)),
@@ -178,28 +177,30 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
     };
     ui.horizontal_wrapped(|ui| {
         let probable = report.groups.iter().filter(|g| g.probable).count();
-        let mut text = format!(
-            "{}, {} to win back",
-            crate::library::counted(report.groups.len() as u64, "group"),
-            size_text(report.reclaimable())
+        let groups = counted(
+            report.groups.len() as u64,
+            "du_tabs.group_one",
+            "du_tabs.groups",
         );
+        let mut text = (tr("du_tabs.to_win_back").replace("{groups}", &groups))
+            .replace("{size}", &size_text(report.reclaimable()));
         if probable > 0 {
-            text += &format!(" ({probable} probable)");
+            text += &tr("du_tabs.probable_n").replace("{n}", &probable.to_string());
         }
         if report.cancelled {
-            text += " · cancelled: incomplete";
+            text += tr("du_tabs.cancelled");
         }
         ui.strong(text);
         if !report.skipped.is_empty() {
-            ui.label(format!(
-                "· {} not read",
-                crate::library::count(report.skipped.len() as u64)
-            ))
+            ui.label(
+                tr("du_tabs.not_read_n")
+                    .replace("{n}", &crate::library::count(report.skipped.len() as u64)),
+            )
             .on_hover_text(skipped_text(report));
         }
         let idle = !state.export.busy();
         if ui
-            .add_enabled(idle, egui::Button::new("Save CSV…"))
+            .add_enabled(idle, egui::Button::new(tr("du_tabs.save_csv")))
             .clicked()
         {
             let r = report.clone();
@@ -210,7 +211,7 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                 });
         }
         if ui
-            .add_enabled(idle, egui::Button::new("Save JSON…"))
+            .add_enabled(idle, egui::Button::new(tr("du_tabs.save_json")))
             .clicked()
         {
             let r = report.clone();
@@ -225,7 +226,7 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
     });
     state.export.ui(ui);
     if report.groups.is_empty() {
-        ui.label("No duplicates.");
+        ui.label(tr("du_tabs.no_duplicates"));
         return out;
     }
     state.selected = state.selected.min(report.groups.len() - 1);
@@ -243,7 +244,14 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
             .column(Column::initial(140.0))
             .column(Column::remainder().clip(true))
             .header(20.0, |mut h| {
-                for t in ["Files", "Each", "To win back", "Type", "Status", "Name"] {
+                for t in [
+                    tr("disk_usage.col_files"),
+                    tr("du_tabs.each"),
+                    tr("du_tabs.col_to_win_back"),
+                    tr("du_tabs.type"),
+                    tr("du_tabs.status"),
+                    tr("disk_usage.col_name"),
+                ] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -268,10 +276,13 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                     });
                     row.col(|ui| {
                         if g.probable {
-                            ui.colored_label(ui.visuals().warn_fg_color, "Probable duplicates")
-                                .on_hover_text("Only samples were compared");
+                            let warn = ui.visuals().warn_fg_color;
+                            ui.colored_label(warn, tr("du_tabs.probable"))
+                                .on_hover_text(tr("du_tabs.probable_tip"));
                         } else {
-                            ui.label(format!("Same {}", g.algorithm.label()));
+                            ui.label(
+                                tr("du_tabs.same_hash").replace("{algorithm}", g.algorithm.label()),
+                            );
                         }
                     });
                     row.col(|ui| {
@@ -282,7 +293,11 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
                             .to_string_lossy();
                         ui.add(egui::Label::new(name).truncate());
                     });
-                    if row.response().named(&format!("Group {}", i + 1)).clicked() {
+                    if row
+                        .response()
+                        .named(&tr("du_tabs.group_n").replace("{n}", &(i + 1).to_string()))
+                        .clicked()
+                    {
                         state.selected = i;
                     }
                 });
@@ -293,15 +308,15 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
     let busy = state.busy();
     let mut act = None;
     let mut buttons = |ui: &mut egui::Ui, i: usize| {
-        let keep = ui.add_enabled(!busy, egui::Button::new("Keep this one").small());
-        if keep
-            .on_hover_text("Delete the others (to the trash), after a preview")
-            .clicked()
-        {
+        let keep = ui.add_enabled(!busy, egui::Button::new(tr("du_tabs.keep_this")).small());
+        if keep.on_hover_text(tr("du_tabs.keep_tip")).clicked() {
             act = Some((i, Action::Keep));
         }
-        let link = ui.add_enabled(!busy, egui::Button::new("Hard-link others here").small());
-        let tip = "Replace the others with hard links to this file (same volume), after a preview";
+        let link = ui.add_enabled(
+            !busy,
+            egui::Button::new(tr("du_tabs.hard_link_others")).small(),
+        );
+        let tip = tr("du_tabs.hard_link_tip");
         if link.on_hover_text(tip).clicked() {
             act = Some((i, Action::HardLink));
         }
@@ -310,7 +325,7 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
         ui,
         "du-dup-files",
         &group.files,
-        Some(("Action", &mut buttons)),
+        Some((tr("du_tabs.action"), &mut buttons)),
     );
     if let Some((keep, action)) = act {
         let g = group.clone();
@@ -328,7 +343,7 @@ fn skipped_text(report: &Report) -> String {
         .map(|s| format!("{}: {}", s.path.display(), s.reason))
         .collect();
     if report.skipped.len() > 20 {
-        lines.push(format!("and {} more", report.skipped.len() - 20));
+        lines.push(tr("du_tabs.and_more").replace("{n}", &(report.skipped.len() - 20).to_string()));
     }
     lines.join("\n")
 }

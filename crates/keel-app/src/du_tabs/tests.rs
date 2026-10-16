@@ -246,3 +246,169 @@ fn time_text_is_local_or_empty() {
     assert_eq!(time_text(None), "");
     assert_eq!(time_text(Some(0)).len(), "1970-01-01 00:00".len());
 }
+
+/// In Spanish the five analysis tabs' controls, headers and status lines are Spanish and
+/// none of that English is left.
+#[test]
+fn disk_usage_tabs_are_spanish() {
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+    crate::i18n::set("es");
+    let (_tmp, t) = fixture();
+    let size = egui::vec2(1280.0, 800.0);
+    fn check<S>(h: &Harness<'_, S>, es: &[&str], en: &[&str]) {
+        for s in es {
+            assert!(h.query_all_by_label(s).next().is_some(), "no {s}");
+        }
+        for s in en {
+            let mut found = h.query_all_by_label(s);
+            assert!(found.next().is_none(), "{s} is still English");
+        }
+    }
+    fn wait<S>(h: &mut Harness<'_, S>, label: &str) {
+        let start = Instant::now();
+        while h.query_all_by_label(label).next().is_none() {
+            assert!(
+                start.elapsed().as_secs() < 20,
+                "timed out waiting for {label}"
+            );
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.run_steps(2);
+    }
+
+    let tree = t.clone();
+    let mut h = Harness::builder().with_size(size).build_ui_state(
+        move |ui, st: &mut largest::State| {
+            largest::ui(ui, &tree, st);
+        },
+        largest::State::default(),
+    );
+    h.run_steps(2);
+    check(
+        &h,
+        &[
+            "Primeros",
+            "Tamaño de",
+            "Nombre",
+            "En disco",
+            "Modificado",
+            "Carpeta",
+        ],
+        &["Top", "Size from", "Name", "On disk", "Modified", "Folder"],
+    );
+
+    let tree = t.clone();
+    let mut h = Harness::builder().with_size(size).build_ui_state(
+        move |ui, st: &mut search::State| {
+            search::ui(ui, &tree, st);
+        },
+        search::State::default(),
+    );
+    h.run_steps(2);
+    check(
+        &h,
+        &[
+            "Expresión regular",
+            "Distinguir mayúsculas",
+            "Todo",
+            "Leer propietarios",
+            "Buscar",
+        ],
+        &[
+            "Regular expression",
+            "Match case",
+            "Everything",
+            "Read owners",
+            "Search",
+        ],
+    );
+
+    let tree = t.clone();
+    let mut h = Harness::builder().with_size(size).build_ui_state(
+        move |ui, st: &mut storage::State| {
+            storage::ui(ui, &tree, st);
+        },
+        storage::State::default(),
+    );
+    wait(&mut h, "Por extensión");
+    check(
+        &h,
+        &[
+            "Añadir nivel",
+            "Total",
+            "Nivel",
+            "Proporción",
+            "Al mes",
+            "Por carpeta superior",
+        ],
+        &[
+            "Add tier",
+            "Tier",
+            "Share",
+            "Per month",
+            "By extension",
+            "By top folder",
+        ],
+    );
+
+    let tree = t.clone();
+    let mut st = duplicates::State::default();
+    st.min_size = String::new();
+    let mut h = Harness::builder().with_size(size).build_ui_state(
+        move |ui, st: &mut duplicates::State| {
+            duplicates::ui(ui, &tree, st);
+        },
+        st,
+    );
+    h.get_by_label("Buscar duplicados").click();
+    wait(&mut h, "Guardar CSV…");
+    check(
+        &h,
+        &[
+            "Muestrear los archivos de más de 64 MiB",
+            "Recuperable",
+            "Conservar este",
+            "Acción",
+            "Mismo BLAKE3",
+        ],
+        &[
+            "Find duplicates",
+            "Save CSV…",
+            "To win back",
+            "Keep this one",
+            "Same BLAKE3",
+        ],
+    );
+
+    let tree = t.clone();
+    let mut h = Harness::builder().with_size(size).build_ui_state(
+        move |ui, st: &mut permissions::State| {
+            permissions::ui(ui, &tree, st);
+        },
+        permissions::State::default(),
+    );
+    h.get_by_label("Leer permisos").click();
+    wait(&mut h, "Guardar JSON…");
+    check(
+        &h,
+        &[
+            "También archivos",
+            "Marcados",
+            "Ruta",
+            "Propietario",
+            "Herencia",
+            "Notas",
+        ],
+        &[
+            "Read permissions",
+            "Files too",
+            "Path",
+            "Owner",
+            "Inheritance",
+            "Notes",
+        ],
+    );
+    crate::i18n::set("en");
+}
