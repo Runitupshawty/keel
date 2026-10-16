@@ -36,9 +36,15 @@ are shown with replacement characters.
 ## Rules
 
 - Both folders must exist and be local folders. They may not be the same folder, and
-  neither may be inside the other (compared after resolving links).
+  neither may be inside the other (compared after resolving links and, on macOS and
+  Linux, by the folders' identity on disk, so a folder reached through a firmlink or bind
+  mount is still caught).
+- A folder that cannot be read (SRC or DST itself) is an error and the command fails; it
+  is never shown as an empty plan.
 - SRC is walked recursively. Links are never followed: a link on either side is skipped
   with the reason `link`.
+- Special files (FIFOs, sockets, devices) on either side are skipped with the reason
+  `not a regular file`; they are never copied, overwritten or deleted.
 - A file only in SRC is copied. A folder only in SRC is made, and its files copied.
 - A file on both sides with the same size and modification times within 2 seconds (FAT's
   precision) is left alone and counted as the same.
@@ -48,9 +54,11 @@ are shown with replacement characters.
 - A file on one side and a folder of the same name on the other is skipped with a reason.
 - Mirror mode only: everything in DST that SRC lacks is deleted. A folder is listed once;
   its contents go with it. Copy mode never deletes.
-- Entries that cannot be read are skipped with the error text.
-- Names match by exact bytes. On a disk that ignores case, `A.txt` and `a.txt` show as a
-  copy (and in mirror mode a delete).
+- Entries inside the folders that cannot be read are skipped with the error text.
+- Names match by exact bytes. When DST already has a SRC name in another spelling (a disk
+  that ignores case or Unicode normalization, so `Read.txt` and `read.txt` are one file),
+  it is skipped with the reason `the destination has this name in another spelling`:
+  nothing is copied, and mirror mode never deletes the DST entry.
 
 ## Running
 

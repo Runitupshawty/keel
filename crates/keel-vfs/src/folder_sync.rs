@@ -5,8 +5,8 @@
 
 use anyhow::{anyhow, Context};
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileType, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,11 +106,12 @@ pub fn preview(src: &Path, dst: &Path, mode: Mode, cancel: &AtomicBool) -> anyho
         Ok(c)
     };
     let (s, d) = (folder(src)?, folder(dst)?);
-    if s == d {
-        return Err(Refused("the source and destination are the same folder".into()).into());
+    if let Some(why) = same_or_inside(&s, &d) {
+        return Err(Refused(why.into()).into());
     }
-    if d.starts_with(&s) || s.starts_with(&d) {
-        return Err(Refused("one folder is inside the other".into()).into());
+    // An unreadable root is an error, not an empty plan (subfolders are skipped instead).
+    for (given, c) in [(src, &s), (dst, &d)] {
+        fs::read_dir(c).map_err(|e| anyhow!("{}: {e}", given.display()))?;
     }
     let mut w = Walk {
         mode,
@@ -121,6 +122,61 @@ pub fn preview(src: &Path, dst: &Path, mode: Mode, cancel: &AtomicBool) -> anyho
     w.out.steps.sort_by(|a, b| a.rel().cmp(b.rel()));
     Ok(w.out)
 }
+
+/// Why `s` and `d` (both canonical) cannot be synced: the same folder, or one inside the
+/// other, by path or (on unix) by device and inode, which also catches a folder reached
+/// through a firmlink or bind mount.
+fn same_or_inside(s: &Path, d: &Path) -> Option<&'static str> {
+    const SAME: &str = "the source and destination are the same folder";
+    const INSIDE: &str = "one folder is inside the other";
+    if s == d {
+        return Some(SAME);
+    }
+    if d.starts_with(s) || s.starts_with(d) {
+        return Some(INSIDE);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let (si, di) = (id(s)?, id(d)?);
+        if si == di {
+            return Some(SAME);
+        }
+        let under = |p: &Path, top| p.ancestors().skip(1).any(|a| id(a) == Some(top));
+        if under(d, si) || under(s, di) {
+            return Some(INSIDE);
+        }
+    }
+    // shortcut: on non-unix only the path text is compared; add a file-id check
+    // (GetFileInformationByHandle) if junctions or mapped drives need catching.
+    None
+}
+
+/// Who a destination entry is, to spot it again under another spelling: device and inode.
+#[cfg(unix)]
+type Ident = (u64, u64);
+#[cfg(unix)]
+fn ident(m: &Metadata, _name: &OsStr) -> Ident {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+/// shortcut: std has no stable file id here, so the name lowercased stands in (it misses
+/// Unicode normalization); use the file id once it is stable.
+#[cfg(not(unix))]
+type Ident = String;
+#[cfg(not(unix))]
+fn ident(_m: &Metadata, name: &OsStr) -> Ident {
+    name.to_string_lossy().to_lowercase()
+}
+
+/// Not a regular file, folder or link: a FIFO, socket or device.
+fn special(t: &FileType) -> bool {
+    !t.is_file() && !t.is_dir() && !t.is_symlink()
+}
+
+const SPECIAL: &str = "not a regular file";
+const OTHER_SPELLING: &str = "the destination has this name in another spelling";
 
 struct Walk<'a> {
     mode: Mode,
@@ -152,9 +208,9 @@ impl Walk<'_> {
         });
     }
 
-    /// A folder on both sides.
-    // shortcut: names match by exact bytes, so on a case-blind disk `A.txt` vs `a.txt` shows
-    // as copy plus (mirror) delete; fold case per volume when execution lands.
+    /// A folder on both sides. Names match by exact bytes; a SRC name missing from the DST
+    /// listing that the DST disk still finds (it ignores case or Unicode normalization) is
+    /// skipped, and mirror mode never deletes that DST entry.
     fn both(&mut self, src: &Path, dst: &Path, rel: &Path) -> anyhow::Result<()> {
         let (s, d) = match (list(src), list(dst)) {
             (Ok(s), Ok(d)) => (s, d),
@@ -163,6 +219,7 @@ impl Walk<'_> {
                 return Ok(());
             }
         };
+        let mut other = BTreeSet::new();
         for (name, st) in &s {
             self.check()?;
             let r = rel.join(name);
@@ -175,7 +232,14 @@ impl Walk<'_> {
                 }
             };
             let dt = match d.get(name) {
-                None => None,
+                None => match fs::symlink_metadata(&dp) {
+                    Ok(m) => {
+                        other.insert(ident(&m, name));
+                        self.skip(r, OTHER_SPELLING);
+                        continue;
+                    }
+                    Err(_) => None,
+                },
                 Some(Ok(t)) => Some(t),
                 Some(Err(e)) => {
                     self.skip(r, e.to_string());
@@ -184,6 +248,8 @@ impl Walk<'_> {
             };
             if st.is_symlink() || dt.is_some_and(|t| t.is_symlink()) {
                 self.skip(r, "link");
+            } else if special(st) || dt.is_some_and(special) {
+                self.skip(r, SPECIAL);
             } else if st.is_dir() {
                 match dt {
                     None => {
@@ -206,10 +272,18 @@ impl Walk<'_> {
         if self.mode == Mode::Mirror {
             for (name, dt) in d.iter().filter(|(n, _)| !s.contains_key(*n)) {
                 self.check()?;
+                // Already listed once, under the source's spelling.
+                if !other.is_empty()
+                    && fs::symlink_metadata(dst.join(name))
+                        .is_ok_and(|m| other.contains(&ident(&m, name)))
+                {
+                    continue;
+                }
                 let r = rel.join(name);
                 match dt {
                     Err(e) => self.skip(r, e.to_string()),
                     Ok(t) if t.is_symlink() => self.skip(r, "link"),
+                    Ok(t) if special(t) => self.skip(r, SPECIAL),
                     Ok(t) => self.out.steps.push(Step::Delete {
                         rel: r,
                         folder: t.is_dir(),
@@ -235,6 +309,7 @@ impl Walk<'_> {
             match st {
                 Err(e) => self.skip(r, e.to_string()),
                 Ok(t) if t.is_symlink() => self.skip(r, "link"),
+                Ok(t) if special(&t) => self.skip(r, SPECIAL),
                 Ok(t) if t.is_dir() => {
                     self.out.steps.push(Step::MakeFolder { rel: r.clone() });
                     self.only_src(&src.join(&name), &r)?;
@@ -601,6 +676,105 @@ mod tests {
         put(&s, "a.txt", "a", 10);
         let e = preview(&s, &d, Mode::Copy, &AtomicBool::new(true)).unwrap_err();
         assert!(e.downcast_ref::<Refused>().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_skipped_not_copied() {
+        let (_t, s, d) = pair();
+        let fifo = |p: &Path| {
+            let ok = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        };
+        fifo(&s.join("pipe"));
+        put(&s, "faced.txt", "x", 100);
+        fifo(&d.join("faced.txt"));
+        fifo(&d.join("dpipe"));
+        let skip = |r: &str| Step::Skip {
+            rel: p(r),
+            why: "not a regular file".into(),
+        };
+        assert_eq!(
+            run(&s, &d, Mode::Copy).steps,
+            vec![skip("faced.txt"), skip("pipe")]
+        );
+        assert_eq!(
+            run(&s, &d, Mode::Mirror).steps,
+            vec![skip("dpipe"), skip("faced.txt"), skip("pipe")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_destination_root_is_an_error_not_an_empty_plan() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "a", 100);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&d).is_ok();
+        let got = preview(&s, &d, Mode::Mirror, &AtomicBool::new(false));
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return; // running as root: the folder is still readable
+        }
+        let e = got.unwrap_err();
+        assert!(e.downcast_ref::<Refused>().is_none(), "{e}");
+        assert!(e.to_string().starts_with(&d.display().to_string()), "{e}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_reached_through_a_firmlink_is_still_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let t = fs::canonicalize(t.path()).unwrap();
+        let src = t.join("a");
+        fs::create_dir(&src).unwrap();
+        let data = Path::new("/System/Volumes/Data").join(src.strip_prefix("/").unwrap());
+        if !data.exists() {
+            return;
+        }
+        let dst = data.join("b");
+        fs::create_dir(&dst).unwrap();
+        let no = AtomicBool::new(false);
+        for (a, b) in [(&src, &dst), (&dst, &src), (&src, &data)] {
+            let e = preview(a, b, Mode::Copy, &no).unwrap_err();
+            assert!(e.downcast_ref::<Refused>().is_some(), "{e}");
+        }
+    }
+
+    /// SRC has `a`, DST has `b`, and the disk takes them as one name: no copy, no delete.
+    fn other_spelling(a: &str, b: &str) {
+        let (t, s, d) = pair();
+        fs::write(t.path().join(a), "probe").unwrap();
+        if !t.path().join(b).exists() {
+            return; // this volume tells the two spellings apart
+        }
+        put(&s, a, "src", 100);
+        put(&d, b, "dst", 100);
+        for mode in [Mode::Copy, Mode::Mirror] {
+            assert_eq!(
+                run(&s, &d, mode).steps,
+                vec![Step::Skip {
+                    rel: p(a),
+                    why: "the destination has this name in another spelling".into()
+                }],
+                "{mode:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(d.join(b)).unwrap(), "dst");
+    }
+
+    #[test]
+    fn mirror_never_deletes_a_name_the_source_has_in_another_spelling() {
+        other_spelling("Read.txt", "read.txt");
+    }
+
+    #[test]
+    fn mirror_never_deletes_a_name_the_source_has_in_another_normalization() {
+        other_spelling("caf\u{e9}.txt", "cafe\u{301}.txt");
     }
 
     fn names(root: &Path) -> Vec<String> {
