@@ -5,7 +5,9 @@ copy or mirror from a source folder (SRC) to a destination folder (DST), or a tw
 sync between them, would do, and writes nothing. `run` carries out a copy (new and
 changed files go across, nothing is deleted) or, with `--mirror`, a mirror whose deletes
 go to the Trash (see [Running](#running)), or, with `--two-way`, a two-way sync that never
-deletes (see [Running two-way](#running-two-way)); archive and on-demand cache are not done.
+deletes (see [Running two-way](#running-two-way)), or, with `--archive`, a copy that then
+moves the copied SRC files to the Trash (see [Archive](#archive), command line only);
+on-demand cache is not done.
 
 ```sh
 keel folder-sync preview <SRC> <DST>            # copy mode
@@ -15,6 +17,7 @@ keel --json folder-sync preview <SRC> <DST>     # the preview as one JSON docume
 keel folder-sync run <SRC> <DST>                # copy new and changed files
 keel folder-sync run <SRC> <DST> --mirror       # mirror; what SRC lacks goes to the Trash
 keel folder-sync run <SRC> <DST> --two-way      # both ways, newer side wins, no deletes
+keel folder-sync run <SRC> <DST> --archive      # copy, then SRC files that match go to the Trash
 keel folder-sync run <SRC> <DST> --exclude node_modules --exclude '*.tmp'
 ```
 
@@ -189,6 +192,30 @@ SRC (`copy back`, `update back`, `mkdir back`). No last-sync record is kept or n
   reads `to SRC: ...`. Exit codes are as for a copy run: 0 ok, 1 when any step failed, 2
   usage. `--two-way` with `--mirror` is a usage error. The library call is
   `folder_sync::apply_two_way`; `apply` and `apply_with` refuse a two-way preview.
+
+## Archive
+
+`keel folder-sync preview|run <SRC> <DST> --archive [--exclude ...]` moves files out of
+SRC into DST. The preview lists exactly a copy's steps, then one `to Trash    <path>` line
+for each SRC file that will go (after all the copy lines), and the summary ends with
+`N source files to the Trash`. With `--json` these are `archive` steps with `rel` and
+`bytes`.
+
+- First the copy runs, with every check of a copy run (see [Running](#running)): new and
+  changed files go across, a newer DST file is kept, and nothing in DST is deleted.
+- Then each SRC file that was copied, updated or already the same goes to the Trash
+  (never deleted for good), but only when it is still the regular file the preview saw
+  (same size and modification time; otherwise `the source changed since the preview`) and
+  DST's copy is a regular file of the same size and a modification time within 2 seconds
+  (otherwise `the destination copy does not match`). A file whose copy failed stays.
+- A SRC file whose DST file is newer (`keep newer`), a skipped entry, a link and anything
+  that is not a regular file stay in SRC. Excluded names are never moved.
+- Folders stay in SRC, even when they end up empty.
+- The run prints `to Trash <path>` for each file moved and a `moved N source files to the
+  Trash` line before the totals; `--json` adds `archived`. `--archive` with `--mirror` or
+  `--two-way` is a usage error. Archive runs from the command line only, not from the
+  window. The library call is `folder_sync::apply_archive`; `apply` and `apply_with`
+  refuse an archive preview.
 
 ## In the window
 

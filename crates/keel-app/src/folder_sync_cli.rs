@@ -3,8 +3,9 @@
 //! written. `keel folder-sync run <SRC> <DST>` runs the copy (new and changed files, never
 //! a delete); with `--mirror` it also replaces newer DST files and moves what SRC lacks to
 //! the Trash, never deleting for good. `--two-way` previews or runs a two-way sync (newer
-//! side wins, a change on both sides is skipped, nothing deleted). `--exclude PATTERN` (repeatable) leaves out
-//! matching names on both sides. Names are shown with control characters escaped.
+//! side wins, a change on both sides is skipped, nothing deleted). `--archive` previews or
+//! runs a copy and then moves each SRC file whose DST copy matches to the Trash (folders
+//! stay). `--exclude PATTERN` (repeatable) leaves out matching names on both sides. Names are shown with control characters escaped.
 
 use crate::cli::FolderSyncCmd;
 use crate::commands::{FAILED, OK, USAGE};
@@ -22,15 +23,17 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             dst,
             mirror,
             two_way,
+            archive,
             exclude,
-        } => (src, dst, mode(mirror, two_way), exclude, false),
+        } => (src, dst, mode(mirror, two_way, archive), exclude, false),
         FolderSyncCmd::Run {
             src,
             dst,
             mirror,
             two_way,
+            archive,
             exclude,
-        } => (src, dst, mode(mirror, two_way), exclude, true),
+        } => (src, dst, mode(mirror, two_way, archive), exclude, true),
     };
     let done = folder_sync::preview_excluding(&src, &dst, mode, &exclude, &no).and_then(|p| {
         let applied = match (apply, mode) {
@@ -40,6 +43,9 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
                 keel_vfs::local::trash_local(p).map(|_| ())
             })?),
             (true, Mode::TwoWay) => Some(folder_sync::apply_two_way(&src, &dst, &p, &no)?),
+            (true, Mode::Archive) => Some(folder_sync::apply_archive(&src, &dst, &p, &no, &|p| {
+                keel_vfs::local::trash_local(p).map(|_| ())
+            })?),
         };
         Ok((p, applied))
     });
@@ -88,10 +94,11 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
     }
 }
 
-fn mode(mirror: bool, two_way: bool) -> Mode {
-    match (mirror, two_way) {
-        (true, _) => Mode::Mirror,
-        (_, true) => Mode::TwoWay,
+fn mode(mirror: bool, two_way: bool, archive: bool) -> Mode {
+    match (mirror, two_way, archive) {
+        (true, _, _) => Mode::Mirror,
+        (_, true, _) => Mode::TwoWay,
+        (_, _, true) => Mode::Archive,
         _ => Mode::Copy,
     }
 }
@@ -100,7 +107,7 @@ fn mode(mirror: bool, two_way: bool) -> Mode {
 fn text(out: &mut impl Write, p: &Preview, mode: Mode) -> io::Result<()> {
     let size = |b: u64| format_size(b, DECIMAL);
     let (mut copy, mut update, mut delete) = (0, 0, 0);
-    let (mut copy_back, mut update_back) = (0, 0);
+    let (mut copy_back, mut update_back, mut archive) = (0, 0, 0);
     for step in &p.steps {
         let rel = step.rel().to_string_lossy();
         let rel = shown(&rel);
@@ -132,6 +139,10 @@ fn text(out: &mut impl Write, p: &Preview, mode: Mode) -> io::Result<()> {
                 format!("update back {rel} ({})", size(*bytes))
             }
             Step::MakeFolderBack { .. } => format!("mkdir back  {rel}"),
+            Step::Archive { .. } => {
+                archive += 1;
+                format!("to Trash    {rel}")
+            }
         };
         writeln!(out, "{line}")?;
     }
@@ -140,6 +151,15 @@ fn text(out: &mut impl Write, p: &Preview, mode: Mode) -> io::Result<()> {
             out,
             "{copy} to copy, {update} to update, {copy_back} to copy back, \
              {update_back} to update back ({} to write), {} the same",
+            size(p.copy_bytes),
+            p.same
+        );
+    }
+    if mode == Mode::Archive {
+        return writeln!(
+            out,
+            "{copy} to copy, {update} to update ({} to write), {} the same, \
+             {archive} source files to the Trash",
             size(p.copy_bytes),
             p.same
         );
@@ -166,12 +186,16 @@ fn written(out: &mut impl Write, p: &Preview, a: &Applied) -> io::Result<()> {
             Step::CopyBack { .. } => "copied back",
             Step::UpdateBack { .. } => "updated back",
             Step::MakeFolderBack { .. } => "mkdir back",
+            Step::Archive { .. } => "to Trash",
             _ => continue,
         };
         writeln!(out, "{verb} {}", shown(&step.rel().to_string_lossy()))?;
     }
     if a.deleted > 0 {
         writeln!(out, "moved to Trash: {}", a.deleted)?;
+    }
+    if a.archived > 0 {
+        writeln!(out, "moved {} source files to the Trash", a.archived)?;
     }
     writeln!(
         out,
@@ -234,6 +258,39 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "trashed old\nmoved to Trash: 1\n0 copied, 0 updated (0 B written), 0 failed\n"
+        );
+    }
+
+    #[test]
+    fn an_archive_preview_and_run_list_the_source_files_for_the_trash() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, d) = (t.path().join("s"), t.path().join("d"));
+        std::fs::create_dir_all(s.join("x")).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(s.join("a.txt"), "aa").unwrap();
+        std::fs::write(s.join("x/b\nc.txt"), "bbb").unwrap();
+        let p = folder_sync::preview(&s, &d, Mode::Archive, &AtomicBool::new(false)).unwrap();
+        let mut out = Vec::new();
+        text(&mut out, &p, Mode::Archive).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "copy        a.txt (2 B)\nmkdir       x\ncopy        x/b\\u{a}c.txt (3 B)\n\
+             to Trash    a.txt\nto Trash    x/b\\u{a}c.txt\n\
+             2 to copy, 0 to update (5 B to write), 0 the same, 2 source files to the Trash\n"
+        );
+        let a = Applied {
+            copied: 2,
+            folders: 1,
+            bytes: 5,
+            archived: 2,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        written(&mut out, &p, &a).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "copied  a.txt\nmkdir   x\ncopied  x/b\\u{a}c.txt\nto Trash a.txt\nto Trash x/b\\u{a}c.txt\n\
+             moved 2 source files to the Trash\n2 copied, 0 updated (5 B written), 0 failed\n"
         );
     }
 

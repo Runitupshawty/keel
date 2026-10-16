@@ -1492,6 +1492,41 @@ fn folder_sync_run_copies_and_reports() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+// A run would move the user's real files to the real Trash, so only the preview is run here.
+#[test]
+fn folder_sync_preview_archive_lists_source_files_for_the_trash() {
+    let env = env();
+    let dst = tempfile::tempdir().unwrap();
+    let (src, d) = (s(env.files.path()), s(dst.path()));
+    let text = env.ok(&["folder-sync", "preview", &src, &d, "--archive"]);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("to Trash") && l.contains("notes.txt")),
+        "{text}"
+    );
+    assert!(text.contains("2 source files to the Trash"), "{text}");
+    let doc: Value =
+        serde_json::from_str(&env.ok(&["folder-sync", "preview", &src, &d, "--archive", "--json"]))
+            .unwrap();
+    let kinds: Vec<&str> = doc["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "archive").count(),
+        2,
+        "{doc}"
+    );
+    assert_eq!(kinds.last(), Some(&"archive"), "{doc}");
+    // Nothing moved, nothing written.
+    assert!(env.files.path().join("notes.txt").exists());
+    assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 0);
+    let out = env.run(&["folder-sync", "preview", &src, &d, "--archive", "--mirror"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
 #[test]
 fn folder_sync_exclude_leaves_names_out() {
     let env = env();
