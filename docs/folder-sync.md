@@ -55,7 +55,8 @@ are shown with replacement characters.
   `not a regular file`; they are never copied, overwritten or deleted.
 - A file only in SRC is copied. A folder only in SRC is made, and its files copied.
 - A file on both sides with the same size and modification times within 2 seconds (FAT's
-  precision) is left alone and counted as the same.
+  precision) is left alone and counted as the same, unless [`--checksum`](#comparing-contents)
+  finds different bytes.
 - Otherwise, when the DST file is newer by more than 2 seconds: copy mode keeps it
   (`keep newer`, never overwritten); mirror mode updates it. In every other case the file
   is updated.
@@ -115,6 +116,18 @@ excluded: mirror mode deletes only the rest of what is in it.
   too (`Résumé*` matches `resume.pdf` and a `Résumé.pdf` stored in either Unicode form), so a
   pattern may leave out more names than it spells, never fewer.
 - An empty pattern is ignored.
+
+## Comparing contents
+
+`--checksum` (on `preview` and `run`, any mode) also reads both copies of every file whose
+size and modification time match, and treats one whose bytes differ as changed: copy,
+mirror and archive update DST from SRC, and two-way skips it as changed on both sides,
+since neither side is newer. A file that cannot be opened for the check is skipped with the
+error. Without it, a file edited in place with its time kept is never synced.
+
+The cost: every matching file is read in full on both sides, so a preview takes about as
+long as reading both trees. Cancel stops the preview with an error. The window's
+**Sync folders…** has no checkbox for it yet.
 
 ## Running
 

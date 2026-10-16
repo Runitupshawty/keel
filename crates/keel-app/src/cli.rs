@@ -650,6 +650,10 @@ pub enum FolderSyncCmd {
         /// archive never moves them.
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
+        /// Compare the contents of files whose size and time match (reads both copies;
+        /// slower).
+        #[arg(long)]
+        checksum: bool,
     },
     /// Copy new and changed files from SRC into DST; without --mirror it never deletes and
     /// never overwrites a newer DST file. With --two-way, files also go from DST to SRC;
@@ -676,6 +680,10 @@ pub enum FolderSyncCmd {
         /// archive never moves them.
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
+        /// Compare the contents of files whose size and time match (reads both copies;
+        /// slower).
+        #[arg(long)]
+        checksum: bool,
     },
 }
 
@@ -2238,6 +2246,7 @@ mod tests {
                 two_way: false,
                 archive: false,
                 exclude: vec![],
+                checksum: false,
             })
         );
         assert_eq!(
@@ -2249,6 +2258,7 @@ mod tests {
                 two_way: false,
                 archive: false,
                 exclude: vec![],
+                checksum: false,
             })
         );
         assert_eq!(
@@ -2260,6 +2270,7 @@ mod tests {
                 two_way: true,
                 archive: false,
                 exclude: vec![],
+                checksum: false,
             })
         );
         assert!(parse(&["folder-sync", "preview", "a", "b", "--two-way", "--mirror"]).is_err());
@@ -2272,6 +2283,7 @@ mod tests {
                 two_way: true,
                 archive: false,
                 exclude: vec![],
+                checksum: false,
             })
         );
         assert!(parse(&["folder-sync", "run", "a", "b", "--two-way", "--mirror"]).is_err());
@@ -2285,6 +2297,7 @@ mod tests {
                 two_way: false,
                 archive: false,
                 exclude: vec![],
+                checksum: false,
             })
         );
         let x = vec!["a".to_string(), "*.b".to_string()];
@@ -2306,6 +2319,7 @@ mod tests {
                 two_way: false,
                 archive: false,
                 exclude: x.clone(),
+                checksum: false,
             })
         );
         assert_eq!(
@@ -2317,7 +2331,8 @@ mod tests {
                 "--exclude",
                 "a",
                 "--exclude",
-                "*.b"
+                "*.b",
+                "--checksum"
             ]),
             Command::FolderSync(FolderSyncCmd::Run {
                 src: "a".into(),
@@ -2326,6 +2341,7 @@ mod tests {
                 two_way: false,
                 archive: false,
                 exclude: x,
+                checksum: true,
             })
         );
     }
@@ -2342,6 +2358,7 @@ mod tests {
                 two_way: false,
                 archive: true,
                 exclude: vec![],
+                checksum: false,
             })
         );
         assert_eq!(
@@ -2353,6 +2370,7 @@ mod tests {
                 two_way: false,
                 archive: true,
                 exclude: vec![],
+                checksum: false,
             })
         );
         for other in ["--mirror", "--two-way"] {
@@ -2375,6 +2393,7 @@ mod tests {
                 two_way: false,
                 archive: false,
                 exclude: vec![],
+                checksum: false,
             })
         );
     }
