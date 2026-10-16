@@ -815,15 +815,18 @@ pub fn run(
         },
         _ => trim,
     };
-    anyhow::ensure!(trim.valid(), "The end must be after the start");
+    anyhow::ensure!(trim.valid(), "{}", tr("tool_jobs.trim_order"));
     let ffmpeg = keel_core::find_tool("ffmpeg")
-        .ok_or_else(|| anyhow::anyhow!("ffmpeg was not found; install it to convert media"))?;
+        .ok_or_else(|| anyhow::anyhow!("{}", tr("tool_jobs.ffmpeg_missing_convert")))?;
     if !can_make(&ffmpeg, format) {
-        anyhow::bail!(match format {
-            Format::Webm => "This ffmpeg has no VP9 or Opus encoder (libvpx-vp9, libopus); install a full ffmpeg build to convert to WebM",
-            Format::Png => "This ffmpeg has no PNG encoder; install a full ffmpeg build to save a frame as PNG",
-            _ => "This ffmpeg has no MP3 encoder (libmp3lame); install a full ffmpeg build to convert to MP3",
-        });
+        anyhow::bail!(
+            "{}",
+            tr(match format {
+                Format::Webm => "tool_jobs.no_webm_encoder",
+                Format::Png => "tool_jobs.no_png_encoder",
+                _ => "tool_jobs.no_mp3_encoder",
+            })
+        );
     }
     let x264 = has_encoder(&ffmpeg, "libx264");
     let mut progress = Progress {
@@ -838,14 +841,14 @@ pub fn run(
         let result = (|| -> Result<()> {
             anyhow::ensure!(
                 supported(&VPath::local(path)),
-                "Unsupported local video or audio file: {}",
-                path.display()
+                "{}",
+                tr("tool_jobs.unsupported_media").replace("{path}", &path.display().to_string())
             );
             // A FIFO or device named like media would block ffprobe and ffmpeg.
             anyhow::ensure!(
                 std::fs::metadata(path).is_ok_and(|m| m.is_file()),
-                "Unsupported local video or audio file: {}",
-                path.display()
+                "{}",
+                tr("tool_jobs.unsupported_media").replace("{path}", &path.display().to_string())
             );
             let probed = probe(path);
             // Cancel pressed while ffprobe ran: skip ffmpeg, clean up like any other failure.
@@ -858,20 +861,22 @@ pub fn run(
             };
             anyhow::ensure!(
                 !(matches!(format, Format::Gif | Format::Png) && no_picture),
-                "{name} has no picture to make a {} from",
-                format.extension().to_uppercase()
+                "{}",
+                tr("tool_jobs.no_picture_for")
+                    .replace("{name}", &name)
+                    .replace("{format}", &format.extension().to_uppercase())
             );
             anyhow::ensure!(
                 !(edit.mute
                     && matches!(format, Format::Mp4 | Format::Webm | Format::Mkv)
                     && no_picture),
-                "{name} has no picture; it would be empty without its sound"
+                "{}",
+                tr("tool_jobs.empty_without_sound").replace("{name}", &name)
             );
-            let out =
-                output.insert(reserve_output(path, format).with_context(|| {
-                    format!("Could not create the output for {}", path.display())
-                })?);
-            progress.current = format!("Converting {name}");
+            let out = output.insert(reserve_output(path, format).with_context(|| {
+                tr("tool_jobs.output_failed").replace("{path}", &path.display().to_string())
+            })?);
+            progress.current = tr("tool_jobs.converting").replace("{name}", &name);
             report(progress.clone());
             let streams = probed.streams;
             let probed = probed.duration;
@@ -881,7 +886,7 @@ pub fn run(
                 let end = trim.end_ms.map_or(d, |e| d.min(e as f64 / 1000.0));
                 (end - start).max(0.001)
             });
-            let late = || anyhow::anyhow!("the trim starts after the end of the file");
+            let late = || anyhow::anyhow!("{}", tr("tool_jobs.trim_after_end"));
             if probed.is_some_and(|d| start >= d) {
                 return Err(late());
             }
@@ -894,7 +899,9 @@ pub fn run(
                     reached = reached.max(us);
                     if let Some(total) = total {
                         let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
-                        progress.current = format!("Converting {name} ({percent:.0}%)");
+                        progress.current = tr("tool_jobs.converting_percent")
+                            .replace("{name}", &name)
+                            .replace("{percent}", &format!("{percent:.0}"));
                         report(progress.clone());
                     }
                 },
@@ -915,24 +922,28 @@ pub fn run(
                 let _ = std::fs::remove_file(out);
             }
             if cancelled() {
-                return Err(e).with_context(|| format!("Could not convert {}", path.display()));
+                return Err(e).with_context(|| {
+                    tr("tool_jobs.convert_failed").replace("{path}", &path.display().to_string())
+                });
             }
             failures.push(format!("{name}: {e:#}"));
             continue;
         }
         progress.done_items += 1;
-        progress.current = format!("Converted {name}");
+        progress.current = tr("tool_jobs.converted").replace("{name}", &name);
         report(progress.clone());
     }
     if !failures.is_empty() {
         let mut shown = failures[..failures.len().min(5)].join("; ");
         if failures.len() > 5 {
-            shown += &format!("; and {} more", failures.len() - 5);
+            shown += &tr("tool_jobs.and_more").replace("{n}", &(failures.len() - 5).to_string());
         }
         anyhow::bail!(
-            "Could not convert {} of {} files: {shown}",
-            failures.len(),
-            src.len()
+            "{}",
+            tr("tool_jobs.convert_some_failed")
+                .replace("{failed}", &failures.len().to_string())
+                .replace("{total}", &src.len().to_string())
+                .replace("{list}", &shown)
         );
     }
     Ok(())
@@ -981,7 +992,7 @@ pub(crate) fn convert(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Could not start ffmpeg")?;
+        .context(tr("tool_jobs.ffmpeg_start_failed"))?;
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     let errors = std::thread::spawn(move || {
@@ -1015,7 +1026,7 @@ pub(crate) fn convert(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    let status = child.wait().context("ffmpeg did not finish")?;
+    let status = child.wait().context(tr("tool_jobs.ffmpeg_unfinished"))?;
     // After a kill a grandchild (a .cmd shim's ffmpeg) may still hold stderr open: drop
     // the reader instead of joining it.
     anyhow::ensure!(
@@ -1026,7 +1037,8 @@ pub(crate) fn convert(
     if !status.success() {
         let last = errors.lines().rev().find(|l| !l.trim().is_empty());
         anyhow::bail!(
-            "ffmpeg failed ({status}){}",
+            "{}{}",
+            tr("tool_jobs.ffmpeg_failed").replace("{status}", &status.to_string()),
             last.map(|l| format!(": {}", l.trim())).unwrap_or_default()
         );
     }
@@ -3231,5 +3243,31 @@ mod tests {
         to_mkv(&covered, trim).unwrap();
         let length = probe(&dir.path().join("covered.mkv")).duration.unwrap();
         assert!(length < 8.0, "{length}");
+    }
+
+    #[test]
+    fn convert_errors_follow_the_window_language() {
+        let trim = Trim {
+            start_ms: Some(2000),
+            end_ms: Some(1000),
+        };
+        let go = || {
+            run(
+                &[PathBuf::from("clip.mp4")],
+                Format::Mp4,
+                None,
+                trim,
+                Edit::default(),
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        crate::i18n::set("es");
+        let spanish = go();
+        crate::i18n::set("en");
+        assert_eq!(spanish, "El fin debe ser posterior al inicio");
+        assert_eq!(go(), "The end must be after the start");
     }
 }
