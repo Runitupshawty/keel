@@ -551,13 +551,14 @@ impl Jobs {
         max: Option<u32>,
         tx: Sender<Msg>,
     ) -> u64 {
-        self.spawn(
+        let id = self.spawn(
             format!("Converting {}", items(src.len())),
             tx,
             move |report, cancel| {
                 crate::image_convert::run(&src, format, turn, flip, max, report, cancel)
             },
-        )
+        );
+        self.mark_stop_on_exit(id)
     }
 
     pub fn convert_media(
