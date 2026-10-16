@@ -6,6 +6,7 @@
 //! use a connection of their own, for a daemon that may still run separately.
 
 use crate::backend::Remote;
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::state::{AppState, Msg};
 use crate::worker;
@@ -163,15 +164,15 @@ impl MountDialog {
             return Err(IN_PROCESS.into());
         }
         let target = if self.windows {
-            let c = self.letter.ok_or("No drive letter is free (K: to Z:)")?;
+            let c = self.letter.ok_or(tr("mount_ui.no_letter"))?;
             format!("{c}:")
         } else {
             let f = self.folder.trim();
             if f.is_empty() {
-                return Err("Choose a folder".into());
+                return Err(tr("mount_ui.choose_folder").into());
             }
             if !std::path::Path::new(f).is_absolute() {
-                return Err("The folder must be an absolute path".into());
+                return Err(tr("mount_ui.not_absolute").into());
             }
             f.to_owned()
         };
@@ -181,12 +182,12 @@ impl MountDialog {
 
 /// The dialog's body; answers with `Plan` on OK.
 pub fn dialog_ui(ui: &mut egui::Ui, d: &mut MountDialog, cancel: &mut bool) -> Option<Action> {
-    ui.strong(format!("Mount {}", d.label));
+    ui.strong(tr("mount_ui.title").replace("{name}", &d.label));
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.label("Shows:");
+        ui.label(tr("mount_ui.shows"));
         let mut shown = if d.subtree.is_empty() {
-            format!("{} (everything)", d.label)
+            tr("mount_ui.everything").replace("{name}", &d.label)
         } else {
             format!("{}/{}", d.label, d.subtree)
         };
@@ -194,8 +195,10 @@ pub fn dialog_ui(ui: &mut egui::Ui, d: &mut MountDialog, cancel: &mut bool) -> O
     });
     ui.horizontal(|ui| {
         if d.windows {
-            ui.label("Drive:");
-            let text = d.letter.map_or("none free".into(), |c| format!("{c}:"));
+            ui.label(tr("mount_ui.drive"));
+            let text = d
+                .letter
+                .map_or(tr("mount_ui.none_free").into(), |c| format!("{c}:"));
             egui::ComboBox::from_id_salt("keel-mount-letter")
                 .selected_text(text)
                 .show_ui(ui, |ui| {
@@ -204,9 +207,9 @@ pub fn dialog_ui(ui: &mut egui::Ui, d: &mut MountDialog, cancel: &mut bool) -> O
                     }
                 });
         } else {
-            ui.label("Folder:");
+            ui.label(tr("mount_ui.folder"));
             ui.text_edit_singleline(&mut d.folder);
-            if ui.button("Browse…").clicked() {
+            if ui.button(tr("mount_ui.browse")).clicked() {
                 ui.ctx()
                     .data_mut(|m| m.insert_temp(egui::Id::new("keel-mount-browse"), true));
             }
@@ -214,10 +217,7 @@ pub fn dialog_ui(ui: &mut egui::Ui, d: &mut MountDialog, cancel: &mut bool) -> O
     });
     ui.add_space(4.0);
     if !d.in_process {
-        ui.weak(
-            "Needs keel-daemon running with a mount backend (`keel daemon start`); \
-             the mount lasts until the daemon stops.",
-        );
+        ui.weak(tr("mount_ui.needs_daemon"));
     }
     let params = d.params();
     if let Err(why) = &params {
@@ -226,21 +226,21 @@ pub fn dialog_ui(ui: &mut egui::Ui, d: &mut MountDialog, cancel: &mut bool) -> O
     ui.add_space(8.0);
     let mut out = None;
     ui.horizontal(|ui| {
-        let ok = ui.add_enabled(params.is_ok(), egui::Button::new("Mount"));
+        let ok = ui.add_enabled(params.is_ok(), egui::Button::new(tr("mount_ui.mount")));
         if let (true, Ok(params)) = (ok.clicked(), &params) {
             out = Some(Action::Mount(MountCmd::Plan {
                 method: "mounts.add".into(),
                 params: params.clone(),
             }));
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("mount_ui.cancel")).clicked();
     });
     out
 }
 
 /// The source row's context-menu entries: Mount… and one Unmount per mount.
 pub fn source_menu(ui: &mut egui::Ui, source: &str, out: &mut Vec<Action>) {
-    if ui.button("Mount…").clicked() {
+    if ui.button(tr("mount_ui.mount_menu")).clicked() {
         out.push(Action::Mount(MountCmd::Open {
             source: source.to_owned(),
             subtree: String::new(),
@@ -249,7 +249,7 @@ pub fn source_menu(ui: &mut egui::Ui, source: &str, out: &mut Vec<Action>) {
     }
     for m in published(ui.ctx()).iter().filter(|m| m.source == source) {
         if ui
-            .button(format!("Unmount {}", short_target(&m.target)))
+            .button(tr("mount_ui.unmount").replace("{name}", &short_target(&m.target)))
             .clicked()
         {
             out.push(Action::Mount(MountCmd::Plan {
@@ -425,9 +425,10 @@ impl AppState {
             .is_some()
         {
             let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+            // The worker thread has no language: read the title here.
+            let title = tr("mount_ui.pick_title").to_owned();
             worker::spawn("keel-mount-pick", move || {
-                if let Some(dir) = crate::platform::file_dialog("Mount folder", |d| d.pick_folder())
-                {
+                if let Some(dir) = crate::platform::file_dialog(&title, |d| d.pick_folder()) {
                     let msg = MountMsg::Picked(dir.display().to_string());
                     worker::send(&tx, &ctx, Msg::Mount(msg));
                 }
@@ -596,5 +597,30 @@ mod tests {
         );
         assert_eq!(error_text(&e), e.message);
         assert_eq!(error_text(&ApiError::failed("boom")), "boom");
+    }
+
+    #[test]
+    fn mount_dialog_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, d: &mut MountDialog| {
+                    dialog_ui(ui, d, &mut false);
+                },
+                dialog(false, vec![], ""),
+            );
+            let found = |label| h.query_by_label(label).is_some();
+            (
+                [
+                    found("Examinar…"),
+                    found("Montar"),
+                    found("Elige una carpeta"),
+                ],
+                [found("Browse…"), found("Mount"), found("Choose a folder")],
+            )
+        };
+        assert_eq!(shows("es"), ([true; 3], [false; 3]));
+        assert_eq!(shows("en"), ([false; 3], [true; 3]));
     }
 }
