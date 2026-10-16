@@ -200,6 +200,51 @@ fn info(e: &Entry) -> EntryInfo {
     }
 }
 
+/// Up to `max` files of `lib`'s served sources matching `text` (the library's query
+/// language), with paths relative to their source's root.
+fn search_library(lib: &Library, text: &str, max: usize) -> Result<Vec<SearchHit>> {
+    // shortcut: `dm:` dates read as UTC days (the library's offset is not public); pass
+    // the host's offset once keel-core exposes it.
+    let mut q = keel_core::LibraryQuery::parse(text, 0)?;
+    let named = std::mem::take(&mut q.sources);
+    q.sources = lib
+        .sources()
+        .into_iter()
+        .filter(|s| source(lib, &s.id.0).is_ok())
+        .filter(|s| {
+            named.is_empty()
+                || named
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&s.label) || *n == s.id.0)
+        })
+        .map(|s| s.id.0)
+        .collect();
+    if q.sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    q.max = max;
+    q.snippets = 0;
+    q.within = None;
+    Ok(lib
+        .search(&q)?
+        .into_iter()
+        .filter_map(|hit| {
+            let src = source(lib, &hit.record.source.0).ok()?;
+            Some(SearchHit {
+                path: src.relative(&hit.path)?,
+                source: hit.record.source.0,
+                entry: EntryInfo {
+                    name: hit.name,
+                    is_dir: hit.is_dir,
+                    size: hit.size,
+                    modified: hit.modified,
+                    content_id: None,
+                },
+            })
+        })
+        .collect())
+}
+
 /// A blocking reader as an async one: a blocking task reads ahead into a small channel.
 struct Bridge {
     rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
@@ -613,6 +658,21 @@ impl Handler for LibraryHandler {
         page: &keel_core::SyncPage,
     ) -> Result<keel_core::SyncApplied> {
         self.lib.sync_apply(&peer.0.to_string(), page)
+    }
+    /// The library's index, restricted to the sources served to devices (the node drops
+    /// hits outside `ctx`'s grants). One op log entry per search, never per hit.
+    fn search(&self, ctx: &RequestCtx, text: &str, max: usize) -> Result<Vec<SearchHit>> {
+        let hits = search_library(&self.lib, text, max);
+        let mut payload = json!({"text_len": text.len()});
+        payload["hits"] = json!(hits.as_ref().map_or(0, Vec::len));
+        payload["peer"] = json!(ctx.peer.0.to_string());
+        payload["device"] = json!(ctx.label);
+        let (result, ok) = match &hits {
+            Ok(_) => ("ok".to_owned(), true),
+            Err(e) => (format!("{e:#}"), false),
+        };
+        self.log_op("net.search".into(), payload, result, ok);
+        hits
     }
     fn log(&self, ctx: &RequestCtx, op: &str, mut payload: serde_json::Value, ok: bool) {
         payload["peer"] = json!(ctx.peer.0.to_string());

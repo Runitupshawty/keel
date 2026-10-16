@@ -2,7 +2,7 @@
 
 import Foundation
 
-// API schema fingerprint: 59991001a04f6d8d6bd8b44216160cb17cce5f4b2d2c4840a9f1bd987673a31c
+// API schema fingerprint: abef57b6208f63cba41e73ae6e796afc27ab021dbf428cc9d52497aa3896393b
 
 /// Arbitrary JSON, including heterogeneous unions and exact 64-bit integers.
 public indirect enum JSONValue: Codable, Sendable, Equatable {
@@ -3779,12 +3779,14 @@ public struct DevicesSettingsResult: Codable, Sendable {
     public var `inbox`: String
     public var `label`: String
     public var `relay`: Bool
+    public var `search`: [String]?
     public var `sync`: [String]?
-    public init(`auto_accept`: [String], `inbox`: String, `label`: String, `relay`: Bool, `sync`: [String]? = nil) {
+    public init(`auto_accept`: [String], `inbox`: String, `label`: String, `relay`: Bool, `search`: [String]? = nil, `sync`: [String]? = nil) {
         self.`auto_accept` = `auto_accept`
         self.`inbox` = `inbox`
         self.`label` = `label`
         self.`relay` = `relay`
+        self.`search` = `search`
         self.`sync` = `sync`
     }
 }
@@ -3794,12 +3796,14 @@ public struct DevicesSettingsSetParams: Codable, Sendable {
     public var `inbox`: String?
     public var `label`: String?
     public var `relay`: Bool?
+    public var `search`: [String]?
     public var `sync`: [String]?
-    public init(`auto_accept`: [String]? = nil, `inbox`: String? = nil, `label`: String? = nil, `relay`: Bool? = nil, `sync`: [String]? = nil) {
+    public init(`auto_accept`: [String]? = nil, `inbox`: String? = nil, `label`: String? = nil, `relay`: Bool? = nil, `search`: [String]? = nil, `sync`: [String]? = nil) {
         self.`auto_accept` = `auto_accept`
         self.`inbox` = `inbox`
         self.`label` = `label`
         self.`relay` = `relay`
+        self.`search` = `search`
         self.`sync` = `sync`
     }
 }
@@ -3850,6 +3854,45 @@ public struct DevicesSettingsSetResult: Codable, Sendable {
         self.`plan_id` = `plan_id`
         self.`summary` = `summary`
         self.`warnings` = `warnings`
+    }
+}
+
+public struct DevicesSearchParams: Codable, Sendable {
+    public var `device`: String
+    public var `max`: UInt64?
+    public var `text`: String
+    public init(`device`: String, `max`: UInt64? = nil, `text`: String) {
+        self.`device` = `device`
+        self.`max` = `max`
+        self.`text` = `text`
+    }
+}
+
+public struct DevicesSearchResultHitsItem: Codable, Sendable {
+    public var `is_dir`: Bool
+    public var `modified`: Int64?
+    public var `name`: String
+    public var `path`: String
+    public var `size`: UInt64
+    public var `source`: String
+    public var `url`: String
+    public init(`is_dir`: Bool, `modified`: Int64? = nil, `name`: String, `path`: String, `size`: UInt64, `source`: String, `url`: String) {
+        self.`is_dir` = `is_dir`
+        self.`modified` = `modified`
+        self.`name` = `name`
+        self.`path` = `path`
+        self.`size` = `size`
+        self.`source` = `source`
+        self.`url` = `url`
+    }
+}
+
+public struct DevicesSearchResult: Codable, Sendable {
+    public var `hits`: [DevicesSearchResultHitsItem]
+    public var `truncated`: Bool
+    public init(`hits`: [DevicesSearchResultHitsItem], `truncated`: Bool) {
+        self.`hits` = `hits`
+        self.`truncated` = `truncated`
     }
 }
 
@@ -4759,13 +4802,17 @@ extension KeelClient {
     public func devices_forget(_ params: DevicesForgetParams) async throws -> DevicesForgetResult {
         try await call("devices.forget", params: params, result: DevicesForgetResult.self)
     }
-    /// This device's label, Spacedrop inbox, always-accept list, relay setting and the devices library sync is on with.
+    /// This device's label, Spacedrop inbox, always-accept list, relay setting, the devices library sync is on with and the devices it answers searches from.
     public func devices_settings(_ params: [String: JSONValue]) async throws -> DevicesSettingsResult {
         try await call("devices.settings", params: params, result: DevicesSettingsResult.self)
     }
-    /// Changes this device's label, Spacedrop inbox, always-accept list or library sync devices at once; relays when the host starts again.
+    /// Changes this device's label, Spacedrop inbox, always-accept list, library sync devices or search devices at once; relays when the host starts again.
     public func devices_settings_set(_ params: DevicesSettingsSetParams) async throws -> DevicesSettingsSetResult {
         try await call("devices.settings_set", params: params, result: DevicesSettingsSetResult.self)
+    }
+    /// Searches a paired device's files (by its id or label) with the library's query language: only the sources it granted this device, and only once it turned search on for this one. Hits open as node:// paths.
+    public func devices_search(_ params: DevicesSearchParams) async throws -> DevicesSearchResult {
+        try await call("devices.search", params: params, result: DevicesSearchResult.self)
     }
     /// Grants this device gives its paired devices.
     public func shares_list(_ params: [String: JSONValue]) async throws -> [SharesListResultItem] {

@@ -153,12 +153,15 @@ impl Host {
             ))
             .context("opening keel-net")?;
         // `[devices] sync`: the devices library sync is on with.
-        node.set_sync_peers(cfg.sync.iter().filter_map(|id| {
-            id.trim()
-                .parse::<keel_net::NodeId>()
+        let ids = |ids: &[String]| -> Vec<keel_net::PeerId> {
+            ids.iter()
+                .filter_map(|id| id.trim().parse::<keel_net::NodeId>().ok())
                 .map(keel_net::PeerId)
-                .ok()
-        }));
+                .collect()
+        };
+        node.set_sync_peers(ids(&cfg.sync));
+        // `[devices] search`: the devices this one answers searches from.
+        node.set_search_peers(ids(&cfg.search));
         ctx.router.register(Arc::new(keel_net::NodeProvider::new(
             node.clone(),
             runtime.handle().clone(),

@@ -206,10 +206,12 @@ pub static OPS: &[Operation] = &[
         true, PairWithParams => PeerInfo, pair_with_preview, pair_with, json!({"code": "abcdefghijklmnopqrstuvwxyz"})),
     previewed!("devices.forget", "Forgets a paired device (its sessions close and its grants are removed).",
         PeerParams => Done, forget_preview, forget, json!({"peer": "a".repeat(52)})),
-    now!("devices.settings", "This device's label, Spacedrop inbox, always-accept list, relay setting and the devices library sync is on with.",
+    now!("devices.settings", "This device's label, Spacedrop inbox, always-accept list, relay setting, the devices library sync is on with and the devices it answers searches from.",
         NoParams => DeviceSettingsInfo, devices_settings, json!({})),
-    previewed!("devices.settings_set", "Changes this device's label, Spacedrop inbox, always-accept list or library sync devices at once; relays when the host starts again.",
-        DeviceSettingsParams => DeviceSettingsSet, settings_set_preview, settings_set, json!({"label": "Laptop", "auto_accept": ["a".repeat(52)], "sync": ["a".repeat(52)]})),
+    previewed!("devices.settings_set", "Changes this device's label, Spacedrop inbox, always-accept list, library sync devices or search devices at once; relays when the host starts again.",
+        DeviceSettingsParams => DeviceSettingsSet, settings_set_preview, settings_set, json!({"label": "Laptop", "auto_accept": ["a".repeat(52)], "sync": ["a".repeat(52)], "search": ["a".repeat(52)]})),
+    now!("devices.search", "Searches a paired device's files (by its id or label) with the library's query language: only the sources it granted this device, and only once it turned search on for this one. Hits open as node:// paths.",
+        DeviceSearchParams => DeviceSearchResult, devices_search, json!({"device": "a".repeat(52), "text": "report ext:pdf"})),
     now!("shares.list", "Grants this device gives its paired devices.",
         NoParams => Vec<GrantInfo>, shares_list, json!({})),
     previewed!("shares.grant", "Grants a paired device read or read-write access to a source or a subtree of it.",
@@ -2837,6 +2839,11 @@ fn devices_settings(ctx: &Ctx, _: NoParams) -> Result<DeviceSettingsInfo> {
         auto_accept: drops.map(|d| d.auto_accept()).unwrap_or_default(),
         relay: drops.is_none_or(|d| d.relay),
         sync: node.sync_peers().iter().map(|p| p.0.to_string()).collect(),
+        search: node
+            .search_peers()
+            .iter()
+            .map(|p| p.0.to_string())
+            .collect(),
     })
 }
 
@@ -2855,7 +2862,13 @@ fn settings_check(ctx: &Ctx, p: &DeviceSettingsParams) -> Result<Option<std::pat
     if p.inbox.is_some() || p.auto_accept.is_some() {
         drops(ctx)?;
     }
-    for id in p.auto_accept.iter().chain(&p.sync).flatten() {
+    for id in p
+        .auto_accept
+        .iter()
+        .chain(&p.sync)
+        .chain(&p.search)
+        .flatten()
+    {
         peer_id(id)?;
     }
     let Some(inbox) = p.inbox.as_deref().map(str::trim) else {
@@ -2906,6 +2919,10 @@ fn settings_set_preview(ctx: &Ctx, p: &DeviceSettingsParams) -> Result<Preview> 
         let detail = format!("{} device(s)", ids.len());
         changes.push(change("device.sync", None, Some(detail)));
     }
+    if let Some(ids) = &p.search {
+        let detail = format!("{} device(s)", ids.len());
+        changes.push(change("device.search", None, Some(detail)));
+    }
     if let Some(relay) = p.relay {
         let on = if relay { "on" } else { "off" };
         changes.push(change("device.relay", None, Some(on.into())));
@@ -2948,11 +2965,66 @@ fn settings_set(ctx: &Ctx, p: DeviceSettingsParams) -> Result<DeviceSettingsSet>
     if let Some(ids) = &p.sync {
         node.set_sync_peers(ids.iter().filter_map(|i| peer_id(i).ok()));
     }
+    if let Some(ids) = &p.search {
+        node.set_search_peers(ids.iter().filter_map(|i| peer_id(i).ok()));
+    }
     let settings = devices_settings(ctx, NoParams {})?;
     Ok(DeviceSettingsSet {
         restart: p.relay.is_some_and(|r| r != settings.relay),
         settings,
     })
+}
+
+/// A paired device by its id, else by its label (exactly one device with it).
+fn paired_by_name(ctx: &Ctx, s: &str) -> Result<keel_net::Peer> {
+    if peer_id(s).is_ok() {
+        return paired(ctx, s);
+    }
+    let (node, _) = node(ctx)?;
+    let mut named = node.peers().into_iter().filter(|p| p.label == s.trim());
+    match (named.next(), named.next()) {
+        (Some(p), None) => Ok(p),
+        (Some(_), Some(_)) => Err(ApiError::invalid_params(format!(
+            "several paired devices are named {s}: use its id"
+        ))),
+        (None, _) => Err(ApiError::not_found(format!("no paired device {s}"))),
+    }
+}
+
+fn devices_search(ctx: &Ctx, p: DeviceSearchParams) -> Result<DeviceSearchResult> {
+    let (node, rt) = node(ctx)?;
+    if p.text.is_empty() || p.text.len() > keel_net::MAX_SEARCH_TEXT {
+        return Err(ApiError::invalid_params(format!(
+            "search text must be 1 to {} bytes",
+            keel_net::MAX_SEARCH_TEXT
+        )));
+    }
+    let peer = paired_by_name(ctx, &p.device)?;
+    let (hits, truncated) = rt
+        .block_on(node.search(&peer.id, &p.text, p.max.unwrap_or(100)))
+        .map_err(|e| ApiError::failed(format!("{e:#}")))?;
+    let device = peer.id.0.to_string();
+    let hits = hits
+        .into_iter()
+        .filter_map(|h| {
+            // A hit whose source or path is not a valid node:// path is left out.
+            let root = VPath::parse(&format!("node://{device}/{}", h.source)).ok()?;
+            let url = match h.path.is_empty() {
+                true => root,
+                false => root.join(&h.path),
+            };
+            Some(DeviceSearchHit {
+                url: url.display(),
+                source: h.source,
+                path: h.path,
+                name: h.entry.name,
+                is_dir: h.entry.is_dir,
+                size: h.entry.size,
+                modified: h.entry.modified,
+            })
+        })
+        .collect();
+    Ok(DeviceSearchResult { hits, truncated })
 }
 
 fn pair_code_preview(ctx: &Ctx, _: &NoParams) -> Result<Preview> {
