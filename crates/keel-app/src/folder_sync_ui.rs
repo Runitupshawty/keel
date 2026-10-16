@@ -41,6 +41,8 @@ pub struct SyncDialog {
     pub dst: PathBuf,
     pub mode: Mode,
     pub exclude: String,
+    /// Compare contents: also read files whose size and time match (the CLI's `--checksum`).
+    pub checksum: bool,
     /// The newest preview asked for: older answers are dropped.
     req: u64,
     /// The running preview's cancel flag.
@@ -65,6 +67,7 @@ impl SyncDialog {
             dst,
             mode: Mode::Copy,
             exclude: String::new(),
+            checksum: false,
             req: NEXT_REQ.fetch_add(1, Ordering::Relaxed),
             running: None,
             preview: None,
@@ -91,6 +94,13 @@ impl SyncDialog {
         }
     }
 
+    pub fn set_checksum(&mut self, checksum: bool) {
+        if self.checksum != checksum {
+            self.checksum = checksum;
+            self.clear();
+        }
+    }
+
     pub fn swap(&mut self) {
         std::mem::swap(&mut self.src, &mut self.dst);
         self.clear();
@@ -103,8 +113,9 @@ impl SyncDialog {
         self.running = Some(cancel.clone());
         let (req, mode, tx, ctx) = (self.req, self.mode, self.tx.clone(), self.ctx.clone());
         let (src, dst, exclude) = (self.src.clone(), self.dst.clone(), self.exclude.clone());
+        let checksum = self.checksum;
         let started = crate::worker::spawn("keel-sync-preview", move || {
-            let result = preview(&src, &dst, mode, &exclude, &cancel);
+            let result = preview(&src, &dst, mode, &exclude, checksum, &cancel);
             crate::worker::send(&tx, &ctx, Msg::FolderSync { req, result });
         });
         if !started {
@@ -148,19 +159,22 @@ impl SyncDialog {
     }
 }
 
-/// What the preview worker runs: `exclude` holds name patterns split on spaces or commas.
+/// What the preview worker runs: `exclude` holds name patterns split on spaces or commas;
+/// `checksum` also compares the contents of files whose size and time match.
 pub fn preview(
     src: &Path,
     dst: &Path,
     mode: Mode,
     exclude: &str,
+    checksum: bool,
     cancel: &AtomicBool,
 ) -> Result<Preview, String> {
     let exclude: Vec<String> = (exclude.split([' ', ',']))
         .filter(|x| !x.is_empty())
         .map(str::to_owned)
         .collect();
-    folder_sync::preview_excluding(src, dst, mode, &exclude, cancel).map_err(|e| format!("{e:#}"))
+    folder_sync::preview_checked(src, dst, mode, &exclude, checksum, cancel)
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// What the job runs: the preview the user saw; mirror deletes and archived source files
@@ -294,6 +308,14 @@ pub fn ui(ui: &mut egui::Ui, d: &mut SyncDialog, cancel: &mut bool) -> Option<Ac
             d.clear();
         }
     });
+    let mut checksum = d.checksum;
+    if ui
+        .checkbox(&mut checksum, tr("folder_sync.checksum"))
+        .on_hover_text(tr("folder_sync.checksum_hover"))
+        .changed()
+    {
+        d.set_checksum(checksum);
+    }
     ui.add_space(6.0);
     if d.running.is_some() {
         ui.horizontal(|ui| {
@@ -396,6 +418,41 @@ mod tests {
     }
 
     #[test]
+    fn compare_contents_finds_a_same_size_same_time_file_that_differs() {
+        let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let when = std::time::SystemTime::now() - Duration::from_secs(100);
+        for (dir, body) in [(&src, "aaaa"), (&dst, "bbbb")] {
+            std::fs::write(dir.path().join("a.txt"), body).unwrap();
+            let f = std::fs::File::options()
+                .write(true)
+                .open(dir.path().join("a.txt"));
+            f.unwrap().set_modified(when).unwrap();
+        }
+        let no = AtomicBool::new(false);
+        let plain = preview(src.path(), dst.path(), Mode::Copy, "", false, &no).unwrap();
+        assert!(plain.steps.is_empty(), "{:?}", plain.steps);
+        let p = preview(src.path(), dst.path(), Mode::Copy, "", true, &no).unwrap();
+        assert!(
+            matches!(&p.steps[..], [Step::Update { rel, .. }] if rel == Path::new("a.txt")),
+            "{:?}",
+            p.steps
+        );
+    }
+
+    #[test]
+    fn toggling_compare_contents_drops_the_preview() {
+        let mut d = dialog(Path::new("/a"), Path::new("/b"));
+        d.preview = Some(Ok(Ready::new(Preview {
+            steps: vec![copy_step("x")],
+            ..Preview::default()
+        })));
+        d.set_checksum(true);
+        assert!(d.checksum);
+        assert!(d.preview.is_none());
+        assert!(d.sync().is_none(), "no stale plan runs");
+    }
+
+    #[test]
     fn changing_the_mode_clears_the_preview() {
         let mut d = dialog(Path::new("/a"), Path::new("/b"));
         d.preview = Some(Ok(Ready::new(Preview {
@@ -467,7 +524,7 @@ mod tests {
         std::fs::write(src.path().join("new.txt"), "hello").unwrap();
         std::fs::write(src.path().join("skip.tmp"), "no").unwrap();
         let no = AtomicBool::new(false);
-        let p = preview(src.path(), dst.path(), Mode::Copy, "*.tmp, x", &no).unwrap();
+        let p = preview(src.path(), dst.path(), Mode::Copy, "*.tmp, x", false, &no).unwrap();
         let mut d = dialog(src.path(), dst.path());
         d.preview = Some(Ok(Ready::new(p)));
         let Some(Action::SyncFoldersRun {
@@ -554,7 +611,7 @@ mod tests {
         d.set_mode(Mode::Archive);
         request(&mut d);
         let no = AtomicBool::new(false);
-        let p = preview(src.path(), dst.path(), d.mode, "", &no);
+        let p = preview(src.path(), dst.path(), d.mode, "", false, &no);
         d.answered(d.req, p);
         let t = &d.ready().expect("answer kept").totals;
         assert_eq!((t.copy, t.archive), (2, 2));

@@ -172,7 +172,6 @@ pub fn preview_excluding(
 /// also read on both sides, and differing bytes make it an update (SRC wins; in two-way it is
 /// a [`BOTH_SIDES`] skip, as neither side is newer). A file that cannot be opened for the
 /// check is skipped. Cancel during the reads is an error.
-// shortcut: only the CLI passes `checksum`; the dialog gets a checkbox in a later slice.
 pub fn preview_checked(
     src: &Path,
     dst: &Path,
