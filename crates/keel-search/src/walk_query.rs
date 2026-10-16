@@ -177,7 +177,9 @@ pub(crate) fn lead_word(parsed: &keel_query::Query) -> Option<String> {
                     && !t.items[0].text.contains(['/', '\\']) =>
             {
                 let text = &t.items[0].text;
-                if let Some(run) = (text.split(['*', '?'])).max_by_key(|r| r.chars().count()) {
+                if let Some(run) =
+                    (text.split(['*', '?', '[', ']', '\\'])).max_by_key(|r| r.chars().count())
+                {
                     out.push(run.to_string());
                 }
             }
@@ -330,6 +332,17 @@ mod tests {
             assert!(err.contains("cannot read"), "{text}: {err}");
             assert!(walk(&root, &q).is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn lead_word_splits_on_glob_brackets() {
+        // locate reads `[`, `]` and `\` as glob characters, so they cannot be in the word.
+        let parsed = super::parse(&Query {
+            text: "report[1] ext:pdf".into(),
+            ..Query::default()
+        })
+        .unwrap();
+        assert_eq!(super::lead_word(&parsed).as_deref(), Some("report"));
     }
 
     #[test]

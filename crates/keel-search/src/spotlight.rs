@@ -23,6 +23,12 @@ impl Searcher for Spotlight {
         // mdfind cannot read Everything's language: walk the folder, or evaluate it over
         // the files named like its lead word.
         if crate::walkindex::needs_query(query) {
+            // Match Path matches words anywhere in the path; `mdfind -name` knows only names.
+            if query.match_path && crate::scope(query).0.is_none() {
+                anyhow::bail!(
+                    "Spotlight needs a folder (in:) for this search when Match Path is on"
+                );
+            }
             return crate::walk_query::query_candidates("Spotlight", query, |word| {
                 let mut command = Command::new("mdfind");
                 command.args(["-onlyin", "/", "-name", word]);
@@ -76,6 +82,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].path.display().ends_with("a.pdf"));
+    }
+
+    #[test]
+    fn match_path_without_a_folder_is_refused() {
+        let query = Query {
+            match_path: true,
+            ..q("projects ext:pdf".into())
+        };
+        let err = Spotlight.query(&query).unwrap_err().to_string();
+        assert!(err.contains("Match Path"), "{err}");
     }
 
     #[test]

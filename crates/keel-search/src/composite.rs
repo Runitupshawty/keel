@@ -212,6 +212,8 @@ impl Searcher for Merge {
                 Ok(crate::walkindex::merge_hits(query, hits))
             }
             (Ok(hits), None) => Ok(hits),
+            // A ready backend's error is real (a bad query): folder hits must not hide it.
+            (Err(e), Some(_)) if self.main.state() == SearchState::Ready => Err(e),
             // The main index is still building: the folders answer meanwhile.
             (Err(_), Some(more)) => Ok(more),
             (Err(e), None) => Err(e),
@@ -452,6 +454,8 @@ mod tests {
         /// The folder it holds (`covers`); None: everything.
         holds: Option<&'static str>,
         settings: Arc<Mutex<Vec<IndexSettings>>>,
+        /// Overrides the state `available` gives.
+        state: Option<SearchState>,
     }
 
     impl Searcher for Fixed {
@@ -485,6 +489,40 @@ mod tests {
         fn covers(&self, dir: &std::path::Path) -> bool {
             self.holds.is_none_or(|h| dir.starts_with(h))
         }
+
+        fn state(&self) -> SearchState {
+            self.state.unwrap_or(if self.fails {
+                SearchState::Unavailable
+            } else {
+                SearchState::Ready
+            })
+        }
+    }
+
+    #[test]
+    fn a_ready_main_backend_error_is_not_hidden_by_folder_hits() {
+        let merge = |state| {
+            Merge::new(
+                Box::new(Fixed {
+                    fails: true,
+                    state: Some(state),
+                    ..Fixed::default()
+                }),
+                Box::new(Fixed {
+                    paths: vec!["/e/notes"],
+                    ..Fixed::default()
+                }),
+            )
+        };
+        let query = Query {
+            text: "notes".into(),
+            ..Query::default()
+        };
+        assert!(merge(SearchState::Ready).query(&query).is_err());
+        assert_eq!(
+            hit_names(&merge(SearchState::Indexing { done: 0 }), "notes"),
+            ["notes"]
+        );
     }
 
     fn hit_names(searcher: &dyn Searcher, text: &str) -> Vec<String> {
