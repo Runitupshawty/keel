@@ -175,6 +175,15 @@ impl Provider for LibraryProvider {
         let (provider, real) = self.real(p)?;
         provider.local_copy_cancellable(&real, progress, cancel)
     }
+    fn local_copy_pinned(
+        &self,
+        p: &VPath,
+        progress: &dyn Fn(Progress),
+        cancel: &AtomicBool,
+    ) -> Result<(PathBuf, Option<Box<dyn std::any::Any + Send>>)> {
+        let (provider, real) = self.real(p)?;
+        provider.local_copy_pinned(&real, progress, cancel)
+    }
 }
 
 #[cfg(test)]

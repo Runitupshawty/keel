@@ -1605,3 +1605,95 @@ fn extracted_files_get_the_usual_mode() {
         mode(&dst.join("index.html"))
     );
 }
+
+#[test]
+fn extract_takes_the_last_copy_of_a_repeated_tar_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    tar_entry(&mut builder, "a.txt", tar::EntryType::Regular, b"old");
+    tar_entry(&mut builder, "b.txt", tar::EntryType::Regular, b"bee");
+    tar_entry(
+        &mut builder,
+        "a.txt",
+        tar::EntryType::Regular,
+        b"newer body",
+    );
+    let file = tmp.path().join("appended.tar");
+    fs::write(&file, builder.into_inner().unwrap()).unwrap();
+    let dst = tmp.path().join("out");
+    fs::create_dir(&dst).unwrap();
+    let last = std::sync::Mutex::new(None);
+    extract(
+        &VPath::local(&file),
+        &[],
+        &dst,
+        Conflict::Overwrite,
+        &|p| *last.lock().unwrap() = Some(p),
+        &AtomicBool::new(false),
+        &router(&tmp),
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"newer body");
+    assert_eq!(fs::read(dst.join("b.txt")).unwrap(), b"bee");
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+    let last = last.into_inner().unwrap().unwrap();
+    assert_eq!((last.done_items, last.total_items), (2, 2));
+    assert_eq!((last.done_bytes, last.total_bytes), (13, 13));
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn extract_keeps_both_members_that_name_one_file_on_a_case_blind_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("A"), b"").unwrap();
+    if !tmp.path().join("a").exists() {
+        return; // a case-sensitive volume: the names are two files anyway
+    }
+    let mut builder = tar::Builder::new(Vec::new());
+    tar_entry(&mut builder, "README", tar::EntryType::Regular, b"upper");
+    tar_entry(&mut builder, "readme", tar::EntryType::Regular, b"lower");
+    let file = tmp.path().join("clash.tar");
+    fs::write(&file, builder.into_inner().unwrap()).unwrap();
+    let dst = tmp.path().join("out");
+    fs::create_dir(&dst).unwrap();
+    extract_all(&VPath::local(&file), &dst, &router(&tmp)).unwrap();
+    let mut bodies: Vec<_> = fs::read_dir(&dst)
+        .unwrap()
+        .map(|e| fs::read(e.unwrap().path()).unwrap())
+        .collect();
+    bodies.sort();
+    assert_eq!(bodies, [b"lower".to_vec(), b"upper".to_vec()]);
+    assert_eq!(fs::read(dst.join("readme (2)")).unwrap(), b"lower");
+}
+
+#[test]
+fn a_nested_archive_stays_pinned_during_extraction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inner = tmp.path().join("inner.zip");
+    zip_file(&inner, &[("a.txt", b"nested")]);
+    let inner_size = fs::metadata(&inner).unwrap().len();
+    let big = vec![7u8; 3000];
+    let outer = tmp.path().join("outer.zip");
+    zip_file(
+        &outer,
+        &[("inner.zip", &fs::read(&inner).unwrap()), ("big.bin", &big)],
+    );
+    // Room for big.bin but not for both: materialising it evicts every idle entry.
+    let router = Router::with_archive_cache(Arc::new(MaterialiseCache::new(
+        tmp.path().join("cache"),
+        3000 + inner_size / 2,
+    )));
+    let nested = VPath::join_archive(&VPath::local(&outer), "inner.zip");
+    let provider = router.provider_for(&nested).unwrap();
+    let (path, pin) = provider
+        .local_copy_pinned(&nested, &|_| {}, &AtomicBool::new(false))
+        .unwrap();
+    assert!(pin.is_some());
+    assert!(path.is_file());
+    let big_path = VPath::join_archive(&VPath::local(&outer), "big.bin");
+    assert_eq!(
+        fs::read(provider.local_copy(&big_path).unwrap()).unwrap(),
+        big
+    );
+    assert!(path.is_file(), "a pinned entry was evicted");
+}

@@ -541,6 +541,21 @@ impl Provider for ArchiveProvider {
         }
         Ok(self.materialise(path)?.path().to_path_buf())
     }
+    /// `local_copy` whose nested entry stays in the cache while the guard lives.
+    fn local_copy_pinned(
+        &self,
+        path: &VPath,
+        progress: &dyn Fn(crate::Progress),
+        cancel: &AtomicBool,
+    ) -> Result<(PathBuf, Option<Box<dyn std::any::Any + Send>>)> {
+        let _ = (progress, cancel);
+        let (outer, inner) = path.split_archive().context("not an archive path")?;
+        if inner.trim_matches('/').is_empty() {
+            return Ok((self.fetch(&outer)?, None));
+        }
+        let pinned = self.materialise(path)?;
+        Ok((pinned.path().to_path_buf(), Some(Box::new(pinned))))
+    }
     /// Zips on this computer: the archive is rewritten when the writer is flushed (see
     /// `zipedit`). Everything else is read-only.
     fn write(&self, p: &VPath) -> Result<Box<dyn Write + Send>> {

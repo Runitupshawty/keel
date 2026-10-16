@@ -243,4 +243,14 @@ pub trait Provider: Send + Sync {
         let _ = (progress, cancel);
         self.local_copy(p)
     }
+    /// `local_copy_cancellable` plus a guard that keeps the copy on disk while it lives (an
+    /// entry of an archive in the materialise cache); `None` when the copy needs no guard.
+    fn local_copy_pinned(
+        &self,
+        p: &VPath,
+        progress: &dyn Fn(Progress),
+        cancel: &AtomicBool,
+    ) -> Result<(PathBuf, Option<Box<dyn std::any::Any + Send>>)> {
+        Ok((self.local_copy_cancellable(p, progress, cancel)?, None))
+    }
 }

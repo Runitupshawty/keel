@@ -332,6 +332,14 @@ impl Provider for LazyCloud {
     ) -> anyhow::Result<PathBuf> {
         self.get()?.local_copy_cancellable(p, progress, cancel)
     }
+    fn local_copy_pinned(
+        &self,
+        p: &VPath,
+        progress: &dyn Fn(Progress),
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<(PathBuf, Option<Box<dyn std::any::Any + Send>>)> {
+        self.get()?.local_copy_pinned(p, progress, cancel)
+    }
     fn quota(&self) -> Option<Quota> {
         self.get().ok()?.quota()
     }

@@ -2320,6 +2320,7 @@ pub fn extract_under(
         dirs,
         files,
         total_bytes,
+        _pin,
     } = chosen;
     let dst = long(dst_dir)?;
     anyhow::ensure!(
@@ -2351,12 +2352,25 @@ pub fn extract_under(
     }
     // Parent folders already created and re-checked during this extraction.
     let mut ready = std::collections::HashSet::new();
+    let mut seen = std::collections::HashMap::new();
+    // Fold keys of the names written so far: a later member that lands on one of them is
+    // another member of this archive, never a file to replace.
+    let mut written = std::collections::HashSet::new();
     reader.visit(&|raw| files.contains_key(raw), &mut |raw, input| {
         check_cancel(cancel)?;
-        let (name, size) = &files[raw];
+        let (name, size, copies) = &files[raw];
+        if skip_older_copy(&mut seen, raw, *copies, input)? {
+            return Ok(());
+        }
         state.current = name.clone();
         let proposed = below(&dst, name)?;
-        let target = destination(false, &proposed, on_conflict)?;
+        let key = fold_key(name);
+        let conflict = if written.contains(&key) {
+            Conflict::RenameNew
+        } else {
+            on_conflict
+        };
+        let target = destination(false, &proposed, conflict)?;
         state.skipped += usize::from(target.is_none());
         if let Some(target) = target {
             let parent = target.parent().context("destination has no parent")?;
@@ -2379,7 +2393,7 @@ pub fn extract_under(
             // A file that appeared at `target` meanwhile is replaced only under Overwrite.
             if let Err(e) = partial.persist_noclobber(&target) {
                 anyhow::ensure!(
-                    on_conflict == Conflict::Overwrite
+                    conflict == Conflict::Overwrite
                         && e.error.kind() == io::ErrorKind::AlreadyExists
                         && fs::symlink_metadata(&target)?.is_file(),
                     "refusing to replace {}: {}",
@@ -2388,6 +2402,7 @@ pub fn extract_under(
                 );
                 e.file.persist(&target)?;
             }
+            written.insert(key);
         }
         state.done_items += 1;
         progress(state.clone());
@@ -2445,6 +2460,7 @@ pub fn extract_to(
         dirs,
         files,
         total_bytes,
+        _pin,
     } = chosen;
     let mut state = Progress {
         done_bytes: 0,
@@ -2460,15 +2476,20 @@ pub fn extract_to(
         root: dst_dir.clone(),
         ready: Default::default(),
         swept: Default::default(),
+        written: Default::default(),
     };
     for name in &dirs {
         check_cancel(cancel)?;
         job.folder(name)?;
         state.done_items += 1;
     }
+    let mut seen = std::collections::HashMap::new();
     reader.visit(&|raw| files.contains_key(raw), &mut |raw, input| {
         check_cancel(cancel)?;
-        let (name, size) = &files[raw];
+        let (name, size, copies) = &files[raw];
+        if skip_older_copy(&mut seen, raw, *copies, input)? {
+            return Ok(());
+        }
         state.current = name.clone();
         job.file(
             name,
@@ -2495,6 +2516,8 @@ struct RemoteExtract {
     ready: std::collections::HashSet<String>,
     /// Folders already swept for stale staging files.
     swept: std::collections::HashSet<String>,
+    /// Fold keys of the files written during this extraction (see `extract_under`).
+    written: std::collections::HashSet<String>,
 }
 impl RemoteExtract {
     fn path(&self, name: &str) -> crate::VPath {
@@ -2548,6 +2571,13 @@ impl RemoteExtract {
         };
         let mut target = folder.join(leaf);
         let mut replace = false;
+        let key = fold_key(name);
+        // A member written earlier in this run is kept, whatever `conflict` says.
+        let conflict = if self.written.contains(&key) {
+            Conflict::RenameNew
+        } else {
+            conflict
+        };
         if let Some(existing) = maybe_stat(&*self.dst, &target)? {
             match conflict {
                 Conflict::Skip => {
@@ -2607,16 +2637,52 @@ impl RemoteExtract {
             self.dst.rename_noreplace(&partial, &target)?;
         }
         guard.path = None;
+        self.written.insert(key);
         Ok(())
     }
 }
 
 /// What an extraction writes: folders and files (by raw name: normalised name relative
-/// to the base, declared size) and their total size.
+/// to the base, the last copy's declared size, how many copies the archive holds) and their
+/// total size. `_pin` keeps a nested archive's cache file until the extraction ends.
 struct Selection {
     dirs: Vec<String>,
-    files: std::collections::HashMap<String, (String, u64)>,
+    files: std::collections::HashMap<String, (String, u64, usize)>,
     total_bytes: u64,
+    _pin: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// A raw name stored more than once (tar `-r`/`-u`, 7z) extracts its last copy, as tar
+/// does: an older copy's body is drained and `true` returned.
+fn skip_older_copy(
+    seen: &mut std::collections::HashMap<String, usize>,
+    raw: &str,
+    copies: usize,
+    input: &mut dyn io::Read,
+) -> Result<bool> {
+    let count = seen.entry(raw.to_owned()).or_insert(0);
+    *count += 1;
+    if *count < copies {
+        io::copy(input, &mut io::sink())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// The key two extracted names share when they are one file on the destination disk:
+/// case- and accent-blind on macOS and Windows (README / readme, NFC / NFD), exact elsewhere.
+/// shortcut: also folds names that differ only by accent (resume / résumé), which then keep
+/// both with a rename; use real Unicode normalisation if that ever matters.
+fn fold_key(name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        name.chars()
+            .filter(|c| !crate::fold::is_combining(*c))
+            .map(crate::fold::strip_accent)
+            .flat_map(char::to_lowercase)
+            .collect()
+    } else {
+        name.to_owned()
+    }
 }
 
 /// Opens the archive (fetching or materialising it when it is not a local file) and picks
@@ -2647,10 +2713,10 @@ fn open_selection(
         Some((outer, inner)) if inner.trim_matches('/').is_empty() => outer,
         _ => archive.clone(),
     };
-    let local = router
+    let (local, pin) = router
         .provider_for(&archive)
         .with_context(|| format!("no provider for {}", archive.display()))?
-        .local_copy_cancellable(&archive, progress, cancel)?;
+        .local_copy_pinned(&archive, progress, cancel)?;
     let mut reader = crate::archive::open_archive(&local)?;
     let selection = entries
         .iter()
@@ -2687,17 +2753,25 @@ fn open_selection(
         if entry.is_dir {
             dirs.push(name);
         } else {
+            // A repeated raw name: the last copy wins, counted once.
+            let copies = match files.get(&entry.inner) {
+                Some((_, older, n)) => {
+                    total_bytes -= older;
+                    n + 1
+                }
+                None => 1,
+            };
             total_bytes = total_bytes
                 .checked_add(entry.size)
                 .context("archive size overflow")?;
-            files.insert(entry.inner, (name, entry.size));
+            files.insert(entry.inner, (name, entry.size, copies));
         }
     }
     for wanted in &selection {
         anyhow::ensure!(
             relative(wanted).is_some_and(|w| dirs
                 .iter()
-                .chain(files.values().map(|(n, _)| n))
+                .chain(files.values().map(|(n, _, _)| n))
                 .any(|n| under(n, &w))),
             "not in the archive: {wanted}"
         );
@@ -2708,6 +2782,7 @@ fn open_selection(
             dirs,
             files,
             total_bytes,
+            _pin: pin,
         },
     ))
 }
