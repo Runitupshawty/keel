@@ -482,7 +482,7 @@ fn read_entry(zip: &mut Zip, name: &str) -> Result<Vec<u8>> {
 pub struct Package {
     pub json: serde_json::Value,
     pub label: String,
-    pub license: String,
+    pub license: License,
     bytes: Arc<Vec<u8>>,
 }
 
@@ -510,22 +510,18 @@ impl Package {
             .min_by_key(|n| n.len())
             .map(str::to_owned);
         let license = match license_file.map(|f| read_entry(&mut zip, &f)) {
-            Some(Ok(text)) => String::from_utf8_lossy(&text).into_owned(),
-            _ => match json["license"].as_str() {
-                Some(l) => format!(
-                    "The package declares the license \"{l}\" but includes no license text. \
-                     See the extension's Marketplace page for its terms."
-                ),
-                None => "The package includes no license text. See the extension's Marketplace \
-                         page for its terms."
-                    .into(),
-            },
+            Some(Ok(text)) => {
+                let (text, cut) =
+                    truncated(String::from_utf8_lossy(&text).into_owned(), MAX_LICENSE);
+                License::Text(text, cut)
+            }
+            _ => License::Declared(json["license"].as_str().map(str::to_owned)),
         };
         drop(zip);
         Ok(Package {
             json,
             label,
-            license: truncated(license, MAX_LICENSE),
+            license,
             bytes: Arc::new(bytes),
         })
     }
@@ -592,28 +588,53 @@ pub fn license_dialog(
     answer
 }
 
+/// A package's license, as read on the download thread; [`License::text`] words it on the
+/// UI thread, in the interface language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum License {
+    /// The package's LICENSE file, and whether it was cut at `MAX_LICENSE`.
+    Text(String, bool),
+    /// No LICENSE file: the license `package.json` declares, if any.
+    Declared(Option<String>),
+}
+
+impl License {
+    /// The text the license dialog shows.
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            License::Text(text, false) => text.into(),
+            License::Text(text, true) => {
+                format!("{text}\n\n{}", tr("icon_theme.license_cut")).into()
+            }
+            License::Declared(Some(l)) => tr("icon_theme.license_declared")
+                .replace("{license}", l)
+                .into(),
+            License::Declared(None) => tr("icon_theme.license_none").into(),
+        }
+    }
+}
+
 /// A downloaded extension package, waiting for the license to be accepted.
 pub struct Vsix {
     pub id: String,
     pub label: String,
-    /// The package's LICENSE file, or a note when it has none.
-    pub license: String,
+    pub license: License,
     /// `contributes.iconThemes[0].path`.
     theme_path: String,
     bytes: Arc<Vec<u8>>,
 }
 
-/// `text` cut to at most `max` bytes (on a character boundary), with a note when cut.
-fn truncated(mut text: String, max: usize) -> String {
-    if text.len() > max {
+/// `text` cut to at most `max` bytes (on a character boundary), and whether it was cut.
+fn truncated(mut text: String, max: usize) -> (String, bool) {
+    let cut = text.len() > max;
+    if cut {
         let mut end = max;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         text.truncate(end);
-        text.push_str("\n\n[… cut here: the full text is in the package]");
     }
-    text
+    (text, cut)
 }
 
 /// Reads `extension/package.json` and the license of a .vsix (gzip-wrapped or not).
@@ -847,11 +868,16 @@ impl IconThemes {
                     match result {
                         Ok((id, refused)) => {
                             match refused {
-                                0 => toasts.info(format!("Icon theme {id} installed")),
-                                n => toasts.info(format!(
-                                    "Icon theme {id} installed without {n} icon(s) that could \
-                                     load files from disk or the network"
-                                )),
+                                0 => toasts.info(tr("icon_theme.installed").replace("{id}", &id)),
+                                n => toasts.info(
+                                    tr(if n == 1 {
+                                        "icon_theme.installed_refused_one"
+                                    } else {
+                                        "icon_theme.installed_refused"
+                                    })
+                                    .replace("{id}", &id)
+                                    .replace("{n}", &n.to_string()),
+                                ),
                             }
                             settings.icon_theme = id;
                             self.applied = None; // reload even when reinstalled
@@ -869,7 +895,11 @@ impl IconThemes {
                         // For this run only: the setting stays, so a theme that failed for
                         // a passing reason (a locked file) is back next time.
                         Err(e) => {
-                            toasts.error(format!("Icon theme {id}: {e}; using the built-in icons"));
+                            toasts.error(
+                                tr("icon_theme.load_failed")
+                                    .replace("{id}", &id)
+                                    .replace("{error}", &e),
+                            );
                             self.activate(None, false);
                         }
                     }
@@ -881,7 +911,7 @@ impl IconThemes {
                             if settings.icon_theme == id {
                                 settings.icon_theme = BUILTIN.into();
                             }
-                            toasts.info(format!("Icon theme {id} removed"));
+                            toasts.info(tr("icon_theme.removed").replace("{id}", &id));
                             self.relist();
                         }
                         Err(e) => toasts.error(e),
@@ -1044,7 +1074,7 @@ impl IconThemes {
     /// The license dialog of a downloaded package (shown whatever page is open).
     pub fn license_modal(&mut self, ctx: &egui::Context) {
         let Some(v) = &self.license else { return };
-        match license_dialog(ctx, "keel-icon-license", &v.label, &v.id, &v.license) {
+        match license_dialog(ctx, "keel-icon-license", &v.label, &v.id, &v.license.text()) {
             Some(true) => {
                 let v = self.license.take().expect("shown above");
                 self.busy = true;
@@ -1101,6 +1131,50 @@ mod tests {
         };
         assert_eq!(shows("es"), (true, false, true, true, false));
         assert_eq!(shows("en"), (false, true, false, false, true));
+    }
+
+    #[test]
+    fn icon_theme_toasts_and_license_text_in_spanish() {
+        let texts = |lang: &str| {
+            crate::i18n::set(lang);
+            let mut toasts = Toasts::default();
+            let mut settings = Settings::default();
+            let mut themes = IconThemes::new(egui::Context::default());
+            themes.busy = true;
+            for done in [
+                Done::Installed(Ok(("a.b".into(), 0))),
+                Done::Installed(Ok(("a.b".into(), 1))),
+                Done::Installed(Ok(("a.b".into(), 2))),
+                Done::Removed(Ok("a.b".into())),
+            ] {
+                themes.tx.send(done).unwrap();
+            }
+            themes.tick(&mut settings, &mut toasts);
+            let mut out: Vec<String> = toasts.list.iter().map(|t| t.text.clone()).collect();
+            out.extend([
+                License::Declared(Some("MIT".into())).text().into_owned(),
+                License::Declared(None).text().into_owned(),
+                License::Text("x".into(), true).text().into_owned(),
+            ]);
+            out
+        };
+        let es = texts("es");
+        let en = texts("en");
+        crate::i18n::set("en");
+        assert_eq!(es.len(), 7, "{es:?}");
+        assert_eq!(en[0], "Icon theme a.b installed");
+        assert_eq!(es[0], "Tema de iconos a.b instalado");
+        assert!(en[1].contains("without 1 icon that"), "{}", en[1]);
+        assert!(en[2].contains("without 2 icons that"), "{}", en[2]);
+        assert_eq!(es[3], "Tema de iconos a.b quitado");
+        assert!(
+            es[4].contains("\"MIT\"") && es[4].starts_with("El paquete"),
+            "{}",
+            es[4]
+        );
+        for (e, s) in en.iter().zip(&es) {
+            assert_ne!(e, s);
+        }
     }
 
     #[test]
@@ -1243,9 +1317,14 @@ mod tests {
         // Plain and gzip-wrapped packages read the same.
         let v = inspect("test.icons", gz).unwrap();
         assert_eq!(v.label, "Test Icons");
-        assert!(v.license.starts_with("MIT License"));
+        assert!(v.license.text().starts_with("MIT License"));
         let plain = inspect("test.icons", vsix(false)).unwrap();
-        assert!(plain.license.contains("\"MIT\""), "{}", plain.license);
+        assert_eq!(plain.license, License::Declared(Some("MIT".into())));
+        assert!(
+            plain.license.text().contains("\"MIT\""),
+            "{}",
+            plain.license.text()
+        );
         assert!(inspect("test.icons", b"not a zip".to_vec()).is_err());
 
         install(&v, &root).unwrap();
@@ -1456,13 +1535,14 @@ mod tests {
 
     #[test]
     fn license_text_is_capped() {
-        assert_eq!(truncated("MIT".into(), 10), "MIT");
+        assert_eq!(truncated("MIT".into(), 10), ("MIT".into(), false));
         let long = "ä".repeat(40_000); // 80,000 bytes
-        let cut = truncated(long, MAX_LICENSE);
-        let (text, note) = cut.split_once("\n\n[").unwrap();
+        let (text, cut) = truncated(long, MAX_LICENSE);
+        assert!(cut);
         assert!(text.len() <= MAX_LICENSE && text.len() > MAX_LICENSE - 2);
         assert!(text.chars().all(|c| c == 'ä'));
-        assert!(note.contains("cut"));
+        let shown = License::Text(text, cut).text().into_owned();
+        assert!(shown.ends_with("[… cut here: the full text is in the package]"));
     }
 
     /// A theme that fails to load falls back to the built-in icons for this run only.

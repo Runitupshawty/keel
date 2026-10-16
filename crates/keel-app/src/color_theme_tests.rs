@@ -191,7 +191,7 @@ fn install_writes_one_file_per_theme_and_remove_takes_them() {
         let v = ColorVsix {
             id: "pub.themes".into(),
             label: "Themes".into(),
-            license: String::new(),
+            license: icon_theme::License::Declared(None),
             themes: vec![night.clone(), day],
         };
         let names = install(&v, dir.path()).unwrap();
@@ -281,9 +281,9 @@ fn marketplace_live_inspect() {
     for t in &v.themes {
         eprintln!("{}: {t:?}", v.id);
     }
-    eprintln!("license: {}", v.license.lines().next().unwrap_or(""));
+    eprintln!("license: {}", v.license.text().lines().next().unwrap_or(""));
     assert!(!v.themes.is_empty());
-    assert!(!v.license.is_empty());
+    assert!(!v.license.text().is_empty());
 }
 
 #[test]

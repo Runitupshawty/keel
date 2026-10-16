@@ -250,7 +250,7 @@ fn legible(c: Color32, backs: &[Color32]) -> Color32 {
 pub struct ColorVsix {
     pub id: String,
     pub label: String,
-    pub license: String,
+    pub license: icon_theme::License,
     /// Each theme the package contributes, mapped.
     pub themes: Vec<Theme>,
 }
@@ -559,7 +559,13 @@ impl ColorThemes {
     /// The license dialog of a downloaded package.
     pub fn license_modal(&mut self, ctx: &egui::Context) {
         let Some(v) = &self.license else { return };
-        match icon_theme::license_dialog(ctx, "keel-color-license", &v.label, &v.id, &v.license) {
+        match icon_theme::license_dialog(
+            ctx,
+            "keel-color-license",
+            &v.label,
+            &v.id,
+            &v.license.text(),
+        ) {
             Some(true) => {
                 let v = self.license.take().expect("shown above");
                 self.busy = true;
