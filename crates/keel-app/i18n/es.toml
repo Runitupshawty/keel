@@ -2540,3 +2540,27 @@ in_use = "En uso: Keel cambia a oscuro"
 delete_files = "Elimina sus archivos de tema"
 installed = "Tema de color {id} instalado"
 removed = "Tema de color {id} quitado"
+
+[plan_preview]
+copy = "Copiar"
+move = "Mover"
+delete = "Eliminar"
+rename = "Cambiar nombre"
+make_folder = "Crear carpeta"
+remove_when_empty = "Quitar si queda vacía"
+remove_empty = "Quitar carpeta vacía"
+set_attributes = "Cambiar atributos de"
+link = "Enlazar a"
+set_date = "Poner fecha a"
+set_date_line = "Poner fecha a {path} → {to} (antes {was})"
+set_date_to = "Poner fecha a {path} → {to}"
+
+[update_ask]
+question = "¿Buscar actualizaciones de Keel una vez al día? Solo se envía la versión de Keel, a GitHub."
+turn_on = "Activar"
+not_now = "Ahora no"
+
+[explorer_menu]
+entries = "Buscar en Keel y Analizar el uso del disco"
+entries_tip = "En el menú del Explorador para carpetas y unidades, solo para tu usuario (en Windows 11, en Mostrar más opciones). Desmárcalo para quitarlos."
+other_copy = "Registrado para otra copia de Keel: desmárcalo y vuelve a marcarlo para usar esta"

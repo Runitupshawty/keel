@@ -1058,3 +1058,35 @@ fn an_attached_grid_gets_thumbnails_while_the_user_is_active() {
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     notes.join().unwrap();
 }
+
+#[test]
+fn plan_lines_follow_the_language() {
+    use keel_core::{Action, Change, OnConflict, Plan};
+    let change = |action, from: &str, to: Option<&str>| Change {
+        action,
+        from: VPath::local(from),
+        to: to.map(VPath::local),
+        files: 1,
+        bytes: 10,
+    };
+    let planned = Planned::Local(Plan {
+        op: Op::Copy {
+            src: vec![VPath::local("/a/x.txt")],
+            dst_dir: VPath::local("/b"),
+            on_conflict: OnConflict::Skip,
+        },
+        changes: vec![
+            change(Action::MakeFolder, "/b/new", None),
+            change(Action::Copy, "/a/x.txt", Some("/b/x.txt")),
+        ],
+        warnings: vec![],
+    });
+    let lines = planned.changes();
+    assert!(lines[0].starts_with("Make folder "), "{lines:?}");
+    assert!(lines[1].starts_with("Copy "), "{lines:?}");
+    crate::i18n::set("es");
+    let lines = planned.changes();
+    crate::i18n::set("en");
+    assert!(lines[0].starts_with("Crear carpeta "), "{lines:?}");
+    assert!(lines[1].starts_with("Copiar "), "{lines:?}");
+}

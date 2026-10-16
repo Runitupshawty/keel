@@ -272,8 +272,12 @@ pub fn paint_entry(ui: &egui::Ui, rect: Rect, e: &Entry, style: Option<&FolderSt
 
 /// The icon in words ("Folder icon: 📷", a file's "File icon: 📷").
 fn icon_words(style: &FolderStyle, dir: bool) -> Option<String> {
-    let what = if dir { "Folder" } else { "File" };
-    (style.emoji().or(style.theme_icon())).map(|i| format!("{what} icon: {i}"))
+    let what = if dir {
+        "folder_style.folder_icon"
+    } else {
+        "folder_style.file_icon"
+    };
+    (style.emoji().or(style.theme_icon())).map(|i| format!("{}: {i}", crate::i18n::tr(what)))
 }
 
 /// A style in words, for screen readers ("Folder icon: 📷, Folder color: Red").
@@ -281,7 +285,8 @@ pub fn describe(style: &FolderStyle, dir: bool) -> String {
     let icon = icon_words(style, dir);
     let color = style.color.as_deref().map(|hex| {
         let name = (COLORS.iter()).find(|(_, h)| h.eq_ignore_ascii_case(hex));
-        format!("Folder color: {}", name.map_or(hex, |(n, _)| n))
+        let name = name.map_or(hex, |(n, _)| n);
+        format!("{}: {name}", crate::i18n::tr("folder_style.folder_color"))
     });
     [icon, color]
         .into_iter()

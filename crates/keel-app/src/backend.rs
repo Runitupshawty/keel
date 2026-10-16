@@ -337,6 +337,7 @@ impl Planned {
 
     /// One line per change.
     pub fn changes(&self) -> Vec<String> {
+        use crate::i18n::tr;
         use humansize::{format_size, DECIMAL};
         match self {
             Planned::Local(plan) => plan
@@ -358,20 +359,23 @@ impl Planned {
                         let (to, was) = dates.get(i).map_or((String::new(), String::new()), |d| {
                             (when(d.to), when(d.was))
                         });
-                        return format!("Set date of {} → {to} (was {was})", c.from.display());
+                        return tr("plan_preview.set_date_line")
+                            .replace("{path}", &c.from.display().to_string())
+                            .replace("{to}", &to)
+                            .replace("{was}", &was);
                     }
-                    let verb = match c.action {
-                        A::RemoveFolder if empty => "Remove empty folder",
-                        A::Copy => "Copy",
-                        A::Move => "Move",
-                        A::Delete => "Delete",
-                        A::Rename => "Rename",
-                        A::MakeFolder => "Make folder",
-                        A::RemoveFolder => "Remove when empty",
-                        A::SetAttributes => "Set attributes of",
-                        A::Link => "Link to",
-                        A::SetFolderDate => "Set date of",
-                    };
+                    let verb = tr(match c.action {
+                        A::RemoveFolder if empty => "plan_preview.remove_empty",
+                        A::Copy => "plan_preview.copy",
+                        A::Move => "plan_preview.move",
+                        A::Delete => "plan_preview.delete",
+                        A::Rename => "plan_preview.rename",
+                        A::MakeFolder => "plan_preview.make_folder",
+                        A::RemoveFolder => "plan_preview.remove_when_empty",
+                        A::SetAttributes => "plan_preview.set_attributes",
+                        A::Link => "plan_preview.link",
+                        A::SetFolderDate => "plan_preview.set_date",
+                    });
                     let to = c.to.as_ref().map(|t| format!(" → {}", t.display()));
                     if matches!(
                         c.action,
@@ -406,19 +410,27 @@ impl Planned {
                         _ => String::new(),
                     };
                     let path = c.path.as_deref().unwrap_or_default();
-                    let verb = match c.action.as_str() {
-                        "make_folder" => "Make folder".to_owned(),
-                        "remove_folder" => "Remove when empty".to_owned(),
-                        "set_attributes" => "Set attributes of".to_owned(),
-                        "link" => "Link to".to_owned(),
+                    let key = match c.action.as_str() {
+                        "copy" => "plan_preview.copy",
+                        "move" => "plan_preview.move",
+                        "delete" => "plan_preview.delete",
+                        "rename" => "plan_preview.rename",
+                        "make_folder" => "plan_preview.make_folder",
+                        "remove_folder" => "plan_preview.remove_when_empty",
+                        "set_attributes" => "plan_preview.set_attributes",
+                        "link" => "plan_preview.link",
                         "set_folder_date" => {
                             let when = c.detail.as_deref().unwrap_or_default();
-                            return format!(
-                                "Set date of {} → {when}",
-                                c.path.as_deref().unwrap_or_default()
-                            );
+                            return tr("plan_preview.set_date_to")
+                                .replace("{path}", path)
+                                .replace("{to}", when);
                         }
-                        _ => verb,
+                        _ => "",
+                    };
+                    let verb = if key.is_empty() {
+                        verb
+                    } else {
+                        tr(key).to_owned()
                     };
                     format!("{verb} {path}{}{size}", to.unwrap_or_default())
                 })

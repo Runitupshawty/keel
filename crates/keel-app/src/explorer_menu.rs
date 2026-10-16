@@ -215,13 +215,10 @@ pub fn setting(ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             let mut on = now != State::Off;
             let r = ui
-                .checkbox(&mut on, "Search in Keel and Analyze disk usage")
-                .on_hover_text(
-                    "In Explorer's menu for folders and drives, for your user only (on \
-                     Windows 11 under Show more options). Untick to remove them.",
-                );
+                .checkbox(&mut on, crate::i18n::tr("explorer_menu.entries"))
+                .on_hover_text(crate::i18n::tr("explorer_menu.entries_tip"));
             if now == State::Other {
-                ui.weak("Registered for another copy of Keel: untick, then tick to use this one");
+                ui.weak(crate::i18n::tr("explorer_menu.other_copy"));
             }
             let mut error = error;
             if r.changed() {

@@ -2432,3 +2432,27 @@ in_use = "In use: Keel switches to dark"
 delete_files = "Delete its theme files"
 installed = "Color theme {id} installed"
 removed = "Color theme {id} removed"
+
+[plan_preview]
+copy = "Copy"
+move = "Move"
+delete = "Delete"
+rename = "Rename"
+make_folder = "Make folder"
+remove_when_empty = "Remove when empty"
+remove_empty = "Remove empty folder"
+set_attributes = "Set attributes of"
+link = "Link to"
+set_date = "Set date of"
+set_date_line = "Set date of {path} → {to} (was {was})"
+set_date_to = "Set date of {path} → {to}"
+
+[update_ask]
+question = "Check for Keel updates once a day? Only the Keel version is sent, to GitHub."
+turn_on = "Turn on"
+not_now = "Not now"
+
+[explorer_menu]
+entries = "Search in Keel and Analyze disk usage"
+entries_tip = "In Explorer's menu for folders and drives, for your user only (on Windows 11 under Show more options). Untick to remove them."
+other_copy = "Registered for another copy of Keel: untick, then tick to use this one"
