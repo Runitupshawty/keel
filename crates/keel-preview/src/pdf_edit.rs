@@ -1,6 +1,6 @@
-//! Merge and split PDFs (`keel pdf`): whole pages copied with pdfium, nothing re-rendered.
-//! Outputs never replace an existing file: each is written to a `.keel-partial-` file in
-//! the same folder and renamed into place.
+//! Merge, split, rotate and remove pages of PDFs (`keel pdf`): whole pages copied with pdfium,
+//! nothing re-rendered. Outputs never replace an existing file: each is written to a
+//! `.keel-partial-` file in the same folder and renamed into place.
 
 use crate::pdf::{LOCK, PDFIUM};
 use pdfium_render::prelude::*;
@@ -345,6 +345,89 @@ pub fn split_pdf(
         written.push(out.clone());
     }
     Ok(written)
+}
+
+/// The 0-based indexes of the pages `spec` lists (`None`: every page), each once, in order.
+fn listed_pages(spec: Option<&str>, pages: u32) -> Result<Vec<PdfPageIndex>, String> {
+    let pages: Vec<u32> = match spec {
+        Some(spec) => parse_ranges(spec, pages)?.into_iter().flatten().collect(),
+        None => (1..=pages).collect(),
+    };
+    // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
+    let mut listed: Vec<PdfPageIndex> = pages
+        .into_iter()
+        .map(|page| (page - 1) as PdfPageIndex)
+        .collect();
+    listed.sort_unstable();
+    listed.dedup();
+    Ok(listed)
+}
+
+/// Opens `input` for an edit: the document and its page count, refusing a PDF with no
+/// pages.
+fn open_for_edit<'a>(pdfium: &'a Pdfium, input: &Path) -> Result<(PdfDocument<'a>, u32), String> {
+    let doc = open(pdfium, input)?;
+    let pages = page_count(&doc, input)?;
+    if pages == 0 {
+        return Err(format!("{} has no pages", input.display()));
+    }
+    Ok((doc, pages))
+}
+
+/// Writes `input` to the new file `out` with the pages of `pages` (`"1-3,5,7-"`, 1-based;
+/// `None`: every page) turned clockwise by `degrees` (90, 180 or 270) on top of their
+/// current rotation; the number of pages turned.
+pub fn rotate_pdf(
+    input: &Path,
+    pages: Option<&str>,
+    degrees: u32,
+    out: &Path,
+) -> Result<u32, String> {
+    if !matches!(degrees, 90 | 180 | 270) {
+        return Err("rotate by 90, 180 or 270 degrees".into());
+    }
+    taken(out)?;
+    let pdfium = pdfium()?;
+    let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (doc, count) = open_for_edit(pdfium, input)?;
+    let listed = listed_pages(pages, count)?;
+    for &index in &listed {
+        let mut page = doc
+            .pages()
+            .get(index)
+            .map_err(|error| format!("{}: page {}: {error}", input.display(), index + 1))?;
+        let current = page.rotation().map_or(0, |r| r.as_degrees() as u32);
+        page.set_rotation(match (current + degrees) % 360 {
+            90 => PdfPageRenderRotation::Degrees90,
+            180 => PdfPageRenderRotation::Degrees180,
+            270 => PdfPageRenderRotation::Degrees270,
+            _ => PdfPageRenderRotation::None,
+        });
+    }
+    save(&doc, out)?;
+    Ok(listed.len() as u32)
+}
+
+/// Writes `input` to the new file `out` without the pages of `pages` (`"1-3,5,7-"`,
+/// 1-based); the number of pages left. Refuses to remove every page.
+pub fn remove_pages(input: &Path, pages: &str, out: &Path) -> Result<u32, String> {
+    taken(out)?;
+    let pdfium = pdfium()?;
+    let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (doc, count) = open_for_edit(pdfium, input)?;
+    let listed = listed_pages(Some(pages), count)?;
+    if listed.len() as u32 >= count {
+        return Err("that would remove every page".into());
+    }
+    // Highest first, so the indexes still to delete stay put.
+    for &index in listed.iter().rev() {
+        doc.pages()
+            .get(index)
+            .and_then(PdfPage::delete)
+            .map_err(|error| format!("{}: page {}: {error}", input.display(), index + 1))?;
+    }
+    save(&doc, out)?;
+    Ok(count - listed.len() as u32)
 }
 
 /// `"1-3,5,7-"` for a document of `pages` pages: 1-based, inclusive ranges, an open end

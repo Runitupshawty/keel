@@ -1,8 +1,11 @@
-//! `keel pdf`: merge and split with pdfium (skipped when scripts/fetch-deps has not put
+//! `keel pdf`: merge, split, rotate and remove pages with pdfium (skipped when scripts/fetch-deps has not put
 //! pdfium in target/deps).
 
 use keel_core::TEXT_CAPS;
-use keel_preview::{extract_text, init_pdfium, merge_pdfs, preview, split_pdf, Preview, Request};
+use keel_preview::{
+    extract_text, init_pdfium, merge_pdfs, preview, remove_pages, rotate_pdf, split_pdf, Preview,
+    Request,
+};
 use keel_vfs::{Entry, Kind, VPath};
 use std::path::{Path, PathBuf};
 
@@ -188,4 +191,145 @@ fn merge_never_overwrites_an_existing_file() {
     let error = merge_pdfs(&[a, bad], &out).unwrap_err();
     assert!(error.contains("bad.pdf"), "{error}");
     assert!(!out.exists());
+}
+
+/// Each page's `/Rotate`, in object order (the page order of the PDFs `pdf` writes, which
+/// pdfium keeps when it saves them uncompressed).
+fn rotations(path: &Path) -> Vec<u32> {
+    let bytes = std::fs::read(path).unwrap();
+    String::from_utf8_lossy(&bytes)
+        .split("endobj")
+        .map(|obj| obj.replace(' ', ""))
+        .filter(|obj| obj.contains("/Type/Page") && !obj.contains("/Type/Pages"))
+        .map(|obj| match obj.split_once("/Rotate") {
+            Some((_, rest)) => {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().unwrap()
+            }
+            None => 0,
+        })
+        .collect()
+}
+
+#[test]
+fn rotate_turns_only_the_listed_pages() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("scan.pdf");
+    pdf(&input, "Golf", 4);
+    let out = dir.path().join("turned.pdf");
+    // Overlapping ranges count each page once.
+    assert_eq!(rotate_pdf(&input, Some("2-3,3"), 90, &out), Ok(2));
+    assert_eq!(rotations(&out), [0, 90, 90, 0]);
+    assert_eq!(page_count(&out), 4);
+    // No --pages: every page.
+    let all = dir.path().join("all.pdf");
+    assert_eq!(rotate_pdf(&input, None, 270, &all), Ok(4));
+    assert_eq!(rotations(&all), [270; 4]);
+    // The input is untouched.
+    assert_eq!(rotations(&input), [0; 4]);
+}
+
+#[test]
+fn rotate_adds_to_the_current_rotation() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Hotel", 2);
+    let once = dir.path().join("once.pdf");
+    assert_eq!(rotate_pdf(&input, Some("1"), 90, &once), Ok(1));
+    let twice = dir.path().join("twice.pdf");
+    assert_eq!(rotate_pdf(&once, None, 90, &twice), Ok(2));
+    assert_eq!(rotations(&twice), [180, 90]);
+    let round = dir.path().join("round.pdf");
+    assert_eq!(rotate_pdf(&twice, Some("1-"), 180, &round), Ok(2));
+    assert_eq!(rotations(&round), [0, 270]);
+}
+
+#[test]
+fn rotate_refuses_other_angles() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "India", 1);
+    let out = dir.path().join("out.pdf");
+    for degrees in [0, 45, 360, 450] {
+        assert_eq!(
+            rotate_pdf(&input, None, degrees, &out),
+            Err("rotate by 90, 180 or 270 degrees".into())
+        );
+    }
+    assert!(!out.exists());
+    if !ready() {
+        return;
+    }
+    // A bad range writes nothing either.
+    assert!(rotate_pdf(&input, Some("2"), 90, &out).is_err());
+    assert!(!out.exists());
+}
+
+#[test]
+fn remove_pages_keeps_the_rest_in_order() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Juliet", 5);
+    let out = dir.path().join("out.pdf");
+    assert_eq!(remove_pages(&input, "4,1-2,2", &out), Ok(2));
+    assert_eq!(page_count(&out), 2);
+    let text = text(&out);
+    for gone in ["Juliet page 1", "Juliet page 2", "Juliet page 4"] {
+        assert!(!text.contains(gone), "{gone} in {text}");
+    }
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s} in {text}"));
+    assert!(at("Juliet page 3") < at("Juliet page 5"), "{text}");
+    assert_eq!(page_count(&input), 5);
+}
+
+#[test]
+fn remove_pages_refuses_to_remove_every_page() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Kilo", 3);
+    let out = dir.path().join("out.pdf");
+    for spec in ["1-", "1-3", "3,1-2"] {
+        assert_eq!(
+            remove_pages(&input, spec, &out),
+            Err("that would remove every page".into())
+        );
+    }
+    assert!(!out.exists());
+    assert!(remove_pages(&input, "4", &out).is_err());
+    assert!(!out.exists());
+}
+
+#[test]
+fn edits_never_overwrite_an_existing_file() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Lima", 2);
+    let before = std::fs::read(&input).unwrap();
+    let taken = dir.path().join("taken.pdf");
+    std::fs::write(&taken, b"keep me").unwrap();
+    for out in [&taken, &input] {
+        let error = rotate_pdf(&input, None, 90, out).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        let error = remove_pages(&input, "1", out).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+    }
+    assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+    assert_eq!(std::fs::read(&input).unwrap(), before);
+    // Nothing else was written, not even a partial file.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }

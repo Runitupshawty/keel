@@ -537,6 +537,30 @@ pub enum PdfCmd {
         #[arg(short, long, value_name = "DIR")]
         output: PathBuf,
     },
+    /// Write a PDF to a new PDF with pages turned clockwise, on top of their current
+    /// rotation: the pages of --pages, else every page.
+    Rotate {
+        input: PathBuf,
+        /// Degrees to turn each page clockwise: 90, 180 or 270.
+        #[arg(long)]
+        by: u32,
+        /// Page ranges to turn, 1-based: `1-3,5,7-` (7- runs to the last page).
+        #[arg(long, value_name = "SPEC")]
+        pages: Option<String>,
+        /// The new PDF.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
+    /// Write a PDF to a new PDF without the pages of --pages (at least one page must stay).
+    RemovePages {
+        input: PathBuf,
+        /// Page ranges to remove, 1-based: `1-3,5,7-` (7- runs to the last page).
+        #[arg(long, value_name = "SPEC", required = true)]
+        pages: String,
+        /// The new PDF.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -2169,5 +2193,48 @@ mod tests {
         assert!(parse(&["pdf", "merge", "a.pdf", "-o", "all.pdf"]).is_err());
         assert!(parse(&["pdf", "merge", "a.pdf", "b.pdf"]).is_err());
         assert!(parse(&["pdf", "split", "a.pdf"]).is_err());
+    }
+
+    #[test]
+    fn pdf_parses_rotate_and_remove_pages() {
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&["pdf", "rotate", "a.pdf", "--by", "90", "--pages", "1,3-", "-o", "b.pdf"]),
+            Command::Pdf(PdfCmd::Rotate {
+                input: "a.pdf".into(),
+                by: 90,
+                pages: Some("1,3-".into()),
+                output: "b.pdf".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["pdf", "rotate", "a.pdf", "--by", "180", "--output", "b.pdf"]),
+            Command::Pdf(PdfCmd::Rotate {
+                input: "a.pdf".into(),
+                by: 180,
+                pages: None,
+                output: "b.pdf".into()
+            })
+        );
+        assert_eq!(
+            cmd(&[
+                "pdf",
+                "remove-pages",
+                "a.pdf",
+                "--pages",
+                "2-4",
+                "-o",
+                "b.pdf"
+            ]),
+            Command::Pdf(PdfCmd::RemovePages {
+                input: "a.pdf".into(),
+                pages: "2-4".into(),
+                output: "b.pdf".into()
+            })
+        );
+        // Usage errors: no angle, no pages to remove, no output.
+        assert!(parse(&["pdf", "rotate", "a.pdf", "-o", "b.pdf"]).is_err());
+        assert!(parse(&["pdf", "remove-pages", "a.pdf", "-o", "b.pdf"]).is_err());
+        assert!(parse(&["pdf", "remove-pages", "a.pdf", "--pages", "1"]).is_err());
     }
 }
