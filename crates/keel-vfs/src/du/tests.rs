@@ -531,6 +531,37 @@ fn save_and_load_round_trip() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn save_keeps_mode_and_writes_through_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let tmp = tempfile::tempdir().unwrap();
+    write(&tmp.path().join("root/a.bin"), 10);
+    let t = scan_default(&tmp.path().join("root"));
+    let file = tmp.path().join("scan.keeldu");
+    fs::write(&file, "old").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    save(&t, &file, true).unwrap();
+    assert_eq!(mode(&file), 0o644);
+    assert!(load(&file).is_ok());
+    let link = tmp.path().join("link.keeldu");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    fs::write(&file, "old").unwrap();
+    save(&t, &link, false).unwrap();
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(load(&file).is_ok());
+    // The umask cannot be read without changing it: compare with a plain new file.
+    let plain = tmp.path().join("plain");
+    fs::write(&plain, "").unwrap();
+    let fresh = tmp.path().join("fresh.keeldu");
+    save(&t, &fresh, true).unwrap();
+    assert_eq!(mode(&fresh), mode(&plain));
+}
+
 fn doc(nodes: &str) -> String {
     format!(
         r#"{{"format":"keel-du-scan","version":1,"roots":[{{"node":1,"path":"/r","total":1000,"free":300}}],"exts":["","txt"],"nodes":{nodes}}}"#
