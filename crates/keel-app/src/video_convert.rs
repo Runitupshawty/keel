@@ -220,6 +220,21 @@ pub struct Edit {
     pub quality: Quality,
     /// Leave the sound out (GIF never has any).
     pub mute: bool,
+    /// Bring the sound to a common loudness; only formats that re-encode sound take it.
+    pub even_volume: bool,
+}
+
+/// Whether `format` re-encodes the sound, so "Even out the volume" applies to it.
+pub fn takes_even_volume(format: Format) -> bool {
+    matches!(
+        format,
+        Format::Mp4 | Format::M4a | Format::Mp3 | Format::Flac | Format::Wav | Format::Webm
+    )
+}
+
+/// Whether `edit`'s mute takes the sound out of `format` (audio formats ignore it).
+fn mutes(format: Format, edit: Edit) -> bool {
+    edit.mute && matches!(format, Format::Mp4 | Format::Webm | Format::Mkv)
 }
 
 /// `ms` as ffmpeg seconds, `12.345`, the same in every locale.
@@ -361,7 +376,7 @@ pub fn args(
         Format::Mkv if edit.mute => &["-map", "0", "-map", "-0:a", "-map", "-0:d?", "-c", "copy"],
         Format::Mkv => &["-map", "0", "-map", "-0:d?", "-c", "copy"],
     };
-    if edit.mute && matches!(format, Format::Mp4 | Format::Webm) {
+    if mutes(format, edit) && format != Format::Mkv {
         // MP4's and WebM's flags all come in pairs: drop the sound's map and codec settings.
         let picture = rest
             .chunks(2)
@@ -370,6 +385,11 @@ pub fn args(
         a.push("-an".into());
     } else {
         a.extend(rest.iter().map(OsString::from));
+    }
+    if edit.even_volume && takes_even_volume(format) && !mutes(format, edit) {
+        // shortcut: single-pass loudnorm, and 44.1 kHz sources become 48 kHz (loudnorm
+        // resamples to 192 kHz); a two-pass measure or keeping the source rate is the upgrade.
+        a.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000"].map(OsString::from));
     }
     if format == Format::Mkv {
         a.extend(mkv_stream_fixes(trim, remux));
@@ -682,6 +702,13 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 egui::Checkbox::new(&mut d.edit.mute, tr("video_convert.mute")),
             );
         }
+    }
+    if takes_even_volume(d.format) {
+        ui.add_enabled(
+            !mutes(d.format, d.edit),
+            egui::Checkbox::new(&mut d.edit.even_volume, tr("video_convert.even_volume")),
+        )
+        .on_hover_text(tr("video_convert.even_volume_hover"));
     }
     let hover = match d.format {
         Format::Mkv => format!(
@@ -1812,6 +1839,158 @@ mod tests {
     }
 
     #[test]
+    fn even_volume_adds_loudnorm_for_reencoded_sound() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let even = Edit {
+            even_volume: true,
+            ..Edit::default()
+        };
+        for (x264, format) in [
+            (true, Format::Mp4),
+            (false, Format::Mp4),
+            (true, Format::M4a),
+            (true, Format::Mp3),
+            (true, Format::Flac),
+            (true, Format::Wav),
+            (true, Format::Webm),
+        ] {
+            let a = strings(args(x264, format, None, Trim::default(), even, i, o, &[]));
+            let at = |flag: &str| a.iter().position(|s| s == flag).expect(flag);
+            assert!(a[at("-af") + 1].starts_with("loudnorm="), "{a:?}");
+            assert_eq!(a[at("-ar") + 1], "48000", "{a:?}");
+            let out = a.len() - 1;
+            assert_eq!(a[out], "out");
+            assert!(at("-af") < out && at("-ar") < out, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn even_volume_is_ignored_for_gif_png_mkv_and_mute() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let even = Edit {
+            even_volume: true,
+            ..Edit::default()
+        };
+        let muted = Edit { mute: true, ..even };
+        for (format, edit) in [
+            (Format::Gif, even),
+            (Format::Png, even),
+            (Format::Mkv, even),
+            (Format::Mkv, muted),
+            (Format::Mp4, muted),
+            (Format::Webm, muted),
+        ] {
+            let plain = Edit {
+                even_volume: false,
+                ..edit
+            };
+            let a = args(true, format, None, Trim::default(), edit, i, o, &[]);
+            assert!(!a.iter().any(|s| s == "-af"), "{format:?} {a:?}");
+            assert_eq!(
+                a,
+                args(true, format, None, Trim::default(), plain, i, o, &[]),
+                "{format:?}"
+            );
+        }
+        // Audio formats ignore the mute, so it does not switch the volume off for them.
+        let a = strings(args(
+            true,
+            Format::Mp3,
+            None,
+            Trim::default(),
+            muted,
+            i,
+            o,
+            &[],
+        ));
+        assert!(a.contains(&"-af".to_string()), "{a:?}");
+    }
+
+    #[test]
+    fn even_volume_converts_a_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let Some(ffprobe) = keel_core::find_tool("ffprobe") else {
+            eprintln!("skipped: ffprobe is not installed");
+            return;
+        };
+        let edit = Edit {
+            even_volume: true,
+            ..Edit::default()
+        };
+        let one_second = Trim {
+            start_ms: None,
+            end_ms: Some(1000),
+        };
+        run(
+            std::slice::from_ref(&clip),
+            Format::Flac,
+            None,
+            one_second,
+            edit,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=sample_rate:format=duration",
+            ])
+            .args(["-of", "default=nw=1"])
+            .arg(dir.path().join("clip.flac"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("sample_rate=48000"), "{text}");
+        let duration: f64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("duration="))
+            .and_then(|d| d.parse().ok())
+            .unwrap_or_else(|| panic!("no duration: {text}"));
+        assert!((duration - 1.0).abs() < 0.1, "{duration}");
+    }
+
+    #[test]
+    fn even_volume_shows_only_for_formats_that_reencode_sound() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("en");
+        let shown = |format, mute| {
+            let mut d = ConvertDialog::new(vec![PathBuf::from("a.mov")]);
+            d.format = format;
+            d.edit.mute = mute;
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, d: &mut ConvertDialog| {
+                    super::ui(ui, d, &mut false);
+                },
+                d,
+            );
+            h.query_by_label("Even out the volume")
+                .map(|n| !n.is_disabled())
+        };
+        for format in [
+            Format::Mp4,
+            Format::M4a,
+            Format::Mp3,
+            Format::Flac,
+            Format::Wav,
+            Format::Webm,
+        ] {
+            assert_eq!(shown(format, false), Some(true), "{format:?}");
+        }
+        for format in [Format::Gif, Format::Png, Format::Mkv] {
+            assert_eq!(shown(format, false), None, "{format:?}");
+        }
+        // Greyed while the sound is left out.
+        assert_eq!(shown(Format::Mp4, true), Some(false));
+        assert_eq!(shown(Format::Webm, true), Some(false));
+    }
+
+    #[test]
     fn audio_formats_ignore_edits() {
         let (i, o) = (Path::new("in.mov"), Path::new("out"));
         let edit = Edit {
@@ -2465,6 +2644,7 @@ mod tests {
             turn: Turn::Right,
             quality: Quality::Better,
             mute: false,
+            even_volume: true,
         };
         let a = strings(args(
             true,
@@ -2479,7 +2659,9 @@ mod tests {
         let at = |flag: &str, value: &str| a.windows(2).any(|w| w[0] == flag && w[1] == value);
         assert!(at("-map", "0") && at("-c", "copy"), "{a:?}");
         assert!(at("-map", "-0:d?"), "{a:?}");
-        for encoding in ["-vf", "-c:v", "-c:a", "-crf", "-b:v", "-q:v", "-an"] {
+        for encoding in [
+            "-vf", "-c:v", "-c:a", "-crf", "-b:v", "-q:v", "-an", "-af", "-ar",
+        ] {
             assert!(!a.iter().any(|s| s == encoding), "{encoding} in {a:?}");
         }
         assert_eq!(Format::Mkv.extension(), "mkv");
