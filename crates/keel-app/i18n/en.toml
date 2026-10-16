@@ -2024,6 +2024,13 @@ extract_outside = "Extract into a folder outside archives (paste copies into a z
 extract_here_nested = "Extract here works for archives outside archives: use Extract to…, or copy the archive out first"
 extract_failed = "Could not start the extraction"
 restore_to_open = "Restore {name} to open it"
+library_not_open = "The library is not open"
+freeze_needs_name = "Type part of a name to search this freeze"
+open_with_title = "Open with"
+programs_filter = "Programs"
+delete_permanently = "Delete permanently"
+move_to_trash = "Move to trash"
+restore_to_title = "Restore to"
 
 # The drop zone strip above the status bar (dropzone.rs).
 [dropzone]
@@ -2645,3 +2652,24 @@ sign_in = "Sign in"
 gone = "That cloud account is no longer configured"
 link_cloud_only = "Copy link works on cloud files"
 link_busy = "Copy link: answer the open question first, then ask again for {name}"
+
+# The file list's Export results dialog, pickers and toasts (filelist_ui.rs).
+[filelist_ui]
+export_heading = "Export results"
+format = "Format"
+column_names = "Column names on the first line"
+extm3u = "#EXTM3U on the first line"
+bom = "UTF-8 byte order mark (BOM)"
+selected_only = "Selected rows only ({selected} of {shown})"
+save_as = "Save as…"
+cancel = "Cancel"
+open_title = "Open file list"
+export_title = "Export results"
+add_title = "Add to file list"
+import_title = "Import file list"
+lists_filter = "File lists"
+all_files_filter = "All files"
+load_failed = "File list: {error}"
+exported_one = "Exported 1 row to {path}"
+exported = "Exported {n} rows to {path}"
+export_failed = "Export: {error}"

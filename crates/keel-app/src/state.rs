@@ -1215,7 +1215,7 @@ impl AppState {
             _ if filelist.is_some() => filelist,
             _ if scope.is_some() || (tab.library_search && library.is_none()) => {
                 tab.loading = false;
-                tab.error = Some("The library is not open".into());
+                tab.error = Some(tr("state.library_not_open").into());
                 *due = None;
                 return;
             }
@@ -1254,8 +1254,8 @@ impl AppState {
             tab.highlight = None;
             if scope.is_some() {
                 // A freeze is searched by name words: a filter alone has none.
-                tab.error = (!tab.search_filter.is_empty())
-                    .then(|| "Type part of a name to search this freeze".into());
+                tab.error =
+                    (!tab.search_filter.is_empty()).then(|| tr("state.freeze_needs_name").into());
             }
             return;
         }
@@ -2096,11 +2096,12 @@ impl AppState {
             } => self.open_with_app(paths, app, remember),
             Action::OpenWithBrowse { paths, remember } => {
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-                // The OS dialog blocks: never on the UI thread.
+                // The OS dialog blocks: never on the UI thread (workers speak English: tr here).
+                let (title, programs) = (tr("state.open_with_title"), tr("state.programs_filter"));
                 worker::spawn("keel-pick", move || {
-                    let picked = platform::file_dialog("Open with", |mut dialog| {
+                    let picked = platform::file_dialog(title, |mut dialog| {
                         if cfg!(windows) {
-                            dialog = dialog.add_filter("Programs", &["exe", "bat", "cmd", "com"]);
+                            dialog = dialog.add_filter(programs, &["exe", "bat", "cmd", "com"]);
                         } else if cfg!(target_os = "macos") {
                             dialog = dialog.set_directory("/Applications");
                         }
@@ -2386,7 +2387,7 @@ impl AppState {
                 {
                     self.dialog = Some(Dialog::Confirm {
                         text: crate::trash_ui::delete_text(paths.len()),
-                        yes: "Delete permanently",
+                        yes: tr("state.delete_permanently"),
                         on_yes: Action::PurgeTrash(paths),
                     });
                     return;
@@ -2438,7 +2439,7 @@ impl AppState {
                 } else if !paths.is_empty() {
                     self.dialog = Some(Dialog::Confirm {
                         text: tr("state.trash_confirm").replace("{items}", &items(paths.len())),
-                        yes: "Move to trash",
+                        yes: tr("state.move_to_trash"),
                         on_yes: Action::Trash(paths),
                     });
                 }
@@ -2450,8 +2451,9 @@ impl AppState {
                     // blocks, so never on the UI thread.
                     let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
                     let home = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf());
+                    let title = tr("state.restore_to_title");
                     worker::spawn("keel-pick", move || {
-                        let picked = platform::file_dialog("Restore to", |mut dialog| {
+                        let picked = platform::file_dialog(title, |mut dialog| {
                             if let Some(home) = &home {
                                 dialog = dialog.set_directory(home);
                             }
@@ -4558,6 +4560,37 @@ mod tests {
             panic!("no trash confirmation");
         };
         assert_eq!(text, "¿Mover 1 elemento a la papelera?");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trash_confirm_and_library_messages_in_spanish() {
+        let tmp = tempfile_dir("keel-state-es-trash");
+        std::fs::write(tmp.join("a.txt"), "a").unwrap();
+        let dir = VPath::local(&tmp);
+        let mut state = AppState::new(egui::Context::default(), Arc::new(Router::new()), dir);
+        settle(&mut state, |s| !s.tab(0).loading);
+        state.tab_mut(0).cursor = Some("a.txt".into());
+        crate::i18n::set("es");
+        state.run(0, Action::Delete);
+        let texts = [
+            tr("state.delete_permanently"),
+            tr("state.library_not_open"),
+            tr("state.freeze_needs_name"),
+        ];
+        crate::i18n::set("en");
+        let Some(Dialog::Confirm { yes, .. }) = &state.dialog else {
+            panic!("no trash confirmation");
+        };
+        assert_eq!(*yes, "Mover a la papelera");
+        assert_eq!(
+            texts,
+            [
+                "Eliminar permanentemente",
+                "La biblioteca no está abierta",
+                "Escribe parte de un nombre para buscar en esta congelación"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
