@@ -4,16 +4,17 @@ Folder sync keeps one local folder in step with another. `preview` lists what a 
 copy or mirror from a source folder (SRC) to a destination folder (DST), or a two-way
 sync between them, would do, and writes nothing. `run` carries out a copy (new and
 changed files go across, nothing is deleted) or, with `--mirror`, a mirror whose deletes
-go to the Trash (see [Running](#running)). A two-way sync can be previewed but not run
-(see [Two-way preview](#two-way-preview)); archive and on-demand cache are not done.
+go to the Trash (see [Running](#running)), or, with `--two-way`, a two-way sync that never
+deletes (see [Running two-way](#running-two-way)); archive and on-demand cache are not done.
 
 ```sh
 keel folder-sync preview <SRC> <DST>            # copy mode
 keel folder-sync preview <SRC> <DST> --mirror   # mirror mode
-keel folder-sync preview <SRC> <DST> --two-way  # two-way (preview only)
+keel folder-sync preview <SRC> <DST> --two-way  # two-way
 keel --json folder-sync preview <SRC> <DST>     # the preview as one JSON document
 keel folder-sync run <SRC> <DST>                # copy new and changed files
 keel folder-sync run <SRC> <DST> --mirror       # mirror; what SRC lacks goes to the Trash
+keel folder-sync run <SRC> <DST> --two-way      # both ways, newer side wins, no deletes
 keel folder-sync run <SRC> <DST> --exclude node_modules --exclude '*.tmp'
 ```
 
@@ -69,8 +70,7 @@ are shown with replacement characters.
 ## Two-way preview
 
 `keel folder-sync preview <SRC> <DST> --two-way` lists what a two-way sync would do. It
-cannot be combined with `--mirror`, and `run` has no `--two-way`: two-way is preview
-only for now.
+cannot be combined with `--mirror`.
 
 - New and changed files go both ways. A file or folder only in SRC is copied to DST
   (`copy`, `mkdir`); one only in DST is copied back to SRC (`copy back`, `mkdir back`).
@@ -95,8 +95,7 @@ skip        todo.txt: changed on both sides
 ```
 
 The size in the summary counts both directions. In JSON the extra step kinds are
-`copy_back` and `update_back` (with `bytes`) and `make_folder_back`. The library's `apply`
-refuses a two-way preview (`two-way previews cannot be run yet`).
+`copy_back` and `update_back` (with `bytes`) and `make_folder_back`.
 
 ## Excluding names
 
@@ -161,6 +160,26 @@ there were any, a `moved to Trash: N` line before the totals.
 Failures go to standard error with the path and the reason. With `--json` the output is
 `{"copied": N, "updated": N, "folders": N, "deleted": N, "bytes": N, "failed": [{"rel":
 ..., "error": ...}]}`; `deleted` counts the entries moved to the Trash.
+
+## Running two-way
+
+`keel folder-sync run <SRC> <DST> --two-way [--exclude ...]` takes the two-way preview and
+carries it out as two copy runs: first SRC to DST (`copy`, `update`, `mkdir`), then DST to
+SRC (`copy back`, `update back`, `mkdir back`). No last-sync record is kept or needed.
+
+- Nothing is deleted, on either side. A file missing on one side is copied back from the
+  other, not deleted.
+- The newer side wins: its file replaces the older one, keeping its modification time.
+- A file `changed on both sides` is skipped; both copies are left as they are.
+- Each pass has every check of a copy run (see [Running](#running)): a file written or
+  changed on either side since the preview is not overwritten, files go through a
+  temporary file renamed into place, and a folder swapped for a link is never written
+  through.
+- The output lists `copied`, `updated`, `mkdir`, `copied back`, `updated back` and
+  `mkdir back` lines, then the totals of both passes. A failure in the DST-to-SRC pass
+  reads `to SRC: ...`. Exit codes are as for a copy run: 0 ok, 1 when any step failed, 2
+  usage. `--two-way` with `--mirror` is a usage error. The library call is
+  `folder_sync::apply_two_way`; `apply` and `apply_with` refuse a two-way preview.
 
 ## Exit codes
 
