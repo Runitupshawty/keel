@@ -1198,3 +1198,49 @@ fn the_op_log_is_written_out_on_close() {
     );
     pair.rt.block_on(pair.guest.close());
 }
+
+#[test]
+fn publishing_into_a_folder_named_like_a_file_uses_a_new_folder_name() {
+    let inbox = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    std::fs::write(inbox.path().join("Photos"), b"mine").unwrap();
+    for name in ["a.jpg", "b.jpg"] {
+        let staged = stage.path().join(name);
+        std::fs::write(&staged, name).unwrap();
+        let landed = spacedrop::publish(&staged, inbox.path(), &format!("Photos/{name}")).unwrap();
+        assert_eq!(landed, inbox.path().join("Photos (1)").join(name));
+        assert_eq!(std::fs::read(&landed).unwrap(), name.as_bytes());
+    }
+    assert_eq!(std::fs::read(inbox.path().join("Photos")).unwrap(), b"mine");
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_never_creates_folders_outside_the_inbox() {
+    let inbox = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let file = inbox.path().join("piece");
+    std::fs::write(&file, b"x").unwrap();
+    std::os::unix::fs::symlink(outside.path(), inbox.path().join("proj")).unwrap();
+    let err = spacedrop::publish(&file, inbox.path(), "proj/new/deep/f.txt").unwrap_err();
+    assert!(format!("{err:#}").contains("outside the inbox"), "{err:#}");
+    assert!(!outside.path().join("new").exists());
+    // A link to a folder inside the inbox is followed.
+    std::fs::create_dir(inbox.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(inbox.path().join("real"), inbox.path().join("near")).unwrap();
+    let landed = spacedrop::publish(&file, inbox.path(), "near/sub/f.txt").unwrap();
+    assert_eq!(std::fs::read(landed).unwrap(), b"x");
+    assert!(inbox.path().join("real/sub/f.txt").is_file());
+}
+
+#[test]
+fn an_offer_with_a_file_and_a_folder_of_that_name_is_invalid() {
+    let id = "0123456789abcdef0123456789abcdef";
+    let offer = |names: &[&str]| -> Vec<(String, u64)> {
+        names.iter().map(|n| (n.to_string(), 1)).collect()
+    };
+    assert!(!spacedrop::offer_valid(id, &offer(&["a", "a/b"])));
+    assert!(!spacedrop::offer_valid(id, &offer(&["a/b/c", "a!", "a"])));
+    assert!(spacedrop::offer_valid(id, &offer(&["a", "ab/c"])));
+    assert!(spacedrop::offer_valid(id, &offer(&["a", "a!/b", "a.txt"])));
+}
