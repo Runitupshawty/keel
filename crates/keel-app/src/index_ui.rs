@@ -2,6 +2,7 @@
 //! and backend note, and Settings → General's "Index all drives (administrator)", the
 //! index service (Install / Uninstall) and "Hide files in folders you cannot open".
 
+use crate::i18n::tr;
 use crate::state::{AppState, Msg};
 use crossbeam_channel::Sender;
 use keel_search::SearchState;
@@ -18,13 +19,19 @@ pub fn indicator(
     reason: Option<&str>,
 ) -> (String, &'static str) {
     match (name, state, reason) {
-        (None, ..) => ("Search: …".into(), "Loading the search backend"),
+        (None, ..) => (tr("index_ui.loading").into(), tr("index_ui.loading_tip")),
         (Some(name), SearchState::Indexing { done }, _) => (
-            format!("{name}: indexing ({done} so far)"),
-            "Building the file index; search works when it is done",
+            (tr("index_ui.indexing").replace("{name}", name)).replace("{done}", &done.to_string()),
+            tr("index_ui.indexing_tip"),
         ),
-        (Some(name), _, None) => (format!("{name}: ok"), "Search is available"),
-        (Some(name), _, Some(_)) => (format!("{name}: not running"), "Click to check again"),
+        (Some(name), _, None) => (
+            tr("index_ui.ok").replace("{name}", name),
+            tr("index_ui.ok_tip"),
+        ),
+        (Some(name), _, Some(_)) => (
+            tr("index_ui.not_running").replace("{name}", name),
+            tr("index_ui.not_running_tip"),
+        ),
     }
 }
 
@@ -79,18 +86,18 @@ static INDEXING: AtomicBool = AtomicBool::new(false);
 pub fn full_index_button(ui: &mut egui::Ui, searcher: Option<&str>, tx: &Sender<Msg>) {
     let busy = INDEXING.load(Ordering::Acquire);
     let why_not = match searcher {
-        _ if !cfg!(windows) => Some("Only on Windows (NTFS)"),
-        Some("Everything") => Some("Everything is running and already covers every drive"),
-        _ if busy => Some("Indexing…"),
+        _ if !cfg!(windows) => Some(tr("index_ui.only_windows")),
+        Some("Everything") => Some(tr("index_ui.everything_covers")),
+        _ if busy => Some(tr("index_ui.busy")),
         _ => None,
     };
     let r = ui.add_enabled(
         why_not.is_none(),
-        egui::Button::new("Index all drives (administrator)"),
+        egui::Button::new(tr("index_ui.full_index")),
     );
     let r = match why_not {
         Some(why) => r.on_disabled_hover_text(why),
-        None => r.on_hover_text("Reads every NTFS drive once, after a Windows admin prompt"),
+        None => r.on_hover_text(tr("index_ui.full_index_tip")),
     };
     if r.clicked() {
         start_full_index(tx.clone(), ui.ctx().clone());
@@ -102,12 +109,14 @@ fn start_full_index(tx: Sender<Msg>, ctx: egui::Context) {
     if INDEXING.swap(true, Ordering::AcqRel) {
         return;
     }
+    // tr is per thread: read the texts here.
+    let (done, failed) = (tr("index_ui.all_indexed"), tr("index_ui.full_index_failed"));
     let spawned = std::thread::Builder::new()
         .name("keel-full-index".into())
         .spawn(move || {
             let msg = match keel_search::request_full_index() {
-                Ok(()) => Msg::Info("All drives indexed".into()),
-                Err(e) => Msg::Toast(format!("Index all drives: {e:#}")),
+                Ok(()) => Msg::Info(done.into()),
+                Err(e) => Msg::Toast(failed.replace("{error}", &format!("{e:#}"))),
             };
             INDEXING.store(false, Ordering::Release);
             crate::worker::send(&tx, &ctx, msg);
@@ -139,12 +148,12 @@ static SERVICE_BUSY: AtomicBool = AtomicBool::new(false);
 pub fn service_label(state: keel_search::ServiceState) -> &'static str {
     use keel_search::ServiceState as S;
     match state {
-        S::NotInstalled => "Not installed",
-        S::Stopped => "Installed (starts with Keel)",
-        S::Starting => "Starting…",
-        S::Running => "Running",
-        S::Stopping => "Stopping…",
-        S::Unknown => "Unknown",
+        S::NotInstalled => tr("index_ui.not_installed"),
+        S::Stopped => tr("index_ui.stopped"),
+        S::Starting => tr("index_ui.starting"),
+        S::Running => tr("index_ui.running"),
+        S::Stopping => tr("index_ui.stopping"),
+        S::Unknown => tr("index_ui.unknown"),
     }
 }
 
@@ -173,21 +182,15 @@ pub fn service_row(ui: &mut egui::Ui, tx: &Sender<Msg>) {
     let state = cached_service_state();
     let busy = SERVICE_BUSY.load(Ordering::Acquire);
     ui.horizontal(|ui| {
-        ui.label(service_label(state)).on_hover_text(
-            "A Windows service that reads the drives' file tables for you, so the full \
-             index needs no administrator prompt after it is installed",
-        );
+        ui.label(service_label(state))
+            .on_hover_text(tr("index_ui.service_tip"));
         let (text, install, tip) = if state == S::NotInstalled {
-            (
-                "Install…",
-                true,
-                "Install the Keel index service for your account (administrator prompt)",
-            )
+            (tr("index_ui.install"), true, tr("index_ui.install_tip"))
         } else {
             (
-                "Uninstall…",
+                tr("index_ui.uninstall"),
                 false,
-                "Stop and remove the Keel index service (administrator prompt)",
+                tr("index_ui.uninstall_tip"),
             )
         };
         let r = ui.add_enabled(!busy && state != S::Unknown, egui::Button::new(text));
@@ -205,13 +208,18 @@ fn start_service_change(install: bool, tx: Sender<Msg>, ctx: egui::Context) {
     if SERVICE_BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
+    // tr is per thread: read the texts here.
+    let done = match install {
+        true => tr("index_ui.service_installed"),
+        false => tr("index_ui.service_removed"),
+    };
+    let failed = tr("index_ui.service_failed");
     let spawned = std::thread::Builder::new()
         .name("keel-index-service".into())
         .spawn(move || {
-            let msg = match (keel_search::request_service_change(install), install) {
-                (Ok(()), true) => Msg::Info("Keel index service installed".into()),
-                (Ok(()), false) => Msg::Info("Keel index service removed".into()),
-                (Err(e), _) => Msg::Toast(format!("Index service: {e:#}")),
+            let msg = match keel_search::request_service_change(install) {
+                Ok(()) => Msg::Info(done.into()),
+                Err(e) => Msg::Toast(failed.replace("{error}", &format!("{e:#}"))),
             };
             SERVICE_BUSY.store(false, Ordering::Release);
             crate::worker::send(&tx, &ctx, msg);
@@ -336,6 +344,17 @@ mod tests {
         assert!(!frame(&mut s));
         s.jump.indexing = false;
         assert!(frame(&mut s));
+    }
+
+    #[test]
+    fn index_indicator_follows_the_language() {
+        crate::i18n::set("es");
+        let (text, tip) = indicator(Some("Everything"), SearchState::Ready, Some("x"));
+        assert_eq!(text, "Everything: no se está ejecutando");
+        assert_eq!(tip, "Haz clic para volver a comprobar");
+        assert_eq!(indicator(None, SearchState::Ready, None).0, "Búsqueda: …");
+        crate::i18n::set("en");
+        assert_eq!(indicator(None, SearchState::Ready, None).0, "Search: …");
     }
 
     #[cfg(windows)]

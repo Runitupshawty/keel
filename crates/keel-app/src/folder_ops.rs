@@ -4,6 +4,7 @@
 //! nothing to pick and goes straight to its preview.
 
 use crate::a11y::Named as _;
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::library::LibCmd;
 use egui::Key;
@@ -26,13 +27,13 @@ pub enum Kind {
 impl Kind {
     pub fn title(self) -> &'static str {
         match self {
-            Kind::Merge => "Merge into…",
-            Kind::Flatten => "Flatten…",
-            Kind::Organize => "Organize by…",
-            Kind::Attributes => "Attributes…",
-            Kind::Link => "Create link…",
-            Kind::RemoveEmpty => "Remove empty folders…",
-            Kind::FolderDates => FOLDER_DATES,
+            Kind::Merge => tr("folder_ops.title_merge"),
+            Kind::Flatten => tr("folder_ops.title_flatten"),
+            Kind::Organize => tr("folder_ops.title_organize"),
+            Kind::Attributes => tr("folder_ops.title_attributes"),
+            Kind::Link => tr("folder_ops.title_link"),
+            Kind::RemoveEmpty => tr("folder_ops.title_remove_empty"),
+            Kind::FolderDates => tr("folder_ops.title_folder_dates"),
         }
     }
 
@@ -42,7 +43,8 @@ impl Kind {
     }
 }
 
-/// The menu and palette entry of Set folder dates.
+/// The palette entry of Set folder dates (English; `folder_ops.title_folder_dates` is the
+/// dialog's).
 pub const FOLDER_DATES: &str = "Set folder dates to the newest change below…";
 
 pub struct FolderDialog {
@@ -77,24 +79,18 @@ impl FolderDialog {
         let folders = dirs.iter().all(|d| *d);
         match kind {
             Kind::Merge if targets.len() < 2 || !folders => {
-                return Err("Select two or more folders to merge".into())
+                return Err(tr("folder_ops.err_merge").into())
             }
             Kind::Flatten | Kind::Organize | Kind::RemoveEmpty | Kind::FolderDates
                 if targets.len() != 1 || !folders =>
             {
-                return Err(format!(
-                    "{} works on one folder",
-                    kind.title().trim_end_matches('…')
-                ))
+                return Err(tr("folder_ops.err_one_folder")
+                    .replace("{op}", kind.title().trim_end_matches('…')))
             }
-            Kind::FolderDates if !locals => {
-                return Err("Folder dates are set on this computer's folders only".into())
-            }
-            Kind::Link if targets.len() != 1 => {
-                return Err("Select one file or folder to link to".into())
-            }
+            Kind::FolderDates if !locals => return Err(tr("folder_ops.err_dates_local").into()),
+            Kind::Link if targets.len() != 1 => return Err(tr("folder_ops.err_link_one").into()),
             Kind::Attributes | Kind::Link if !locals => {
-                return Err("Attributes and links are set on this computer's files only".into())
+                return Err(tr("folder_ops.err_local").into())
             }
             _ => {}
         }
@@ -161,7 +157,7 @@ impl FolderDialog {
                 if let Some(why) = crate::dialogs::invalid_name(name) {
                     return Err(why);
                 }
-                let dir = one().parent().ok_or("no folder to put the link in")?;
+                let dir = one().parent().ok_or(tr("folder_ops.err_no_folder"))?;
                 Op::Link {
                     target: one(),
                     link: dir.join(name),
@@ -181,7 +177,7 @@ impl FolderDialog {
                 u32::from_str_radix(m, 8)
                     .ok()
                     .filter(|m| *m <= 0o777)
-                    .ok_or_else(|| format!("{m} is not a mode like 755"))?,
+                    .ok_or_else(|| tr("folder_ops.err_mode").replace("{mode}", m))?,
             ),
         };
         let a = Attributes {
@@ -190,7 +186,7 @@ impl FolderDialog {
             mode: mode.filter(|m| Some(*m) != self.initial.mode),
         };
         if a.is_empty() {
-            return Err("Nothing changed".into());
+            return Err(tr("folder_ops.nothing_changed").into());
         }
         Ok(a)
     }
@@ -244,12 +240,12 @@ fn tri(ui: &mut egui::Ui, value: &mut Option<bool>, label: &str) {
 }
 
 fn conflict_choice(ui: &mut egui::Ui, c: &mut OnConflict) {
-    ui.label("When a name is taken:");
+    ui.label(tr("folder_ops.conflict"));
     ui.horizontal(|ui| {
         for (text, rule) in [
-            ("Skip", OnConflict::Skip),
-            ("Keep both", OnConflict::RenameNew),
-            ("Overwrite", OnConflict::Overwrite),
+            (tr("folder_ops.skip"), OnConflict::Skip),
+            (tr("folder_ops.keep_both"), OnConflict::RenameNew),
+            (tr("folder_ops.overwrite"), OnConflict::Overwrite),
         ] {
             ui.radio_value(c, rule, text);
         }
@@ -263,18 +259,15 @@ pub fn ui(ui: &mut egui::Ui, d: &mut FolderDialog, cancel: &mut bool) -> Option<
     let one = d.targets[0].display();
     match d.kind {
         Kind::Merge => {
-            ui.label("Move everything in the selected folders into:");
+            ui.label(tr("folder_ops.merge_into"));
             for (i, t) in d.targets.iter().enumerate() {
                 ui.radio_value(&mut d.into, i, t.name());
             }
-            ui.weak("The other folders are removed once they are empty.");
+            ui.weak(tr("folder_ops.merge_hint"));
             conflict_choice(ui, &mut d.conflict);
         }
         Kind::Flatten => {
-            ui.label(format!(
-                "Move every file in the subfolders of {one} up into it, then remove the \
-                 subfolders left empty. The preview counts them."
-            ));
+            ui.label(tr("folder_ops.flatten_text").replace("{folder}", &one));
             conflict_choice(ui, &mut d.conflict);
         }
         Kind::RemoveEmpty => {
@@ -283,79 +276,82 @@ pub fn ui(ui: &mut egui::Ui, d: &mut FolderDialog, cancel: &mut bool) -> Option<
                 .first()
                 .is_some_and(|t| t.to_local_path().is_some());
             ui.label(if local {
-                format!(
-                    "Move every empty folder below {one} to the {}: folders holding no files                      and no links, at any depth. The preview lists them.",
-                    keel_vfs::trashbin::label()
-                )
+                tr("folder_ops.remove_empty_local")
+                    .replace("{folder}", &one)
+                    .replace("{trash}", keel_vfs::trashbin::label())
             } else {
-                format!(
-                    "Remove every empty folder below {one}: folders holding no files and no                      links, at any depth. Where there is no trash (SFTP, FTP, S3, WebDAV) they                      are deleted for good. The preview lists them and says so."
-                )
+                tr("folder_ops.remove_empty_remote").replace("{folder}", &one)
             });
         }
         Kind::Organize => {
-            ui.label(format!("Move the files in {one} into subfolders by:"));
+            ui.label(tr("folder_ops.organize_text").replace("{folder}", &one));
             ui.horizontal(|ui| {
-                ui.radio_value(&mut d.by, OrganizeBy::Type, "Type")
-                    .on_hover_text("Images, Videos, Audio, Documents, Archives, Other");
-                ui.radio_value(&mut d.by, OrganizeBy::Year, "Year");
-                ui.radio_value(&mut d.by, OrganizeBy::Month, "Year and month");
+                ui.radio_value(&mut d.by, OrganizeBy::Type, tr("folder_ops.by_type"))
+                    .on_hover_text(tr("folder_ops.by_type_tip"));
+                ui.radio_value(&mut d.by, OrganizeBy::Year, tr("folder_ops.by_year"));
+                ui.radio_value(&mut d.by, OrganizeBy::Month, tr("folder_ops.by_month"));
             });
             conflict_choice(ui, &mut d.conflict);
         }
         Kind::Attributes => {
             ui.label(match d.targets.len() {
-                1 => format!("For {one}"),
-                n => format!("For {n} items"),
+                1 => tr("folder_ops.for_one").replace("{item}", &one),
+                n => tr("folder_ops.for_n").replace("{n}", &n.to_string()),
             });
             if cfg!(any(windows, target_os = "macos")) {
-                tri(ui, &mut d.attrs.hidden, "Hidden");
+                tri(ui, &mut d.attrs.hidden, tr("folder_ops.hidden"));
             }
-            tri(ui, &mut d.attrs.readonly, "Read-only");
+            tri(ui, &mut d.attrs.readonly, tr("folder_ops.readonly"));
             if cfg!(unix) {
                 ui.horizontal(|ui| {
-                    ui.label("Mode (octal)");
+                    ui.label(tr("folder_ops.mode"));
                     let r = ui.add(egui::TextEdit::singleline(&mut d.mode).desired_width(60.0));
-                    r.named("Mode (octal)");
+                    r.named(tr("folder_ops.mode"));
                 });
             }
         }
         Kind::Link => {
-            ui.label(format!("A link to {one}, in the same folder"));
+            ui.label(tr("folder_ops.link_text").replace("{target}", &one));
             ui.horizontal(|ui| {
-                ui.radio_value(&mut d.link_kind, LinkKind::Symlink, "Symbolic link");
+                ui.radio_value(
+                    &mut d.link_kind,
+                    LinkKind::Symlink,
+                    tr("folder_ops.symlink"),
+                );
                 if cfg!(windows) && d.target_is_dir {
-                    ui.radio_value(&mut d.link_kind, LinkKind::Junction, "Junction");
+                    ui.radio_value(
+                        &mut d.link_kind,
+                        LinkKind::Junction,
+                        tr("folder_ops.junction"),
+                    );
                 }
                 if !d.target_is_dir {
-                    ui.radio_value(&mut d.link_kind, LinkKind::Hardlink, "Hard link");
+                    ui.radio_value(
+                        &mut d.link_kind,
+                        LinkKind::Hardlink,
+                        tr("folder_ops.hardlink"),
+                    );
                 }
             });
             if d.link_kind == LinkKind::Symlink && !d.symlinks_ok {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "Windows makes symbolic links only with Developer Mode on (Settings → \
-                     System → For developers) or for an elevated program; Keel never elevates.",
-                );
+                ui.colored_label(ui.visuals().warn_fg_color, tr("folder_ops.symlink_warning"));
                 let (text, kind) = match d.target_is_dir {
-                    true => ("Make a junction instead", LinkKind::Junction),
-                    false => ("Make a hard link instead", LinkKind::Hardlink),
+                    true => (tr("folder_ops.junction_instead"), LinkKind::Junction),
+                    false => (tr("folder_ops.hardlink_instead"), LinkKind::Hardlink),
                 };
                 if ui.button(text).clicked() {
                     d.link_kind = kind;
                 }
             }
             ui.horizontal(|ui| {
-                ui.label("Name");
+                ui.label(tr("folder_ops.name"));
                 let r = ui.add(egui::TextEdit::singleline(&mut d.link_name).desired_width(240.0));
-                r.named("Link name");
+                r.named(tr("folder_ops.link_name"));
             });
         }
         // Not shown: it previews at once (`Kind::asks`).
         Kind::FolderDates => {
-            ui.label(format!(
-                "Set each folder in {one} to the date of the newest file below it"
-            ));
+            ui.label(tr("folder_ops.dates_text").replace("{folder}", &one));
         }
     }
     if let Some(e) = &d.error {
@@ -364,7 +360,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut FolderDialog, cancel: &mut bool) -> Option<
     ui.add_space(8.0);
     let mut out = None;
     ui.horizontal(|ui| {
-        let go = ui.button("Preview");
+        let go = ui.button(tr("folder_ops.preview"));
         crate::a11y::first_focus(&go);
         let enter = !std::mem::take(&mut d.fresh) && ui.input(|i| i.key_pressed(Key::Enter));
         if go.clicked() || enter {
@@ -373,7 +369,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut FolderDialog, cancel: &mut bool) -> Option<
                 Err(e) => d.error = Some(e),
             }
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("folder_ops.cancel")).clicked();
     });
     out
 }
@@ -449,6 +445,19 @@ mod tests {
         assert!(FolderDialog::new(Kind::FolderDates, vec![v("/d/f.txt")], &[false]).is_err());
         let remote = VPath::parse("sftp://h/x").unwrap();
         assert!(FolderDialog::new(Kind::FolderDates, vec![remote], &[true]).is_err());
+    }
+
+    #[test]
+    fn folder_dialog_titles_follow_the_language() {
+        crate::i18n::set("es");
+        assert_eq!(Kind::Merge.title(), "Combinar en…");
+        let err = FolderDialog::new(Kind::Flatten, vec![v("/d/a"), v("/d/b")], &[true, true]);
+        assert_eq!(
+            err.err().as_deref(),
+            Some("Aplanar funciona sobre una sola carpeta")
+        );
+        crate::i18n::set("en");
+        assert_eq!(Kind::Merge.title(), "Merge into…");
     }
 
     #[test]
