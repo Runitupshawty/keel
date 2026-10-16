@@ -65,6 +65,16 @@ fn partial_of(out: &Path) -> Result<PathBuf, String> {
     Ok(out.with_file_name(format!(".keel-partial-{}", name.to_string_lossy())))
 }
 
+/// `stem` cut on a char boundary to at most 217 bytes, so `.keel-partial-` (14) + it + the
+/// longest part suffix ` - pages 65535-65535.pdf` (24) fits a 255-byte file name.
+pub fn part_stem(stem: &str) -> String {
+    let mut end = stem.len().min(255 - 14 - 24);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    stem[..end].to_owned()
+}
+
 /// Saves `doc` as `out`, never replacing a file there.
 fn save(doc: &PdfDocument, out: &Path) -> Result<(), String> {
     // shortcut: check-then-rename, so a file created at `out` in between is replaced;
@@ -296,9 +306,11 @@ pub fn split_pdf(
         Some(spec) => parse_ranges(spec, pages)?,
         None => (1..=pages).map(|page| page..=page).collect(),
     };
-    let stem = input
-        .file_stem()
-        .map_or("document".into(), |stem| stem.to_string_lossy());
+    let stem = part_stem(
+        &input
+            .file_stem()
+            .map_or("document".into(), |stem| stem.to_string_lossy()),
+    );
     let outs: Vec<PathBuf> = ranges
         .iter()
         .map(|range| {
@@ -370,7 +382,7 @@ pub fn parse_ranges(spec: &str, pages: u32) -> Result<Vec<RangeInclusive<u32>>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{check_total, merge_pdfs, parse_ranges};
+    use super::{check_total, merge_pdfs, parse_ranges, part_stem};
     use std::path::{Path, PathBuf};
 
     /// pdfium bound from target/deps, or false (the test is skipped).
@@ -386,6 +398,18 @@ mod tests {
 
     fn sample() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdf")
+    }
+
+    #[test]
+    fn long_stems_are_cut_to_fit_part_names() {
+        for stem in ["a".repeat(300), "\u{e9}".repeat(150), "a\u{e9}".repeat(100)] {
+            let cut = part_stem(&stem);
+            assert!(cut.len() <= 217 && cut.len() >= 216, "{}", cut.len());
+            assert!(stem.starts_with(&cut));
+        }
+        assert_eq!(part_stem("report"), "report");
+        let fits = "a".repeat(217);
+        assert_eq!(part_stem(&fits), fits);
     }
 
     #[test]

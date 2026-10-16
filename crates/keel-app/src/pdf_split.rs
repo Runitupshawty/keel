@@ -97,9 +97,11 @@ pub fn run(
         src.display()
     );
     let dir = src.parent().context("The PDF has no folder")?;
-    let stem = src
-        .file_stem()
-        .map_or("document".into(), |s| s.to_string_lossy());
+    // Cut like split_pdf cuts the part names, so the folder fits and clean_up knows them.
+    let stem = keel_preview::part_stem(
+        &src.file_stem()
+            .map_or("document".into(), |s| s.to_string_lossy()),
+    );
     let folder = reserve(dir, &stem)
         .with_context(|| format!("Could not create a folder in {}", dir.display()))?;
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
@@ -226,6 +228,24 @@ mod tests {
         // A bad range fails and leaves no folder.
         assert!(run(&pdf, Some("0"), &quiet, &AtomicBool::new(false)).is_err());
         assert_eq!(names(dir.path()), ["x pages", "x.pdf"]);
+    }
+
+    #[test]
+    fn a_pdf_with_a_very_long_name_splits() {
+        if !pdfium() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join(format!("{}.pdf", "x".repeat(240)));
+        std::fs::copy(sample(), &pdf).unwrap();
+        let (folder, count) = run(&pdf, None, &quiet, &AtomicBool::new(false)).unwrap();
+        assert_eq!(count, pages(&pdf).unwrap() as usize);
+        for name in names(&folder) {
+            assert!(name.len() + 14 <= 255, "{name}");
+        }
+        // clean_up (what a failed split runs) knows the cut-stem parts.
+        clean_up(&folder, &keel_preview::part_stem(&"x".repeat(240)));
+        assert!(!folder.exists(), "{:?}", names(&folder));
     }
 
     #[test]
