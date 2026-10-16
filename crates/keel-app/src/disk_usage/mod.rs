@@ -31,7 +31,7 @@ pub use model::{Column, FileType, Model};
 pub use settings_page::settings_page;
 
 use crate::i18n::tr;
-use keel_vfs::du::{self, NodeId, Root, ScanHandle, ScanOptions, Tree};
+use keel_vfs::du::{self, NodeId, NodeKind, Root, ScanHandle, ScanOptions, Tree};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -392,6 +392,8 @@ struct Scanning {
     roots: Vec<Root>,
     handle: ScanHandle,
     rx: Receiver<anyhow::Result<Scanned>>,
+    /// Refresh selected: the refreshed item's path (the shown tree stays until it is done).
+    refresh: Option<PathBuf>,
 }
 
 /// A finished scan and the OS's descriptions of its extensions.
@@ -509,7 +511,57 @@ impl DiskUsage {
             });
             let _ = tx.send(result);
         });
-        self.scan = Some(Scanning { roots, handle, rx });
+        self.scan = Some(Scanning {
+            roots,
+            handle,
+            rx,
+            refresh: None,
+        });
+    }
+
+    /// The item Refresh selected rescans: the cursor (or the first selected row), never
+    /// free or unknown space. None while a scan or refresh runs.
+    pub fn refresh_target(&self) -> Option<NodeId> {
+        if self.scan.is_some() {
+            return None;
+        }
+        let m = self.model.as_ref()?;
+        let id = m.cursor.or_else(|| m.selected.first().copied())?;
+        let n = m.tree.get(id)?;
+        (n.kind != NodeKind::Dead && !n.is_pseudo()).then_some(id)
+    }
+
+    /// WinDirStat's Refresh selected: rescans only the selected item on a worker and
+    /// splices it into the shown scan (the top item rescans everything).
+    pub fn refresh_selected(&mut self) {
+        let Some(id) = self.refresh_target() else {
+            return;
+        };
+        let Some(model) = &self.model else { return };
+        if id == du::TOP {
+            return self.rescan();
+        }
+        let Some(path) = model.tree.path(id) else {
+            return;
+        };
+        self.error = None;
+        let mut tree = (*model.tree).clone();
+        let handle = ScanHandle::new();
+        let (tx, rx) = channel();
+        let h = handle.clone();
+        crate::worker::spawn("keel-du-refresh", move || {
+            let result = tree.refresh(id, &h).map(|()| {
+                let descriptions = os::descriptions(tree.exts().iter().map(|e| &**e));
+                Scanned { tree, descriptions }
+            });
+            let _ = tx.send(result);
+        });
+        self.scan = Some(Scanning {
+            roots: self.roots.clone(),
+            handle,
+            rx,
+            refresh: Some(path),
+        });
     }
 
     pub fn rescan(&mut self) {
@@ -575,19 +627,25 @@ impl DiskUsage {
             self.error = None;
         }
         self.bad_filters = bad;
-        if let Some(s) = &self.scan {
-            match s.rx.try_recv() {
-                Ok(result) => {
-                    let roots = self.scan.take().map(|s| s.roots).unwrap_or_default();
-                    match result {
-                        Ok(scanned) => self.show(scanned, roots, settings),
-                        Err(e) => self.error = Some(format!("{e:#}")),
-                    }
+        if let Some(s) = self.scan.take() {
+            match (s.rx.try_recv(), s.refresh) {
+                (Err(TryRecvError::Empty), refresh) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    self.scan = Some(Scanning { refresh, ..s });
                 }
-                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
-                Err(TryRecvError::Disconnected) => {
-                    self.scan = None;
+                (Err(TryRecvError::Disconnected), _) => {
                     self.error = Some(tr("disk_usage.scan_stopped").into());
+                }
+                (Ok(Ok(scanned)), None) => self.show(scanned, s.roots, settings),
+                (Ok(Err(e)), None) => self.error = Some(format!("{e:#}")),
+                // A cancelled refresh found only part of the item: the shown scan stays.
+                (Ok(_), Some(_)) if s.handle.is_cancelled() => {
+                    self.error = Some(tr("disk_usage.refresh_stopped").into());
+                }
+                (Ok(Ok(scanned)), Some(path)) => self.show_refreshed(scanned, &path, settings),
+                (Ok(Err(e)), Some(_)) => {
+                    self.error =
+                        Some(tr("disk_usage.refresh_failed").replace("{error}", &format!("{e:#}")));
                 }
             }
         }
@@ -645,6 +703,24 @@ impl DiskUsage {
         self.message = None;
         self.generation += 1;
         self.meta_asked.clear();
+    }
+
+    /// Shows a refreshed tree with the old one's open folders and sort, the cursor back on
+    /// the refreshed item (or the nearest folder above it that is still there).
+    fn show_refreshed(&mut self, scanned: Scanned, path: &Path, settings: &DuSettings) {
+        // Refresh keeps ids (removed items turn Dead), so the open folders carry over.
+        let old = (self.model.take()).map(|m| (m.expanded, m.sort));
+        self.show(scanned, self.roots.clone(), settings);
+        let Some(model) = &mut self.model else { return };
+        if let Some((expanded, sort)) = old {
+            model.expanded = expanded;
+            model.sort = sort;
+        }
+        match path.ancestors().find_map(|p| model.tree.find(p)) {
+            Some(id) => model.reveal(id),
+            None => model.rebuild(),
+        }
+        self.scroll_tree = true;
     }
 
     /// The file types list (built again when the grouping or the size kind changes).

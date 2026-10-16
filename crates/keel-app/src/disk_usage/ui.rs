@@ -127,6 +127,9 @@ pub fn window(
             ctx.copy_text(path.display().to_string());
         }
     }
+    if keys && !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+        du.refresh_selected();
+    }
     if std::mem::take(&mut du.raise) {
         ctx.move_to_top(egui::LayerId::new(
             egui::Order::Middle,
@@ -309,6 +312,16 @@ fn toolbar(
             .clicked()
         {
             du.rescan();
+        }
+        if ui
+            .add_enabled(
+                du.refresh_target().is_some(),
+                egui::Button::new(tr("disk_usage.refresh_selected")),
+            )
+            .on_hover_text(tr("disk_usage.refresh_selected_tip"))
+            .clicked()
+        {
+            du.refresh_selected();
         }
         ui.separator();
         let mut physical = settings.physical;
@@ -702,6 +715,7 @@ enum TreeEvent {
         range: bool,
     },
     Toggle(NodeId),
+    Refresh(NodeId),
     Sort(Column),
     Column(Column),
 }
@@ -738,6 +752,7 @@ fn tree_area(
         }
     }
     let scroll = std::mem::take(&mut du.scroll_tree);
+    let can_refresh = du.scanning().is_none();
     let ranks = du.ranks();
     let palette = &du.palette;
     let Some(model) = &du.model else { return };
@@ -1002,7 +1017,7 @@ fn tree_area(
                 let r = r.on_hover_ui(|ui| {
                     ui.label(row_hover(model, id));
                 });
-                row_menu(&r, model, id, ext, out, &mut events);
+                row_menu(&r, model, id, ext, can_refresh, out, &mut events);
             });
         });
     if let Some(f) = first_row {
@@ -1022,6 +1037,12 @@ fn tree_area(
                         m.toggle(id);
                     }
                 }
+            }
+            TreeEvent::Refresh(id) => {
+                if let Some(m) = &mut du.model {
+                    m.cursor = Some(id);
+                }
+                du.refresh_selected();
             }
             TreeEvent::Click { id, toggle, range } => {
                 du.keys = true;
@@ -1093,6 +1114,7 @@ fn row_menu(
     model: &Model,
     id: NodeId,
     ext: Option<&str>,
+    can_refresh: bool,
     out: &mut Vec<Action>,
     events: &mut Vec<TreeEvent>,
 ) {
@@ -1132,6 +1154,17 @@ fn row_menu(
                 events.push(TreeEvent::Toggle(id));
                 ui.close_menu();
             }
+        }
+        if ui
+            .add_enabled(
+                can_refresh,
+                egui::Button::new(tr("disk_usage.refresh_selected")),
+            )
+            .on_hover_text(tr("disk_usage.refresh_selected_tip"))
+            .clicked()
+        {
+            events.push(TreeEvent::Refresh(id));
+            ui.close_menu();
         }
         if let Some(ext) = ext.filter(|e| !e.is_empty()) {
             if ui
