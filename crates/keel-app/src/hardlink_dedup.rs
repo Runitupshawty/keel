@@ -11,6 +11,7 @@
 //! are left alone. Undo (Ctrl+Z, the toast) gives each path its own copy again with its old
 //! modified time.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::library::DupGroup;
 use crate::system_cleanup::SysCmd;
@@ -64,6 +65,20 @@ impl Skip {
             Skip::Streams => "has alternate data streams",
         }
     }
+
+    /// [`Skip::text`] in the interface language, for the preview (UI thread); job errors
+    /// keep the English `text`.
+    pub fn label(self) -> &'static str {
+        tr(match self {
+            Skip::NotLocal => "hardlink_dedup.skip_not_local",
+            Skip::Offline => "hardlink_dedup.skip_offline",
+            Skip::OtherVolume => "hardlink_dedup.skip_other_volume",
+            Skip::AlreadyLinked => "hardlink_dedup.skip_already_linked",
+            Skip::Changed => "hardlink_dedup.skip_changed",
+            Skip::Permissions => "hardlink_dedup.skip_permissions",
+            Skip::Streams => "hardlink_dedup.skip_streams",
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,18 +96,19 @@ impl DedupPlan {
     /// "5 duplicates (1.2 GB) become hard links; 2 left alone (on another volume)".
     pub fn summary(&self) -> String {
         let n = match self.pairs.len() {
-            1 => "1 duplicate".to_owned(),
-            n => format!("{n} duplicates"),
+            1 => tr("hardlink_dedup.dup_one").to_owned(),
+            n => tr("hardlink_dedup.dup_n").replace("{n}", &n.to_string()),
         };
-        let mut text = format!(
-            "{n} ({}) become hard links to the copy kept",
-            format_size(self.bytes(), DECIMAL)
-        );
+        let mut text = tr("hardlink_dedup.summary")
+            .replace("{dups}", &n)
+            .replace("{size}", &format_size(self.bytes(), DECIMAL));
         if !self.skipped.is_empty() {
-            let mut why: Vec<&str> = self.skipped.iter().map(|(_, s)| s.text()).collect();
+            let mut why: Vec<&str> = self.skipped.iter().map(|(_, s)| s.label()).collect();
             why.sort_unstable();
             why.dedup();
-            text += &format!("; {} left alone ({})", self.skipped.len(), why.join(", "));
+            text += &tr("hardlink_dedup.left_alone")
+                .replace("{n}", &self.skipped.len().to_string())
+                .replace("{why}", &why.join(", "));
         }
         text
     }
@@ -658,20 +674,16 @@ pub struct Preview {
 /// 200), the copies left alone, and the button.
 pub fn ui(ui: &mut egui::Ui, d: &mut Preview, cancel: &mut bool) -> Option<Action> {
     let mut out = None;
-    ui.strong("Replace duplicates with hard links");
+    ui.strong(tr("hardlink_dedup.heading"));
     if d.plan.pairs.is_empty() {
         ui.label(if d.plan.skipped.is_empty() {
-            "No duplicates to replace.".to_owned()
+            tr("hardlink_dedup.none").to_owned()
         } else {
-            format!("Nothing to replace: {}", d.plan.summary())
+            tr("hardlink_dedup.nothing").replace("{summary}", &d.plan.summary())
         });
     } else {
         ui.label(d.plan.summary());
-        ui.weak(
-            "Each pair is compared byte by byte right before it is linked. Linked files \
-             share their bytes: a change to one shows in all of them. Undo gives each its \
-             own copy again.",
-        );
+        ui.weak(tr("hardlink_dedup.explain"));
     }
     egui::ScrollArea::vertical()
         .max_height(220.0)
@@ -686,12 +698,15 @@ pub fn ui(ui: &mut egui::Ui, d: &mut Preview, cancel: &mut bool) -> Option<Actio
                 );
             }
             if d.plan.pairs.len() > 200 {
-                ui.weak(format!("and {} more", d.plan.pairs.len() - 200));
+                ui.weak(
+                    tr("hardlink_dedup.more")
+                        .replace("{n}", &(d.plan.pairs.len() - 200).to_string()),
+                );
             }
             for (path, why) in d.plan.skipped.iter().take(50) {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("{} ({})", path.display(), why.text())).weak(),
+                        egui::RichText::new(format!("{} ({})", path.display(), why.label())).weak(),
                     )
                     .truncate(),
                 );
@@ -702,8 +717,8 @@ pub fn ui(ui: &mut egui::Ui, d: &mut Preview, cancel: &mut bool) -> Option<Actio
         let n = d.plan.pairs.len();
         if n > 0 {
             let label = match n {
-                1 => "Replace 1 file".to_owned(),
-                n => format!("Replace {n} files"),
+                1 => tr("hardlink_dedup.replace_one").to_owned(),
+                n => tr("hardlink_dedup.replace_n").replace("{n}", &n.to_string()),
             };
             let b = ui.button(label);
             crate::a11y::first_focus(&b);
@@ -711,7 +726,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut Preview, cancel: &mut bool) -> Option<Actio
                 out = Some(Action::System(SysCmd::DedupRun(Box::new(d.plan.clone()))));
             }
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("hardlink_dedup.cancel")).clicked();
     });
     out
 }
@@ -791,6 +806,47 @@ mod tests {
         assert!(s.contains("4 left alone"), "{s}");
         assert!(same_volume(&a, &b));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn hardlink_dedup_dialog_in_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let plan = DedupPlan {
+                pairs: vec![Pair {
+                    keep: PathBuf::from("/k/a"),
+                    dup: PathBuf::from("/k/b"),
+                    size: 4,
+                }],
+                skipped: vec![(VPath::local("/k/c"), Skip::Offline)],
+            };
+            let h = egui_kittest::Harness::new_ui_state(
+                |u, d: &mut Preview| {
+                    ui(u, d, &mut false);
+                },
+                Preview { plan },
+            );
+            let summary = h.state().plan.summary();
+            (
+                h.query_by_label("Reemplazar duplicados por enlaces duros")
+                    .is_some(),
+                h.query_by_label("Reemplazar 1 archivo").is_some(),
+                h.query_by_label("Replace duplicates with hard links")
+                    .is_some(),
+                h.query_by_label("Replace 1 file").is_some(),
+                summary,
+            )
+        };
+        let (es_heading, es_button, en_heading, en_button, es_summary) = shows("es");
+        assert!(es_heading && es_button && !en_heading && !en_button);
+        assert!(es_summary.contains("1 duplicado") && es_summary.contains("sin conexión"));
+        let (es_heading, es_button, en_heading, en_button, en_summary) = shows("en");
+        assert!(!es_heading && !es_button && en_heading && en_button);
+        assert!(
+            en_summary.contains("1 left alone (offline)"),
+            "{en_summary}"
+        );
     }
 
     #[test]
