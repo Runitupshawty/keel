@@ -172,6 +172,8 @@ pub struct Node {
     pub(crate) sync: Mutex<crate::sync::SyncState>,
     /// Wakes the sync loop (a device connected, or sync was turned on).
     pub(crate) sync_wake: Arc<tokio::sync::Notify>,
+    /// Network indexes: the devices this one answers searches from.
+    pub(crate) search: Mutex<std::collections::HashSet<PeerId>>,
 }
 
 pub(crate) fn now() -> i64 {
@@ -239,6 +241,7 @@ impl Node {
             drops: Arc::default(),
             sync: Mutex::default(),
             sync_wake: Arc::default(),
+            search: Mutex::default(),
         });
         crate::spacedrop::register_node(&node);
         let (handler, id) = (node.handler.clone(), node.id());
@@ -380,6 +383,7 @@ impl Node {
         state.dialing.remove(peer);
         drop(state);
         self.sync.lock().forget(peer);
+        self.search.lock().remove(peer);
         self.forget_drops(peer);
         self.emit(NetEvent::PeerOffline(*peer));
         self.emit(NetEvent::GrantChanged);

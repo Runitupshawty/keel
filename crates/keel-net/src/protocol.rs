@@ -25,6 +25,7 @@ fn idempotent(req: &Request) -> bool {
             | Request::Grants
             | Request::DropStatus { .. }
             | Request::SyncPull { .. }
+            | Request::Search { .. }
     )
 }
 
@@ -50,7 +51,7 @@ async fn upload_response(
     }
 }
 
-fn permitted(grants: &[Grant], peer: PeerId, req: &Request) -> bool {
+pub(crate) fn permitted(grants: &[Grant], peer: PeerId, req: &Request) -> bool {
     let check = |source: &str, path: &str, write: bool| {
         grants.iter().any(|g| {
             g.peer == peer
@@ -75,7 +76,9 @@ fn permitted(grants: &[Grant], peer: PeerId, req: &Request) -> bool {
         | Request::DropStatus { .. }
         | Request::DropCancel { .. }
         // Answered only for devices this one syncs with (`Node::answer`).
-        | Request::SyncPull { .. } => true,
+        | Request::SyncPull { .. }
+        // Answered only for devices search is on with; hits are checked one by one.
+        | Request::Search { .. } => true,
         Request::List { source, path, .. }
         | Request::Stat { source, path }
         | Request::Read { source, path, .. } => check(source, path, false),
@@ -230,6 +233,7 @@ impl Node {
                     styles,
                     collections,
                 } => self.serve_sync(peer, since, styles, collections).await?,
+                Request::Search { text, max } => self.serve_search(&ctx, text, max).await?,
                 Request::Write {
                     source,
                     path,
@@ -467,6 +471,31 @@ mod tests {
         .unwrap();
         assert_eq!(result, Response::Denied("scope".into()));
         sender.await.unwrap();
+    }
+    /// A request this Keel cannot read (as an older Keel sees `Search`) gets its
+    /// stream reset at once: the asker fails fast instead of waiting out its timeout.
+    #[tokio::test]
+    async fn an_unknown_request_is_reset_not_left_hanging() {
+        #[derive(serde::Serialize)]
+        enum Newer {
+            Teleport { to: String },
+        }
+        let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+        let a = crate::tests::open(&dirs[0], Default::default()).await;
+        let b = crate::tests::open(&dirs[1], Default::default()).await;
+        let (aid, _) = crate::tests::pair(&a, &b).await;
+        let (_conn, mut send, mut recv) = b.open_stream(&aid).await.unwrap();
+        wire::send(&mut send, &Newer::Teleport { to: "x".into() })
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let answer =
+            tokio::time::timeout(Duration::from_secs(5), wire::recv::<Response>(&mut recv))
+                .await
+                .expect("answered before the timeout");
+        assert!(answer.is_err());
+        a.close().await;
+        b.close().await;
     }
     #[test]
     fn mutations_must_stay_strictly_inside_the_subtree() {

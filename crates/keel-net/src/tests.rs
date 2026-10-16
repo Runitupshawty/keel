@@ -111,6 +111,30 @@ impl Handler for Files {
             total: 100,
         })
     }
+    fn search(&self, _: &RequestCtx, text: &str, max: usize) -> Result<Vec<SearchHit>> {
+        let hit = |source: &str, path: String| SearchHit {
+            source: source.into(),
+            entry: EntryInfo {
+                name: path.rsplit('/').next().unwrap().into(),
+                is_dir: false,
+                size: 1,
+                modified: None,
+                content_id: None,
+            },
+            path,
+        };
+        if text == "many" {
+            return Ok((0..max)
+                .map(|i| hit("docs", format!("shared/m{i}")))
+                .collect());
+        }
+        // One hit inside the grant (docs/shared), one outside it, one in another source.
+        Ok(vec![
+            hit("docs", format!("shared/{text}")),
+            hit("docs", format!("other/{text}")),
+            hit("private", format!("shared/{text}")),
+        ])
+    }
 }
 
 fn whole(size: u64) -> WriteAt {
@@ -132,14 +156,14 @@ pub(super) async fn open(dir: &tempfile::TempDir, secrets: Arc<MemoryStore>) -> 
     .await
     .unwrap()
 }
-async fn pair(a: &Node, b: &Node) -> (PeerId, PeerId) {
+pub(super) async fn pair(a: &Node, b: &Node) -> (PeerId, PeerId) {
     let code = a.pair_code().await.unwrap();
     let ticket = code.ticket().parse().unwrap();
     let peer = b.pair_with(&ticket).await.unwrap();
     assert_eq!(peer.id, PeerId(a.id()));
     (PeerId(a.id()), PeerId(b.id()))
 }
-fn allow(node: &Node, peer: PeerId, access: Access) {
+pub(super) fn allow(node: &Node, peer: PeerId, access: Access) {
     node.grant(Grant {
         peer,
         source: "docs".into(),

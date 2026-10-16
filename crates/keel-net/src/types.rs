@@ -204,6 +204,13 @@ pub trait Handler: Send + Sync {
         let _ = (peer, page);
         anyhow::bail!("this device does not sync a library")
     }
+    /// Network indexes: up to `max` files matching `text` that `ctx`'s device may see.
+    /// Blocking. Return only hits inside sources this device serves to `ctx` (the node
+    /// drops every hit outside `ctx`'s grants again). The default searches nothing.
+    fn search(&self, ctx: &RequestCtx, text: &str, max: usize) -> Result<Vec<SearchHit>> {
+        let _ = (ctx, text, max);
+        anyhow::bail!("this device does not search its files for other devices")
+    }
     /// The op log hook: what the node handled itself for `ctx`'s device (`drop-offer`,
     /// `drop-received`, `drop-cancel`), with whether it went through.
     fn log(&self, ctx: &RequestCtx, op: &str, payload: serde_json::Value, ok: bool) {
@@ -229,6 +236,20 @@ pub struct EntryInfo {
 }
 /// Most entries one `Response::Entries` page carries (keeps it under the header limit).
 pub const PAGE_LIMIT: u32 = 500;
+/// Most hits one `Response::Hits` carries.
+pub const SEARCH_LIMIT: u32 = PAGE_LIMIT;
+/// Longest `Request::Search` text, in bytes.
+pub const MAX_SEARCH_TEXT: usize = 1024;
+
+/// A file found by `Request::Search`: `path` (relative, '/'-separated, as `List` and
+/// `Stat` use) inside `source`, which the host granted to the asking device; the asker
+/// opens it as `node://`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub source: String,
+    pub path: String,
+    pub entry: EntryInfo,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -315,6 +336,14 @@ pub enum Request {
         #[serde(default)]
         collections: bool,
     },
+    /// Network indexes: at most `max` (capped at `SEARCH_LIMIT`) files matching `text`
+    /// (1 to `MAX_SEARCH_TEXT` bytes) inside what the host granted the asking device, as
+    /// `Response::Hits`. Answered only when the host turned search on for the asking
+    /// device; `Response::Denied` otherwise. A Keel that predates it resets the stream.
+    Search {
+        text: String,
+        max: u32,
+    },
 }
 impl Request {
     pub(crate) fn name(&self) -> &'static str {
@@ -334,6 +363,7 @@ impl Request {
             Self::DropStatus { .. } => "drop-status",
             Self::DropCancel { .. } => "drop-cancel",
             Self::SyncPull { .. } => "sync-pull",
+            Self::Search { .. } => "search",
         }
     }
 }
@@ -369,6 +399,11 @@ pub enum Response {
         /// The host's log (`keel_core::SyncPage::epoch`).
         #[serde(default)]
         epoch: String,
+    },
+    /// Network indexes: `truncated` when more matched than were sent.
+    Hits {
+        hits: Vec<SearchHit>,
+        truncated: bool,
     },
     Denied(String),
     Error(String),
