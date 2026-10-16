@@ -281,6 +281,7 @@ pub enum Action {
     RotatePdfPages,
     RemovePdfPages,
     ExtractPdfPages,
+    InsertPdfPages,
     PdfToImages,
     PdfToText,
     /// Sync folders…: the active pane's folder against the other pane's (`folder_sync_ui`).
@@ -308,6 +309,14 @@ pub enum Action {
     PdfPagesInto {
         src: PathBuf,
         op: crate::pdf_pages::PageOp,
+        pages: Option<String>,
+    },
+    /// The Insert pages dialog's answer: the pages of `from` (`pages` like `3,1-2`, `None` for
+    /// every page) after page `at` of `base` (0: before the first page).
+    PdfInsertInto {
+        base: PathBuf,
+        from: PathBuf,
+        at: u32,
         pages: Option<String>,
     },
     ZipTo {

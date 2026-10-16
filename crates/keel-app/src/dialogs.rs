@@ -91,6 +91,7 @@ pub enum Dialog {
     PdfImages(crate::pdf_images::ImagesDialog),
     PdfText(crate::pdf_text::TextDialog),
     PdfPages(crate::pdf_pages::PagesDialog),
+    PdfInsert(crate::pdf_insert::InsertDialog),
     /// Backlog 8: Sync folders… (`folder_sync_ui`).
     FolderSync(Box<crate::folder_sync_ui::SyncDialog>),
     /// Task 53: Restore library…: what the backup holds and the new library's name.
@@ -390,6 +391,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
             Dialog::PdfImages(d) => out = crate::pdf_images::ui(ui, d, &mut cancel),
             Dialog::PdfText(d) => out = crate::pdf_text::ui(ui, d, &mut cancel),
             Dialog::PdfPages(d) => out = crate::pdf_pages::ui(ui, d, &mut cancel),
+            Dialog::PdfInsert(d) => out = crate::pdf_insert::ui(ui, d, &mut cancel),
             Dialog::FolderSync(d) => out = crate::folder_sync_ui::ui(ui, d, &mut cancel),
             Dialog::FolderOp(d) => out = crate::folder_ops::ui(ui, d, &mut cancel),
             Dialog::System(d) => out = crate::system_cleanup::dialog_ui(ui, d, &mut cancel),
