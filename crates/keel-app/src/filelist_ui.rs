@@ -350,20 +350,44 @@ fn load(pane: usize, path: PathBuf, tx: &crossbeam_channel::Sender<Msg>, ctx: &e
 /// Writes `list` to `path` (through a temporary file next to it, so a failed write leaves
 /// no half file under the name).
 fn write_list(list: &FileList, opts: &ExportOptions, path: &Path) -> anyhow::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".part");
-    let tmp = PathBuf::from(tmp);
+    let (tmp, mut file) = temp_file(path)?;
     let written = (|| -> anyhow::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
         export(list, opts, &mut file)?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
     if let Err(e) = written.and_then(|()| Ok(std::fs::rename(&tmp, path)?)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
+}
+
+/// A new temporary file next to `path` (`<path>.part`, else `<path>.<pid>.part`,
+/// `<path>.<pid>-N.part`), never one that already exists.
+fn temp_file(path: &Path) -> anyhow::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for n in 0..100 {
+        let suffix = match n {
+            0 => ".part".to_owned(),
+            1 => format!(".{pid}.part"),
+            n => format!(".{pid}-{n}.part"),
+        };
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(suffix);
+        let tmp = PathBuf::from(tmp);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("no free temporary name next to {}", path.display())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -732,6 +756,28 @@ mod tests {
         assert_eq!(names, ["Music", "song.mp3"]);
         assert!(!state.tab(0).filelist_edited);
         assert_eq!(state.tab(0).title(), "music.efu");
+    }
+
+    #[test]
+    fn export_keeps_an_unrelated_part_file() {
+        let d = Dir::new("part");
+        let src = d.0.join("in.efu");
+        std::fs::write(&src, "Filename\r\n\"C:\\a.txt\"\r\n").unwrap();
+        let part = d.0.join("out.csv.part");
+        std::fs::write(&part, "mine").unwrap();
+        let out = d.0.join("out.csv");
+        let code = command(
+            FilelistCmd::Export {
+                list: src,
+                output: out.clone(),
+                query: None,
+                format: export_args(None),
+            },
+            false,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read_to_string(&part).unwrap(), "mine");
+        assert!(std::fs::read_to_string(&out).unwrap().contains("a.txt"));
     }
 
     #[cfg(unix)]
