@@ -2002,6 +2002,7 @@ step_skip = "skip"
 step_copy_back = "copy back"
 step_update_back = "update back"
 step_mkdir_back = "new folder back"
+no_thread = "Could not start the preview: the system refused a new thread"
 
 [jobs]
 cancel = "Cancel"
