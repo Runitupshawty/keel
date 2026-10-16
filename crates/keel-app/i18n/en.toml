@@ -86,6 +86,16 @@ more_options = "More options"
 add_to_list = "Add files…"
 added_rows = "Added {n} rows to the list"
 added_rows_failed = "Added {n} rows to the list; {failed} could not be read"
+import_list = "Import list…"
+remove_missing = "Remove missing files"
+imported_rows = "Imported {n} rows from {name}"
+imported_dups = "; {dup} were already listed"
+imported_lossy = "; not everything in it could be read ({why})"
+import_failed = "Import: {error}"
+import_dropped = "The list changed while it was read; nothing was imported"
+removed_missing = "Removed {n} missing files from the list"
+none_missing = "Every listed file exists"
+missing_dropped = "The list changed during the check; nothing was removed"
 
 # A pane's tab strip, search box, toolbar, path bar and filter.
 [pane]

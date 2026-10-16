@@ -41,6 +41,10 @@ pub enum FileListCmd {
     Save,
     /// Pick files and append them to the active file list tab's list.
     AddFiles,
+    /// Pick another list file and merge its rows into the active file list tab's list.
+    Import,
+    /// Drop the active file list tab's rows whose local file no longer exists.
+    RemoveMissing,
 }
 
 pub enum FileListMsg {
@@ -66,6 +70,21 @@ pub enum FileListMsg {
         list: Arc<FileListSearcher>,
         entries: Vec<filelist::Entry>,
         failed: usize,
+    },
+    /// Another list was read for Import (`list`: the tab's list when it was picked;
+    /// `name`: the imported file's name).
+    Imported {
+        pane: usize,
+        list: Arc<FileListSearcher>,
+        name: String,
+        result: Result<FileList, String>,
+    },
+    /// The rows of `list` whose file is gone (their display forms, as `remove_selected`
+    /// compares).
+    Missing {
+        pane: usize,
+        list: Arc<FileListSearcher>,
+        missing: Vec<String>,
     },
 }
 
@@ -320,6 +339,49 @@ impl AppState {
                     worker::send(&tx, &ctx, Msg::FileList(msg));
                 });
             }
+            FileListCmd::Import => {
+                let tab = self.tab(p);
+                let Some(list) = tab.filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let dir = tab.filelist_path.as_deref().and_then(Path::parent);
+                let dir = dir.map(Path::to_path_buf);
+                worker::spawn("keel-filelist-import", move || {
+                    let picked = crate::platform::file_dialog("Import file list", |mut d| {
+                        if let Some(dir) = dir {
+                            d = d.set_directory(dir);
+                        }
+                        d.add_filter("File lists", OPEN_EXTENSIONS)
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                    });
+                    let Some(path) = picked else {
+                        return;
+                    };
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    let msg = FileListMsg::Imported {
+                        pane: p,
+                        list,
+                        name: name.to_string_lossy().into_owned(),
+                        result: read_file(&path, &Limits::default()).map_err(|e| format!("{e:#}")),
+                    };
+                    worker::send(&tx, &ctx, Msg::FileList(msg));
+                });
+            }
+            FileListCmd::RemoveMissing => {
+                let Some(list) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                worker::spawn("keel-filelist-missing", move || {
+                    let missing = missing_paths(list.list());
+                    let msg = FileListMsg::Missing {
+                        pane: p,
+                        list,
+                        missing,
+                    };
+                    worker::send(&tx, &ctx, Msg::FileList(msg));
+                });
+            }
         }
     }
 
@@ -373,10 +435,7 @@ impl AppState {
                 entries,
                 failed,
             } => {
-                let tabs = self.panes.get_mut(pane).map(|p| p.tabs.iter_mut());
-                let tab = (tabs.into_iter().flatten())
-                    .find(|t| t.filelist.as_ref().is_some_and(|l| Arc::ptr_eq(l, &list)));
-                let Some(tab) = tab else {
+                let Some(tab) = self.list_tab(pane, &list) else {
                     return self.toasts.error(tr("menu.not_a_list"));
                 };
                 let n = add_rows(tab, entries).to_string();
@@ -387,7 +446,67 @@ impl AppState {
                 };
                 self.toasts.info(text.replace("{n}", &n));
             }
+            FileListMsg::Imported {
+                pane,
+                list,
+                name,
+                result,
+            } => {
+                let imported = match result {
+                    Ok(imported) => imported,
+                    Err(e) => {
+                        return self
+                            .toasts
+                            .error(tr("menu.import_failed").replace("{error}", &e))
+                    }
+                };
+                let Some(tab) = self.list_tab(pane, &list) else {
+                    return self.toasts.info(tr("menu.import_dropped"));
+                };
+                let lossy = imported.lossy.clone();
+                let entries = map_columns(&list.list().columns, imported);
+                let total = entries.len();
+                let n = add_rows(tab, entries);
+                let mut text = tr("menu.imported_rows")
+                    .replace("{n}", &n.to_string())
+                    .replace("{name}", &name);
+                if total > n {
+                    text += &tr("menu.imported_dups").replace("{dup}", &(total - n).to_string());
+                }
+                if let Some(why) = lossy {
+                    text += &tr("menu.imported_lossy").replace("{why}", &why);
+                }
+                self.toasts.info(text);
+            }
+            FileListMsg::Missing {
+                pane,
+                list,
+                missing,
+            } => {
+                let Some(tab) = self.list_tab(pane, &list) else {
+                    return self.toasts.info(tr("menu.missing_dropped"));
+                };
+                let gone: std::collections::HashSet<String> = missing.into_iter().collect();
+                let n = if gone.is_empty() {
+                    0
+                } else {
+                    drop_rows(tab, &gone)
+                };
+                if n == 0 {
+                    self.toasts.info(tr("menu.none_missing"));
+                } else {
+                    self.toasts
+                        .info(tr("menu.removed_missing").replace("{n}", &n.to_string()));
+                }
+            }
         }
+    }
+
+    /// The tab of `pane` whose file list is still `list` (not edited since).
+    fn list_tab(&mut self, pane: usize, list: &Arc<FileListSearcher>) -> Option<&mut Tab> {
+        let tabs = self.panes.get_mut(pane).map(|p| p.tabs.iter_mut());
+        (tabs.into_iter().flatten())
+            .find(|t| t.filelist.as_ref().is_some_and(|l| Arc::ptr_eq(l, list)))
     }
 
     /// The file list tabs of `pane` opened from `path`.
@@ -422,9 +541,9 @@ impl AppState {
 /// Drops `tab`'s selected rows from its file list and searches it again: how many went,
 /// or the i18n key of why not.
 fn remove_selected(tab: &mut Tab) -> Result<usize, &'static str> {
-    let Some(old) = tab.filelist.clone() else {
+    if tab.filelist.is_none() {
         return Err("menu.not_a_list");
-    };
+    }
     let gone: std::collections::HashSet<String> = rows(tab, true)
         .entries
         .into_iter()
@@ -433,6 +552,17 @@ fn remove_selected(tab: &mut Tab) -> Result<usize, &'static str> {
     if gone.is_empty() {
         return Err("menu.nothing_selected");
     }
+    let n = drop_rows(tab, &gone);
+    tab.selected.clear();
+    Ok(n)
+}
+
+/// Drops the rows of `tab`'s file list whose path (display form) is in `gone` and searches
+/// it again: how many went.
+fn drop_rows(tab: &mut Tab, gone: &std::collections::HashSet<String>) -> usize {
+    let Some(old) = tab.filelist.clone() else {
+        return 0;
+    };
     let list = old.list();
     // The same path form a row gets (`filter` matches hits this way too).
     let entries: Vec<_> = (list.entries.iter())
@@ -450,11 +580,42 @@ fn remove_selected(tab: &mut Tab) -> Result<usize, &'static str> {
         FileListSearcher::new(old.label(), list).with_cap(LIST_HITS),
     ));
     tab.filelist_edited = true;
-    tab.selected.clear();
     if let TabKind::Search { due, .. } = &mut tab.kind {
         *due = Some(Instant::now());
     }
-    Ok(n)
+    n
+}
+
+/// `imported`'s entries with their extra values moved to `columns` (matched by header
+/// name, ignoring case and spaces around it): a column `columns` lacks is dropped, one the
+/// import lacks is empty.
+fn map_columns(columns: &[String], imported: FileList) -> Vec<filelist::Entry> {
+    let key = |c: &str| c.trim().to_lowercase();
+    let from: Vec<Option<usize>> = (columns.iter())
+        .map(|c| (imported.columns.iter()).position(|i| key(i) == key(c)))
+        .collect();
+    (imported.entries.into_iter())
+        .map(|mut e| {
+            e.extra = (from.iter())
+                .map(|i| i.and_then(|i| e.extra.get(i).cloned()).unwrap_or_default())
+                .collect();
+            e
+        })
+        .collect()
+}
+
+/// The display forms of `list`'s entries whose local file is gone (a dangling link is
+/// still there; a path that is not local, or cannot be checked, is kept).
+fn missing_paths(list: &FileList) -> Vec<String> {
+    (list.entries.iter())
+        .filter_map(|e| {
+            let path = VPath::local(&e.path);
+            let local = path.to_local_path().filter(|p| p.is_absolute())?;
+            let gone = std::fs::symlink_metadata(&local)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            gone.then(|| path.display())
+        })
+        .collect()
 }
 
 /// Appends `entries` whose path is not in `tab`'s file list yet and searches it again:
@@ -1207,5 +1368,174 @@ mod tests {
         assert_eq!(l.attributes, Some(ATTR_HIDDEN));
         assert_eq!(l.modified, Some(116_444_736_010_000_000));
         assert!(l.path.ends_with("x.txt"));
+    }
+
+    /// `text` written as `name` in `d`, read and applied as an Import into the tab whose
+    /// list is `list`.
+    fn import(state: &mut AppState, d: &Dir, list: Arc<FileListSearcher>, name: &str, text: &str) {
+        let path = d.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        let result = read_file(&path, &Limits::default()).map_err(|e| format!("{e:#}"));
+        state.apply(Msg::FileList(FileListMsg::Imported {
+            pane: 0,
+            list,
+            name: name.into(),
+            result,
+        }));
+    }
+
+    #[test]
+    fn importing_a_list_adds_new_rows_and_maps_columns_by_name() {
+        let d = Dir::new("import");
+        let csv = "Filename,Owner\n/nowhere/a.txt,ann\n/nowhere/b.txt,bob\n";
+        let (mut state, _) = opened_text(&d, "owners.csv", csv);
+        let list = state.tab(0).filelist.clone().unwrap();
+        let efu = "Filename,Size,Comment,OWNER\n/nowhere/b.txt,2,x,zed\n/nowhere/c.txt,3,y,cat\n/nowhere/d.txt,4,z,dan\n/nowhere/c.txt,3,y,cat\n";
+        import(&mut state, &d, list, "more.efu", efu);
+        let (text, _) = last_toast(&state);
+        assert_eq!(text, "Imported 2 rows from more.efu; 2 were already listed");
+        searched(&mut state);
+        let tab = state.tab_mut(0);
+        assert!(tab.filelist_edited);
+        assert_eq!(tab.visible(false).len(), 4);
+        let list = tab.filelist.as_ref().unwrap().list();
+        assert_eq!(list.columns, ["Owner"]);
+        let rows: Vec<(&str, &[String])> = (list.entries.iter())
+            .map(|e| (e.name(), e.extra.as_slice()))
+            .collect();
+        let owner = |s: &str| vec![s.to_owned()];
+        assert_eq!(
+            rows,
+            [
+                ("a.txt", owner("ann").as_slice()),
+                ("b.txt", owner("bob").as_slice()),
+                ("c.txt", owner("cat").as_slice()),
+                ("d.txt", owner("dan").as_slice()),
+            ]
+        );
+        assert_eq!(list.entries[2].size, Some(3));
+    }
+
+    #[test]
+    fn importing_a_lossy_list_says_so_and_a_bad_one_says_why() {
+        let d = Dir::new("import-lossy");
+        let (mut state, _) = opened(&d);
+        let list = state.tab(0).filelist.clone().unwrap();
+        import(
+            &mut state,
+            &d,
+            list.clone(),
+            "odd.efu",
+            "Filename,Size\n/nowhere/x.txt,lots\n",
+        );
+        let (text, _) = last_toast(&state);
+        assert!(
+            text.starts_with("Imported 1 rows from odd.efu; not everything"),
+            "{text}"
+        );
+        let stale = state.tab(0).filelist.clone().unwrap();
+        state.apply(Msg::FileList(FileListMsg::Imported {
+            pane: 0,
+            list: stale,
+            name: "gone.efu".into(),
+            result: Err("no such file".into()),
+        }));
+        let (text, level) = last_toast(&state);
+        assert_eq!(text, "Import: no such file");
+        assert_eq!(level, crate::toast::Level::Error);
+    }
+
+    #[test]
+    fn importing_into_a_changed_list_is_dropped() {
+        let d = Dir::new("import-stale");
+        let (mut state, _) = opened(&d);
+        let stale = state.tab(0).filelist.clone().unwrap();
+        remove_notes(&mut state);
+        import(
+            &mut state,
+            &d,
+            stale,
+            "more.efu",
+            "Filename\n/nowhere/new.txt\n",
+        );
+        let list = state.tab(0).filelist.as_ref().unwrap().list();
+        assert_eq!(list.entries.len(), 2);
+        assert_eq!(
+            last_toast(&state).0,
+            "The list changed while it was read; nothing was imported"
+        );
+    }
+
+    #[test]
+    fn removing_missing_files_drops_only_gone_paths() {
+        let d = Dir::new("missing");
+        let (a, b, gone) = (d.0.join("a.txt"), d.0.join("b.txt"), d.0.join("gone.txt"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let mut paths = vec![a.clone(), b.clone(), gone.clone()];
+        #[cfg(unix)]
+        {
+            let link = d.0.join("dangling");
+            std::os::unix::fs::symlink(d.0.join("nothing"), &link).unwrap();
+            paths.push(link);
+        }
+        let mut text: String = (paths.iter())
+            .map(|p| format!("{}\n", p.display()))
+            .collect();
+        // Not a local absolute path: it cannot be checked, so it stays.
+        text.push_str("relative/x.txt\n");
+        let (mut state, _) = opened_text(&d, "list.txt", &text);
+        std::fs::remove_file(&b).unwrap();
+
+        let list = state.tab(0).filelist.clone().unwrap();
+        let mut missing = missing_paths(list.list());
+        missing.sort();
+        let mut want = vec![VPath::local(&b).display(), VPath::local(&gone).display()];
+        want.sort();
+        assert_eq!(missing, want);
+
+        state.run(0, Action::FileList(FileListCmd::RemoveMissing));
+        loaded(&mut state);
+        assert_eq!(
+            last_toast(&state).0,
+            "Removed 2 missing files from the list"
+        );
+        searched(&mut state);
+        let tab = state.tab_mut(0);
+        assert!(tab.filelist_edited);
+        assert_eq!(tab.visible(false).len(), paths.len() - 1);
+        let list = tab.filelist.as_ref().unwrap().list();
+        let names: Vec<&str> = list.entries.iter().map(|e| e.name()).collect();
+        assert!(names.contains(&"a.txt") && names.contains(&"x.txt"));
+        assert!(!names.contains(&"b.txt") && !names.contains(&"gone.txt"));
+        #[cfg(unix)]
+        assert!(names.contains(&"dangling"));
+
+        // Nothing else is gone.
+        state.run(0, Action::FileList(FileListCmd::RemoveMissing));
+        loaded(&mut state);
+        assert_eq!(last_toast(&state).0, "Every listed file exists");
+    }
+
+    #[test]
+    fn a_missing_check_for_an_old_list_is_dropped() {
+        let d = Dir::new("missing-stale");
+        let (mut state, _) = opened(&d);
+        let stale = state.tab(0).filelist.clone().unwrap();
+        let missing = vec![VPath::local("/nowhere/Music").display()];
+        remove_notes(&mut state);
+        state.apply(Msg::FileList(FileListMsg::Missing {
+            pane: 0,
+            list: stale,
+            missing,
+        }));
+        assert_eq!(
+            state.tab(0).filelist.as_ref().unwrap().list().entries.len(),
+            2
+        );
+        assert_eq!(
+            last_toast(&state).0,
+            "The list changed during the check; nothing was removed"
+        );
     }
 }
