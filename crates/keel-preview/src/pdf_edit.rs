@@ -1055,20 +1055,23 @@ pub fn extract_pages(input: &Path, pages: &str, out: &Path) -> Result<u32, Strin
         // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
         indexes.extend(range.map(|page| (page - 1) as std::ffi::c_int));
     }
-    import_batched(&extracted, &doc, count, indexes, 0, input)?;
+    import_batched(&extracted, &doc, count, indexes, 0, || {
+        format!("{}: cannot copy its pages", input.display())
+    })?;
     save(&extracted, out)?;
     Ok(total)
 }
 
 /// Copies `src`'s pages at `indexes` (0-based, in that order, repeats kept; each below
-/// `src_count`) into `dest` before its page `at`.
+/// `src_count`) into `dest` before its page `at`. `error` gives the message when pdfium
+/// refuses a batch (either document can be at fault).
 fn import_batched(
     dest: &PdfDocument,
     src: &PdfDocument,
     src_count: u32,
     indexes: Vec<std::ffi::c_int>,
     mut at: std::ffi::c_int,
-    input: &Path,
+    error: impl Fn() -> String,
 ) -> Result<(), String> {
     // One pdfium import per batch copies the fonts and images its pages share once; a page
     // repeated within one import would share its annotations, so a repeat starts a new batch.
@@ -1092,7 +1095,7 @@ fn import_batched(
             at,
         );
         if imported == 0 {
-            return Err(format!("{}: cannot copy its pages", input.display()));
+            return Err(error());
         }
         at += len;
         if let Some(i) = index {
@@ -1119,12 +1122,15 @@ pub fn insert_pages(
     let (other, other_count) = open_for_edit(pdfium, from)?;
     if at > count {
         return Err(format!(
-            "page {at} is past the end (the PDF has {count} pages)"
+            "{}: --at {at} is past the end (it has {count} pages)",
+            base.display()
         ));
     }
     let mut total = count;
     let mut indexes = Vec::new();
-    for range in parse_ranges(pages.unwrap_or("1-"), other_count)? {
+    let ranges = parse_ranges(pages.unwrap_or("1-"), other_count)
+        .map_err(|e| format!("{}: --pages: {e}", from.display()))?;
+    for range in ranges {
         total = check_total(total, range.end() - range.start() + 1)?;
         // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
         indexes.extend(range.map(|page| (page - 1) as std::ffi::c_int));
@@ -1135,7 +1141,13 @@ pub fn insert_pages(
         other_count,
         indexes,
         at as std::ffi::c_int,
-        from,
+        || {
+            format!(
+                "cannot insert the pages of {} into {}",
+                from.display(),
+                base.display()
+            )
+        },
     )?;
     save(&doc, out)?;
     Ok(total)
