@@ -83,6 +83,13 @@ pub enum Dialog {
         text: String,
         focus: bool,
     },
+    /// A file list tab's extra column `index`'s new name; `columns`: the list's columns.
+    ColumnName {
+        index: usize,
+        columns: Vec<String>,
+        text: String,
+        focus: bool,
+    },
     ConvertImage(crate::image_convert::ConvertDialog),
     ConvertVideo(crate::video_convert::ConvertDialog),
     MergePdfs(crate::pdf_merge::MergeDialog),
@@ -275,6 +282,39 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
                             Some(id) => LibCmd::SetCollectionName { id, name },
                             None => LibCmd::CreateCollection { name, add: *add },
                         }));
+                    }
+                    cancel |= ui.button(crate::i18n::tr("dialogs.cancel")).clicked();
+                });
+            }
+            Dialog::ColumnName {
+                index,
+                columns,
+                text,
+                focus,
+            } => {
+                let old = columns.get(*index).map_or("", String::as_str);
+                ui.label(crate::i18n::tr("dialogs.rename_column_named").replace("{name}", old));
+                let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+                let r = crate::a11y::Named::named(r, crate::i18n::tr("dialogs.column_name"));
+                if std::mem::take(focus) {
+                    r.request_focus();
+                }
+                let error = crate::filelist_ui::column_name_error(columns, *index, text);
+                // An empty field only disables OK, as the other name prompts do.
+                if let Some(key) = error.filter(|_| !text.trim().is_empty()) {
+                    ui.colored_label(ui.visuals().error_fg_color, crate::i18n::tr(key));
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = error.is_none();
+                    let verb = egui::Button::new(crate::i18n::tr("menu.rename"));
+                    if (ui.add_enabled(ok, verb).clicked() || enter) && ok {
+                        let cmd = crate::filelist_ui::FileListCmd::SetColumnName(
+                            *index,
+                            text.trim().to_owned(),
+                        );
+                        out = Some(Action::FileList(cmd));
                     }
                     cancel |= ui.button(crate::i18n::tr("dialogs.cancel")).clicked();
                 });

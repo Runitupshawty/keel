@@ -923,6 +923,12 @@ pub fn context_menu(
                     item(ui, name, "", Action::FileList(cmd));
                 }
             });
+            ui.menu_button(tr("menu.rename_column"), |ui| {
+                for (i, name) in columns.iter().enumerate() {
+                    let cmd = crate::filelist_ui::FileListCmd::RenameColumn(i);
+                    item(ui, name, "", Action::FileList(cmd));
+                }
+            });
         }
         let save = Action::FileList(crate::filelist_ui::FileListCmd::Save);
         item(ui, tr("menu.save_list"), "", save);

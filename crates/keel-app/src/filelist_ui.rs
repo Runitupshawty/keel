@@ -51,6 +51,10 @@ pub enum FileListCmd {
     Update,
     /// Drop the active file list tab's extra column at this index from the list.
     RemoveColumn(usize),
+    /// Ask for a new name for the active file list tab's extra column at this index.
+    RenameColumn(usize),
+    /// Name the active file list tab's extra column at this index.
+    SetColumnName(usize, String),
 }
 
 pub enum FileListMsg {
@@ -491,6 +495,43 @@ impl AppState {
                 self.toasts
                     .info(tr("menu.removed_column").replace("{name}", &name));
             }
+            FileListCmd::RenameColumn(i) => {
+                let Some(list) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let columns = list.list().columns.clone();
+                let Some(text) = columns.get(i).cloned() else {
+                    return self.toasts.error(tr("menu.no_such_column"));
+                };
+                self.dialog = Some(crate::dialogs::Dialog::ColumnName {
+                    index: i,
+                    columns,
+                    text,
+                    focus: true,
+                });
+            }
+            FileListCmd::SetColumnName(i, name) => {
+                let Some(old) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let Some(was) = old.list().columns.get(i).cloned() else {
+                    return self.toasts.error(tr("menu.no_such_column"));
+                };
+                if was == name.trim() {
+                    return;
+                }
+                match rename_column(old.list(), i, &name) {
+                    Ok(list) => {
+                        replace_list(self.tab_mut(p), list);
+                        self.toasts.info(
+                            tr("menu.renamed_column")
+                                .replace("{old}", &was)
+                                .replace("{new}", name.trim()),
+                        );
+                    }
+                    Err(key) => self.toasts.error(tr(key)),
+                }
+            }
             FileListCmd::Update => {
                 let Some(list) = self.tab(p).filelist.clone() else {
                     return self.toasts.error(tr("menu.not_a_list"));
@@ -784,6 +825,56 @@ fn drop_column(list: &FileList, i: usize) -> FileList {
         kind: list.kind,
         lossy: list.lossy.clone(),
     }
+}
+
+/// Header names keel-search's file list reader takes as a row's own value (path, name, size,
+/// dates, attributes), not an extra column: a column renamed to one would lose its values on
+/// the next read.
+const KNOWN_COLUMNS: [&str; 10] = [
+    "Filename",
+    "Size",
+    "Date Modified",
+    "Date Created",
+    "Attributes",
+    "Path",
+    "Full Path",
+    "FullPath",
+    "Full Path Name",
+    "Name",
+];
+
+/// Why `name` cannot be the new name of extra column `i` of `columns` (an i18n key), if so.
+pub fn column_name_error(columns: &[String], i: usize, name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    let taken = |(j, c): (usize, &String)| j != i && c.trim().eq_ignore_ascii_case(name);
+    if i >= columns.len() {
+        Some("menu.no_such_column")
+    } else if name.is_empty() {
+        Some("menu.column_name_empty")
+    } else if name.chars().any(char::is_control) {
+        Some("menu.column_name_control")
+    } else if KNOWN_COLUMNS.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+        Some("menu.column_name_known")
+    } else if columns.iter().enumerate().any(taken) {
+        Some("menu.column_name_taken")
+    } else {
+        None
+    }
+}
+
+/// `list` with its extra column `i` named `name` (trimmed); rows, kind and lossiness kept.
+fn rename_column(list: &FileList, i: usize, name: &str) -> Result<FileList, &'static str> {
+    if let Some(key) = column_name_error(&list.columns, i, name) {
+        return Err(key);
+    }
+    let mut columns = list.columns.clone();
+    columns[i] = name.trim().to_owned();
+    Ok(FileList {
+        columns,
+        entries: list.entries.clone(),
+        kind: list.kind,
+        lossy: list.lossy.clone(),
+    })
 }
 
 /// The key two rows share when they name the same file: the display form, ignoring case
@@ -2249,6 +2340,109 @@ mod tests {
         let tab = state.tab(0);
         assert!(!tab.filelist_edited);
         assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    #[test]
+    fn rename_column_changes_the_header_and_marks_the_list_edited() {
+        let d = Dir::new("ren-col");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        state.run(0, Action::FileList(FileListCmd::RenameColumn(0)));
+        match &state.dialog {
+            Some(crate::dialogs::Dialog::ColumnName { index, text, .. }) => {
+                assert_eq!((*index, text.as_str()), (0, "Comment"));
+            }
+            _ => panic!("no column name dialog"),
+        }
+        let cmd = FileListCmd::SetColumnName(0, " Notes ".into());
+        state.run(0, Action::FileList(cmd));
+        assert_eq!(last_toast(&state).0, "Renamed the column Comment to Notes");
+        let tab = state.tab(0);
+        assert!(tab.filelist_edited);
+        let list = tab.filelist.as_ref().unwrap().list();
+        assert_eq!(list.columns, ["Notes", "Owner"]);
+        assert_eq!(list.entries[0].extra, ["one", "ann"]);
+    }
+
+    #[test]
+    fn rename_column_to_its_own_name_is_not_an_edit() {
+        let d = Dir::new("ren-col-same");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        let before = state.tab(0).filelist.clone().unwrap();
+        let cmd = FileListCmd::SetColumnName(0, "Comment".into());
+        state.run(0, Action::FileList(cmd));
+        let tab = state.tab(0);
+        assert!(!tab.filelist_edited);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    #[test]
+    fn rename_column_refuses_a_name_the_reader_would_take_as_a_known_column() {
+        let d = Dir::new("ren-col-known");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        let before = state.tab(0).filelist.clone().unwrap();
+        for name in ["size", "Full Path", " FILENAME "] {
+            let list = before.list();
+            assert_eq!(
+                rename_column(list, 0, name).err(),
+                Some("menu.column_name_known")
+            );
+            let cmd = FileListCmd::SetColumnName(0, name.into());
+            state.run(0, Action::FileList(cmd));
+            assert_eq!(last_toast(&state).1, crate::toast::Level::Error);
+        }
+        let tab = state.tab(0);
+        assert!(!tab.filelist_edited);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    #[test]
+    fn rename_column_refuses_a_duplicate_ignoring_case_and_empty_names() {
+        let list =
+            keel_search::filelist::read(OWNERS.as_bytes(), ListKind::Csv, &Limits::default())
+                .unwrap();
+        let err = |name| rename_column(&list, 0, name).err();
+        assert_eq!(err("owner"), Some("menu.column_name_taken"));
+        assert_eq!(err("  "), Some("menu.column_name_empty"));
+        assert_eq!(err("a\nb"), Some("menu.column_name_control"));
+        assert_eq!(err("a\rb"), Some("menu.column_name_control"));
+        assert_eq!(err("a\tb"), Some("menu.column_name_control"));
+        // Changing only its own case is a rename.
+        assert_eq!(
+            rename_column(&list, 0, "COMMENT").unwrap().columns,
+            ["COMMENT", "Owner"]
+        );
+    }
+
+    #[test]
+    fn rename_column_out_of_range_changes_nothing() {
+        let d = Dir::new("ren-col-range");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        let before = state.tab(0).filelist.clone().unwrap();
+        state.run(0, Action::FileList(FileListCmd::RenameColumn(5)));
+        assert!(state.dialog.is_none());
+        assert_eq!(last_toast(&state).0, "The list has no such column");
+        state.run(
+            0,
+            Action::FileList(FileListCmd::SetColumnName(5, "X".into())),
+        );
+        assert_eq!(last_toast(&state).1, crate::toast::Level::Error);
+        let tab = state.tab(0);
+        assert!(!tab.filelist_edited);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    #[test]
+    fn a_renamed_column_survives_save_and_reread() {
+        let d = Dir::new("ren-col-save");
+        let text = "Filename,Size,Comment\n/nowhere/a.txt,1,one\n/nowhere/b.txt,2,two\n";
+        let (mut state, path) = opened_text(&d, "notes.efu", text);
+        let cmd = FileListCmd::SetColumnName(0, "Notes".into());
+        state.run(0, Action::FileList(cmd));
+        saved(&mut state);
+        let list = read_file(&path, &Limits::default()).unwrap();
+        assert_eq!(list.columns, ["Notes"]);
+        assert_eq!(list.entries[0].extra, ["one"]);
+        assert_eq!(list.entries[1].extra, ["two"]);
     }
 
     #[test]
