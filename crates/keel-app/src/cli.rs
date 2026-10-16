@@ -587,6 +587,21 @@ pub enum PdfCmd {
         #[arg(short, long, value_name = "OUT")]
         output: PathBuf,
     },
+    /// Write a PDF to a new PDF with a page number at the bottom of each page: the pages of
+    /// --pages, else every page.
+    Number {
+        input: PathBuf,
+        /// Page ranges to number, 1-based: `1-3,5,7-` (7- runs to the last page). A page's
+        /// number is its place in the PDF, so `--pages 3-` puts 3 on page 3.
+        #[arg(long, value_name = "SPEC")]
+        pages: Option<String>,
+        /// The number of the first page.
+        #[arg(long, default_value_t = 1)]
+        start: u32,
+        /// The new PDF.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
     /// Write a PDF to a new PDF without the pages of --pages (at least one page must stay).
     RemovePages {
         input: PathBuf,
@@ -2448,6 +2463,24 @@ mod tests {
                 input: "a.pdf".into(),
                 by: 180,
                 pages: None,
+                output: "b.pdf".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["pdf", "number", "a.pdf", "--pages", "2-", "--start", "10", "-o", "b.pdf"]),
+            Command::Pdf(PdfCmd::Number {
+                input: "a.pdf".into(),
+                pages: Some("2-".into()),
+                start: 10,
+                output: "b.pdf".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["pdf", "number", "a.pdf", "-o", "b.pdf"]),
+            Command::Pdf(PdfCmd::Number {
+                input: "a.pdf".into(),
+                pages: None,
+                start: 1,
                 output: "b.pdf".into()
             })
         );

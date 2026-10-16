@@ -28,9 +28,10 @@ pub use pdf::{isolate_pdf_text, pdf_text_child};
 pub use pdf_create::images_to_pdf;
 pub use pdf_edit::{
     extract_pages, extract_pages_cancellable, images_to_pdf_cancellable, insert_pages,
-    insert_pages_cancellable, merge_pdfs, merge_pdfs_cancellable, parse_ranges, part_stem,
-    pdf_to_images, pdf_to_images_cancellable, pdf_to_text, pdf_to_text_cancellable, remove_pages,
-    remove_pages_cancellable, rotate_pdf, rotate_pdf_cancellable, split_pdf, split_pdf_cancellable,
+    insert_pages_cancellable, merge_pdfs, merge_pdfs_cancellable, number_pages,
+    number_pages_cancellable, parse_ranges, part_stem, pdf_to_images, pdf_to_images_cancellable,
+    pdf_to_text, pdf_to_text_cancellable, remove_pages, remove_pages_cancellable, rotate_pdf,
+    rotate_pdf_cancellable, split_pdf, split_pdf_cancellable,
 };
 use std::path::{Path, PathBuf};
 

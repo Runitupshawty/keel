@@ -25,6 +25,8 @@ pub(crate) const SPLIT_ARG: &str = "--pdf-split-child";
 pub(crate) const IMAGES_ARG: &str = "--pdf-images-child";
 /// The rotate child's argument: `--pdf-rotate-child <input> <out> <degrees> [pages]`.
 pub(crate) const ROTATE_ARG: &str = "--pdf-rotate-child";
+/// The page-number child's argument: `--pdf-number-child <input> <out> <start> [pages]`.
+pub(crate) const NUMBER_ARG: &str = "--pdf-number-child";
 /// The remove-pages child's argument: `--pdf-remove-pages-child <input> <out> <pages>`.
 pub(crate) const REMOVE_ARG: &str = "--pdf-remove-pages-child";
 /// The extract-pages child's argument: `--pdf-extract-child <input> <out> <pages>`.
@@ -197,6 +199,9 @@ pub fn pdf_text_child() {
     if first.as_deref() == Some(ROTATE_ARG.as_ref()) {
         pages_child(PagesOp::Rotate, args.collect());
     }
+    if first.as_deref() == Some(NUMBER_ARG.as_ref()) {
+        pages_child(PagesOp::Number, args.collect());
+    }
     if first.as_deref() == Some(REMOVE_ARG.as_ref()) {
         pages_child(PagesOp::Remove, args.collect());
     }
@@ -368,16 +373,18 @@ fn split_child(dpi: Option<u32>, args: Vec<std::ffi::OsString>) -> ! {
 #[derive(Clone, Copy, PartialEq)]
 enum PagesOp {
     Rotate,
+    Number,
     Remove,
     Extract,
     Insert,
     Text,
 }
 
-/// The rotate child (`Rotate`: `<input> <out> <degrees> [pages]`) or the remove- or
+/// The rotate child (`Rotate`: `<input> <out> <degrees> [pages]`), the page-number child
+/// (`Number`: `<input> <out> <start> [pages]`), or the remove- or
 /// extract-pages child (`<input> <out> <pages>`), or the text-file child (`Text`: `<input>
 /// <out> [pages]`), or the insert-pages child (`Insert`: `<base> <out> <from> <at> [pages]`).
-/// Exit codes: 0 done (the count `rotate_pdf`, `remove_pages`, `extract_pages`,
+/// Exit codes: 0 done (the count `rotate_pdf`, `number_pages`, `remove_pages`, `extract_pages`,
 /// `insert_pages` or `pdf_to_text` returns, on stdout), 2 failed (the reason), 6 the parent
 /// is gone, 64 bad arguments.
 fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
@@ -390,12 +397,12 @@ fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
         _ => (None, rest),
     };
     let rest: Vec<Option<&str>> = rest.iter().map(|a| a.to_str()).collect();
-    // `degrees` is the insert position for `Insert`.
+    // `degrees` is the insert position for `Insert` and the first number for `Number`.
     let job = match (op, &rest[..]) {
-        (PagesOp::Rotate | PagesOp::Insert, [Some(degrees)]) => {
+        (PagesOp::Rotate | PagesOp::Number | PagesOp::Insert, [Some(degrees)]) => {
             degrees.parse().ok().map(|d| (d, None))
         }
-        (PagesOp::Rotate | PagesOp::Insert, [Some(degrees), Some(pages)]) => {
+        (PagesOp::Rotate | PagesOp::Number | PagesOp::Insert, [Some(degrees), Some(pages)]) => {
             degrees.parse().ok().map(|d| (d, Some(*pages)))
         }
         (PagesOp::Text, []) => Some((0, None)),
@@ -419,6 +426,7 @@ fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
     let (input, out) = (Path::new(input), Path::new(out));
     let done = match op {
         PagesOp::Rotate => crate::pdf_edit::rotate_pdf(input, pages, degrees, out),
+        PagesOp::Number => crate::pdf_edit::number_pages(input, pages, degrees, out),
         PagesOp::Remove => crate::pdf_edit::remove_pages(input, pages.unwrap_or_default(), out),
         PagesOp::Extract => crate::pdf_edit::extract_pages(input, pages.unwrap_or_default(), out),
         PagesOp::Insert => {

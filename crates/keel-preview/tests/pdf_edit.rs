@@ -3,8 +3,8 @@
 
 use keel_core::TEXT_CAPS;
 use keel_preview::{
-    extract_pages, extract_text, init_pdfium, insert_pages, merge_pdfs, preview, remove_pages,
-    rotate_pdf, split_pdf, Preview, Request,
+    extract_pages, extract_text, init_pdfium, insert_pages, merge_pdfs, number_pages, pdf_to_text,
+    preview, remove_pages, rotate_pdf, split_pdf, Preview, Request,
 };
 use keel_vfs::{Entry, Kind, VPath};
 use std::path::{Path, PathBuf};
@@ -653,4 +653,81 @@ fn insert_pages_never_replaces_an_existing_output() {
     assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
     assert_eq!(std::fs::read(&base).unwrap(), before);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+/// The words of page `page` of `path`, read with `pdf_to_text`.
+fn page_words(path: &Path, page: u32) -> Vec<String> {
+    let txt = path.with_extension(format!("{page}.txt"));
+    pdf_to_text(path, Some(&page.to_string()), &txt).unwrap();
+    let text = std::fs::read_to_string(&txt).unwrap();
+    std::fs::remove_file(&txt).unwrap();
+    text.split_whitespace().map(str::to_owned).collect()
+}
+
+#[test]
+fn number_pages_puts_each_number_on_its_page() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.pdf"), dir.path().join("out.pdf"));
+    pdf(&input, "Zulu", 3);
+    assert_eq!(number_pages(&input, None, 1, &out), Ok(3));
+    assert_eq!(page_count(&out), 3);
+    for page in 1..=3 {
+        let words = page_words(&out, page);
+        // "Zulu page N" already holds N once; the page number adds the second.
+        let n = page.to_string();
+        assert_eq!(words.iter().filter(|w| **w == n).count(), 2, "{words:?}");
+    }
+    // At 72 dpi a point is a pixel: the 300 x 200 page's number is inked around x 150, its
+    // baseline 36 up (y 164), and the bottom corners stay blank.
+    let pngs = dir.path().join("pngs");
+    std::fs::create_dir(&pngs).unwrap();
+    let png = &keel_preview::pdf_to_images(&out, Some("1"), &pngs, 72).unwrap()[0];
+    let page = image::open(png).unwrap().to_luma8();
+    let inked = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+        xs.flat_map(|x| ys.clone().map(move |y| (x, y)))
+            .any(|(x, y)| page.get_pixel(x, y)[0] < 128)
+    };
+    assert!(inked(140..160, 150..166));
+    assert!(!inked(0..120, 140..200) && !inked(180..300, 140..200));
+}
+
+#[test]
+fn number_pages_start_and_pages_select_what_is_numbered() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.pdf"), dir.path().join("out.pdf"));
+    pdf(&input, "Alpha", 3);
+    assert_eq!(number_pages(&input, Some("2-"), 10, &out), Ok(2));
+    assert_eq!(page_words(&out, 1), page_words(&input, 1));
+    assert!(page_words(&out, 2).contains(&"11".to_owned()));
+    assert!(page_words(&out, 3).contains(&"12".to_owned()));
+    let past = dir.path().join("past.pdf");
+    let error = number_pages(&input, None, u32::MAX - 1, &past).unwrap_err();
+    assert!(error.contains("would pass"), "{error}");
+}
+
+#[test]
+fn number_pages_never_replaces_an_existing_output() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Bravo", 3);
+    let taken = dir.path().join("taken.pdf");
+    std::fs::write(&taken, b"keep me").unwrap();
+    let error = number_pages(&input, None, 1, &taken).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+    let out = dir.path().join("out.pdf");
+    assert_eq!(
+        number_pages(&input, Some("5"), 1, &out),
+        Err("page 5 is past the end (the PDF has 3 pages)".into())
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }

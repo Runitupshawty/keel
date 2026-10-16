@@ -380,6 +380,36 @@ pub fn rotate_pdf_cancellable(
     }
 }
 
+/// `number_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (tests).
+pub fn number_pages_cancellable(
+    input: &Path,
+    pages: Option<&str>,
+    start: u32,
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => {
+            let start = start.to_string();
+            let mut args = vec![
+                crate::pdf::NUMBER_ARG.as_ref(),
+                input.as_os_str(),
+                out.as_os_str(),
+                start.as_ref(),
+            ];
+            args.extend(pages.map(std::ffi::OsStr::new));
+            count_in_child(&program, &args, None, out, "the PDF page numberer", cancel)
+        }
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => number_pages(input, pages, start, out),
+    }
+}
+
 /// `remove_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
 /// pdfium's lock stays free for previews; in this process otherwise (tests).
 pub fn remove_pages_cancellable(
@@ -1012,6 +1042,45 @@ pub fn rotate_pdf(
             270 => PdfPageRenderRotation::Degrees270,
             _ => PdfPageRenderRotation::None,
         });
+    }
+    save(&doc, out)?;
+    Ok(listed.len() as u32)
+}
+
+/// Writes `input` to the new file `out` with a page number at the bottom centre of the pages
+/// of `pages` (`"1-3,5,7-"`, 1-based; `None`: every page): page k gets `start + k - 1`, so
+/// numbers follow the page's place in the document. The number of pages numbered.
+pub fn number_pages(
+    input: &Path,
+    pages: Option<&str>,
+    start: u32,
+    out: &Path,
+) -> Result<u32, String> {
+    free(out)?;
+    let pdfium = pdfium()?;
+    let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut doc, count) = open_for_edit(pdfium, input)?;
+    if start.checked_add(count - 1).is_none() {
+        return Err(format!("numbers from {start} would pass {}", u32::MAX));
+    }
+    let listed = listed_pages(pages, count)?;
+    let font = doc.fonts_mut().helvetica();
+    let fail = |index: PdfPageIndex, error: PdfiumError| {
+        format!("{}: page {}: {error}", input.display(), index + 1)
+    };
+    for &index in &listed {
+        let mut page = doc.pages().get(index).map_err(|e| fail(index, e))?;
+        let number = start + u32::from(index);
+        let mut text = PdfPageTextObject::new(&doc, number, font, PdfPoints::new(10.0))
+            .map_err(|e| fail(index, e))?;
+        let width = text.bounds().map_err(|e| fail(index, e))?.width();
+        // shortcut: a page turned by /Rotate 90 or 270 gets its number on the unrotated bottom
+        // edge (so it reads sideways); place it on the shown bottom when users ask.
+        text.translate((page.width() - width) / 2.0, PdfPoints::new(36.0))
+            .map_err(|e| fail(index, e))?;
+        page.objects_mut()
+            .add_text_object(text)
+            .map_err(|e| fail(index, e))?;
     }
     save(&doc, out)?;
     Ok(listed.len() as u32)
