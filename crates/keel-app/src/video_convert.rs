@@ -837,7 +837,7 @@ fn reserve_output(path: &Path, format: Format) -> std::io::Result<PathBuf> {
 }
 
 /// Runs ffmpeg, passing each `out_time_us` to `on_time`, and kills it on cancel.
-fn convert(
+pub(crate) fn convert(
     ffmpeg: &Path,
     args: &[OsString],
     cancel: &AtomicBool,

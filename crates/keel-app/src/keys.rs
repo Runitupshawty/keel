@@ -259,6 +259,8 @@ pub enum Action {
         /// Turn and mute for MP4, WebM and GIF.
         edit: crate::video_convert::Edit,
     },
+    /// Join the selected clips, in selection order, into one file without re-encoding.
+    JoinMedia,
     MergePdfs,
     /// The Merge PDFs dialog's answer: `src` in page order, `name` the new file's name.
     MergePdfsInto {

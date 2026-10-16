@@ -4200,6 +4200,30 @@ fn merge_pdfs_opens_from_two_selected_pdfs() {
     assert_eq!(names.len(), 3, "nothing written");
 }
 
+/// Join into one file shows in the context menu only with two or more media files selected
+/// and starts a join job; clips that ffprobe cannot read leave no output.
+#[test]
+fn join_media_starts_a_job_from_two_selected_clips() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.mp4", "b.mp4", "notes.txt"] {
+        std::fs::write(dir.path().join(name), b"not really a video").unwrap();
+    }
+    let mut h = app(dir.path(), dir.path());
+    right_click_row(&mut h, "a.mp4");
+    assert!(!has(&h, "Join into one file"), "one clip is not enough");
+    key(&mut h, NONE, Key::Escape);
+    sm(&mut h).tab_mut(0).click("a.mp4", false, false);
+    sm(&mut h).tab_mut(0).click("b.mp4", true, false);
+    right_click_row(&mut h, "a.mp4");
+    click(&mut h, "Join into one file");
+    let job = s(&h).jobs.list.last().expect("a join job");
+    assert_eq!(job.title, "Joining 2 items");
+    assert!(wait(&mut h, 30, &job_done));
+    assert!(matches!(s(&h).jobs.list.last().unwrap().done, Some(Err(_))));
+    let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(names.len(), 3, "nothing written");
+}
+
 /// Make PDF from images… shows in the context menu only when every target is an image;
 /// nothing is made.
 #[test]

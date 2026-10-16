@@ -767,6 +767,15 @@ pub fn context_menu(
         }
         if entry.is_some() && {
             let targets = tab.targets();
+            targets.len() >= 2
+                && targets.iter().all(|e| {
+                    e.kind != keel_vfs::Kind::Dir && crate::video_convert::supported(&e.path)
+                })
+        } {
+            item(ui, tr("menu.join_media"), "", Action::JoinMedia);
+        }
+        if entry.is_some() && {
+            let targets = tab.targets();
             targets.len() >= 2 && targets.iter().all(|e| crate::pdf_merge::is_pdf(&e.path))
         } {
             item(ui, tr("menu.merge_pdfs"), "", Action::MergePdfs);
