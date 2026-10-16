@@ -643,3 +643,75 @@ fn live_ftp_round_trip() {
     *tls::TEST_FILE.lock() = None;
     eprintln!("live {protocol:?} round trip in {:?}", start.elapsed());
 }
+
+/// A name the provider cannot address (a line break) refuses the delete up front.
+#[test]
+fn remove_refuses_a_name_with_a_line_break_before_deleting_anything() {
+    for mlsd in [true, false] {
+        let server = Server::start(Options {
+            listed: vec!["Icon\r".into()],
+            ..options(mlsd)
+        });
+        put(&server.root, "doomed/a.txt", b"keep me");
+        let id = if mlsd { "cr-mlsd" } else { "cr-list" };
+        let (p, _events) = provider_for(&server, id);
+        assert!(names(&p, &at(id, "/doomed")).contains(&"Icon\r".to_owned()));
+        let e = p.remove(&at(id, "/doomed")).unwrap_err();
+        assert!(format!("{e:#}").ends_with("nothing was deleted"), "{e:#}");
+        assert!(server.path("doomed/a.txt").exists());
+    }
+}
+
+/// Without `MLST` a file's entry comes from its folder's listing, where a link shows its
+/// own size: `SIZE` gives the target's, so a download of it checks out.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_file_reports_its_targets_size() {
+    for mlsd in [true, false] {
+        let server = Server::start(options(mlsd));
+        put(&server.root, "ln/target.bin", &[5; 3000]);
+        std::os::unix::fs::symlink("target.bin", server.path("ln/link.bin")).unwrap();
+        let id = if mlsd { "link-mlsd" } else { "link-list" };
+        let (p, _events) = provider_for(&server, id);
+        let link = at(id, "/ln/link.bin");
+        let listed = p.list(&at(id, "/ln")).unwrap();
+        let entry = listed.iter().find(|e| e.name == "link.bin").unwrap();
+        assert_eq!(
+            (entry.is_link, entry.kind == Kind::File, entry.size),
+            (true, true, 3000)
+        );
+        let entry = p.stat(&link).unwrap();
+        assert_eq!((entry.is_link, entry.size), (true, 3000), "mlsd {mlsd}");
+        let copy = p.local_copy(&link).unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), [5; 3000]);
+    }
+}
+
+/// The stale-staging sweep lists a folder on its first upload only.
+#[test]
+fn upload_sweeps_each_folder_once() {
+    let server = Server::start(options(false));
+    let (p, _events) = provider_for(&server, "sweep-host");
+    let stale = |name: &str| {
+        put(&server.root, &format!("up/{name}"), b"x");
+        let old = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(server.path(&format!("up/{name}")))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    let upload = |name: &str| {
+        let mut w = p.write(&at("sweep-host", &format!("/up/{name}"))).unwrap();
+        w.write_all(b"data").unwrap();
+        w.flush().unwrap();
+    };
+    stale("first.txt.keel-partial-1-0");
+    upload("a.txt");
+    assert!(!server.path("up/first.txt.keel-partial-1-0").exists());
+    stale("second.txt.keel-partial-1-1");
+    upload("b.txt");
+    assert!(server.path("up/second.txt.keel-partial-1-1").exists());
+    assert!(server.path("up/b.txt").exists());
+}

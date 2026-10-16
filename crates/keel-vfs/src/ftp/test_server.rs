@@ -1,6 +1,7 @@
 //! A small FTP server for the provider tests: passive mode (`PASV`, `EPSV`), UNIX `LIST`
-//! output (dot files with `-a`), optional `MLSD`/`MLST`, `REST`, `APPE`, explicit TLS
-//! (`AUTH TLS`, `PROT P` data connections), serving a temporary folder on 127.0.0.1.
+//! output (dot files with `-a`, symbolic links as links), optional `MLSD`/`MLST`, `REST`,
+//! `APPE`, explicit TLS (`AUTH TLS`, `PROT P` data connections), serving a temporary
+//! folder on 127.0.0.1.
 //! One thread per control connection; it stops with the test process.
 
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -379,8 +380,12 @@ impl Session {
                             continue;
                         }
                         let m = e.metadata()?;
+                        let shown = match m.is_symlink() {
+                            true => format!("{name} -> {}", fs::read_link(e.path())?.display()),
+                            false => name.clone(),
+                        };
                         text.push_str(&match cmd.as_str() {
-                            "LIST" => unix_line(&name, &m),
+                            "LIST" => unix_line(&shown, &m),
                             _ => mlsd_line(&name, &m),
                         });
                     }
@@ -403,7 +408,7 @@ impl Session {
                         self.reply("500 unknown command")?;
                         continue;
                     }
-                    match self.local(arg).and_then(|p| fs::metadata(p).ok()) {
+                    match self.local(arg).and_then(|p| fs::symlink_metadata(p).ok()) {
                         Some(m) => {
                             let line = mlsd_line(arg, &m);
                             let text = format!("250-facts\r\n {}250 End", line);
@@ -518,7 +523,11 @@ impl Session {
 
 fn unix_line(name: &str, m: &fs::Metadata) -> String {
     let t = chrono::DateTime::<chrono::Utc>::from(m.modified().unwrap());
-    let kind = if m.is_dir() { 'd' } else { '-' };
+    let kind = match () {
+        _ if m.is_symlink() => 'l',
+        _ if m.is_dir() => 'd',
+        _ => '-',
+    };
     format!(
         "{kind}rw-r--r--    1 1000     1000     {:>8} {} {}\r\n",
         m.len(),
@@ -529,7 +538,11 @@ fn unix_line(name: &str, m: &fs::Metadata) -> String {
 
 fn mlsd_line(name: &str, m: &fs::Metadata) -> String {
     let t = chrono::DateTime::<chrono::Utc>::from(m.modified().unwrap());
-    let kind = if m.is_dir() { "dir" } else { "file" };
+    let kind = match () {
+        _ if m.is_symlink() => "OS.unix=slink",
+        _ if m.is_dir() => "dir",
+        _ => "file",
+    };
     format!(
         "type={kind};size={};modify={}; {}\r\n",
         m.len(),
