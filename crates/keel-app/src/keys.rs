@@ -265,6 +265,14 @@ pub enum Action {
         src: PathBuf,
         ranges: Option<String>,
     },
+    RotatePdfPages,
+    RemovePdfPages,
+    /// The PDF pages dialog's answer: `pages` like `1-3,5,7-`, `None` for every page.
+    PdfPagesInto {
+        src: PathBuf,
+        op: crate::pdf_pages::PageOp,
+        pages: Option<String>,
+    },
     ZipTo {
         zip: PathBuf,
         src: Vec<PathBuf>,

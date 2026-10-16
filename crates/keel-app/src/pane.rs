@@ -776,6 +776,8 @@ pub fn context_menu(
             targets.len() == 1 && crate::pdf_merge::is_pdf(&targets[0].path)
         } {
             item(ui, "Split PDF…", "", Action::SplitPdf);
+            item(ui, "Rotate pages…", "", Action::RotatePdfPages);
+            item(ui, "Remove pages…", "", Action::RemovePdfPages);
         }
         ui.separator();
         item(ui, tr("menu.copy"), "Ctrl+C", Action::Copy);

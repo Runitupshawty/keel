@@ -2868,7 +2868,7 @@ impl AppState {
                 self.undo.refuse("PDF merge");
                 self.jobs.merge_pdfs(src, name, self.tx.clone());
             }
-            Action::SplitPdf => {
+            a @ (Action::SplitPdf | Action::RotatePdfPages | Action::RemovePdfPages) => {
                 let paths = self.target_paths(p);
                 let [path] = &paths[..] else {
                     return self.toasts.error("Select one local PDF");
@@ -2879,11 +2879,22 @@ impl AppState {
                 else {
                     return self.toasts.error("Select one local PDF");
                 };
-                self.dialog = Some(Dialog::SplitPdf(crate::pdf_split::SplitDialog::new(src)));
+                use crate::pdf_pages::{PageOp, PagesDialog};
+                self.dialog = Some(match a {
+                    Action::SplitPdf => Dialog::SplitPdf(crate::pdf_split::SplitDialog::new(src)),
+                    Action::RotatePdfPages => {
+                        Dialog::PdfPages(PagesDialog::new(src, PageOp::Rotate(90)))
+                    }
+                    _ => Dialog::PdfPages(PagesDialog::new(src, PageOp::Remove)),
+                });
             }
             Action::SplitPdfInto { src, ranges } => {
                 self.undo.refuse("PDF split");
                 self.jobs.split_pdf(src, ranges, self.tx.clone());
+            }
+            Action::PdfPagesInto { src, op, pages } => {
+                self.undo.refuse("PDF page edit");
+                self.jobs.pdf_pages(src, op, pages, self.tx.clone());
             }
             Action::AddToZip | Action::CompressToZip => {
                 let Some(dir) = self.tab(p).dir.to_local_path() else {

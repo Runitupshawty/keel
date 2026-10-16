@@ -19,6 +19,10 @@ const CHILD_ARG: &str = "--pdf-text-child";
 pub(crate) const MERGE_ARG: &str = "--pdf-merge-child";
 /// The split child's argument: `--pdf-split-child <input> <out_dir> [ranges]`.
 pub(crate) const SPLIT_ARG: &str = "--pdf-split-child";
+/// The rotate child's argument: `--pdf-rotate-child <input> <out> <degrees> [pages]`.
+pub(crate) const ROTATE_ARG: &str = "--pdf-rotate-child";
+/// The remove-pages child's argument: `--pdf-remove-pages-child <input> <out> <pages>`.
+pub(crate) const REMOVE_ARG: &str = "--pdf-remove-pages-child";
 /// How long past the text cap a child may run before it is killed. Must stay below keel_core's
 /// `ABANDON_AFTER` (5 s), so the child is killed and the reader returns before the job gives up.
 const CHILD_GRACE: Duration = Duration::from_secs(3);
@@ -150,7 +154,10 @@ pub fn isolate_pdf_text(program: PathBuf) {
 /// `--pdf-text-child ...`, binds pdfium beside the executable, reads the PDF, writes the
 /// result to stdout and exits; as `--pdf-merge-child <out> <inputs>...` it merges the inputs
 /// into `out` for `merge_pdfs_cancellable` instead, as `--pdf-split-child <input> <out_dir>
-/// [ranges]` it splits for `split_pdf_cancellable`; otherwise returns at once.
+/// [ranges]` it splits for `split_pdf_cancellable`, as `--pdf-rotate-child <input> <out>
+/// <degrees> [pages]` it rotates for `rotate_pdf_cancellable`, as `--pdf-remove-pages-child
+/// <input> <out> <pages>` it removes pages for `remove_pages_cancellable`; otherwise returns
+/// at once.
 pub fn pdf_text_child() {
     use std::io::Write;
     let mut args = std::env::args_os().skip(1);
@@ -160,6 +167,12 @@ pub fn pdf_text_child() {
     }
     if first.as_deref() == Some(SPLIT_ARG.as_ref()) {
         split_child(args.collect());
+    }
+    if first.as_deref() == Some(ROTATE_ARG.as_ref()) {
+        pages_child(true, args.collect());
+    }
+    if first.as_deref() == Some(REMOVE_ARG.as_ref()) {
+        pages_child(false, args.collect());
     }
     if first.as_deref() != Some(CHILD_ARG.as_ref()) {
         return;
@@ -261,6 +274,48 @@ fn split_child(args: Vec<std::ffi::OsString>) -> ! {
             ),
             Err(why) => (2, why),
         };
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush());
+    std::process::exit(if written.is_ok() { code } else { 1 });
+}
+
+/// The rotate child (`rotate`: `<input> <out> <degrees> [pages]`) or the remove-pages child
+/// (`<input> <out> <pages>`). Exit codes: 0 done (the count `rotate_pdf` or `remove_pages`
+/// returns, on stdout), 2 failed (the reason), 64 bad arguments.
+fn pages_child(rotate: bool, args: Vec<std::ffi::OsString>) -> ! {
+    use std::io::Write;
+    let [input, out, rest @ ..] = &args[..] else {
+        std::process::exit(64);
+    };
+    let rest: Vec<Option<&str>> = rest.iter().map(|a| a.to_str()).collect();
+    let job = match (rotate, &rest[..]) {
+        (true, [Some(degrees)]) => degrees.parse().ok().map(|d| (d, None)),
+        (true, [Some(degrees), Some(pages)]) => degrees.parse().ok().map(|d| (d, Some(*pages))),
+        (false, [Some(pages)]) => Some((0, Some(*pages))),
+        _ => None,
+    };
+    let Some((degrees, pages)) = job else {
+        std::process::exit(64);
+    };
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        init(dir);
+    }
+    let (input, out) = (Path::new(input), Path::new(out));
+    let done = if rotate {
+        crate::pdf_edit::rotate_pdf(input, pages, degrees, out)
+    } else {
+        crate::pdf_edit::remove_pages(input, pages.unwrap_or_default(), out)
+    };
+    let (code, text) = match done {
+        Ok(count) => (0, count.to_string()),
+        Err(why) => (2, why),
+    };
     let mut stdout = std::io::stdout().lock();
     let written = stdout
         .write_all(text.as_bytes())
