@@ -573,6 +573,29 @@ fn command_hits(
     Ok(hits)
 }
 
+/// Runs a tool that prints one path per line and reads up to `limit + 1` of them (so a
+/// caller can tell it went past `limit`), then kills it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn command_paths(mut command: std::process::Command, limit: usize) -> anyhow::Result<Vec<PathBuf>> {
+    use std::io::BufRead;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Stdio;
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let paths: std::io::Result<Vec<PathBuf>> = (std::io::BufReader::new(stdout).split(b'\n'))
+        .take(limit.saturating_add(1))
+        .map(|line| line.map(|l| PathBuf::from(std::ffi::OsStr::from_bytes(&l))))
+        .collect();
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(paths?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{default_searcher, folder_index, walk, Fuzzy, Query, Searcher, Unavailable};
