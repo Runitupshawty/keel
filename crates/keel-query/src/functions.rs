@@ -119,6 +119,8 @@ pub enum FnKind {
     OfParent(&'static FnKind),
     /// The full path is one of these (`pathlist:`).
     PathList,
+    /// The whole name is one of these (`filelist:"a.txt|b.txt"`).
+    FileList,
     /// A function over the whole result set (`dupe:`, `unique:`, `count:`).
     Set(SetFn),
     /// A UI-state function (`sort:`, `columns:`, ...): recorded, never filters.
@@ -422,6 +424,11 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
         K::PathList,
         "the full path is one of these (`;` list)"
     ),
+    f!(
+        &["filelist"],
+        K::FileList,
+        "the whole name is one of these (`filelist:\"a.txt|b.txt\"`, `|` or `;` list; wildcards per name)"
+    ),
     // Set functions.
     f!(
         &["dupe"],
@@ -669,7 +676,7 @@ pub static UNSUPPORTED: &[(&[&str], &str)] = &[
         "a document property (Phase 15, Task 73)",
     ),
     (
-        &["filelist", "filelist-filename", "filelist-full-path", "network-index-host"],
+        &["filelist-filename", "filelist-full-path", "network-index-host"],
         "a file list function (Phase 16)",
     ),
     (

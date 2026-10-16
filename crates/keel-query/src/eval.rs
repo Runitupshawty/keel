@@ -527,6 +527,44 @@ impl Compiler<'_> {
                 }
                 return Ok(leaf(Test::PathList(set, fold), 3));
             }
+            FnKind::FileList => {
+                // Each name matches the whole name, with the term's case/wildcard settings.
+                // shortcut: one leaf per name (linear per item), use a set for huge lists.
+                let whole = Settings {
+                    anchors: Anchors {
+                        whole: true,
+                        ..s.anchors
+                    },
+                    ..*s
+                };
+                let mut alts = Vec::new();
+                for item in &t.items {
+                    if !matches!(item.op, None | Some(CmpOp::Eq)) {
+                        return Err(value_err(item, "filelist: takes file names".into()));
+                    }
+                    for name in item.text.split(['|', ';']).filter(|n| !n.is_empty()) {
+                        let name = Item {
+                            op: None,
+                            text: name.to_string(),
+                            span: item.span.clone(),
+                        };
+                        let test = self.text_test(TextProp::Name, &name, &whole)?;
+                        alts.push(leaf(
+                            Test::Text(TextProp::Name, test),
+                            text_cost(TextProp::Name, s),
+                        ));
+                    }
+                }
+                return match alts.len() {
+                    0 => Err(Error {
+                        span: t.span.clone(),
+                        kind: ErrorKind::Value,
+                        message: "filelist: needs at least one name".into(),
+                    }),
+                    1 => Ok(alts.remove(0)),
+                    _ => Ok(Node::Or(alts)),
+                };
+            }
             FnKind::Set(_) => {
                 return Err(Error {
                     span: t.span.clone(),
@@ -653,6 +691,7 @@ impl Compiler<'_> {
             | FnKind::Exists(_)
             | FnKind::OfParent(_)
             | FnKind::PathList
+            | FnKind::FileList
             | FnKind::Set(_) => Node::And(Vec::new()),
         })
     }

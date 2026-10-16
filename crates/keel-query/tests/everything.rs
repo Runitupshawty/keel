@@ -1916,6 +1916,69 @@ fn fn_pathlist() {
     check!("pathlist:\"C:\\fixture\\red;blue.txt\"", ["red;blue.txt"]);
 }
 
+#[test]
+fn filelist_matches_whole_names_from_a_pipe_list() {
+    check!("filelist:\"readme|NOTES.txt\"", ["Notes.TXT", "README"]);
+    // Whole names only: no substrings, no longer names.
+    check!("filelist:\"123|tool|report.pdf.bak|eadme\"", []);
+}
+
+#[test]
+fn filelist_accepts_semicolons() {
+    check!("filelist:readme;photo.jpg", ["README", "photo.jpg"]);
+    // Quoted too, so a name with `;` cannot be listed.
+    check!("filelist:\"readme;tool.exe\"", ["README", "tool.exe"]);
+    check!("filelist:\"red;blue.txt\"", []);
+    check!(
+        "filelist:\"readme|photo.jpg\";tool.exe",
+        ["README", "photo.jpg", "tool.exe"]
+    );
+}
+
+#[test]
+fn filelist_honours_case_and_wildcards() {
+    check!("case:filelist:\"notes.txt|README\"", ["README"]);
+    check!(
+        "filelist:\"*.mp3|IMG_000?.png\"",
+        ["IMG_0001.PNG", "song one.mp3"]
+    );
+    check!("filelist:\"resume.docx\"", ["Résumé.docx"]);
+    check!("diacritics:filelist:\"resume.docx\"", []);
+}
+
+#[test]
+fn filelist_with_an_empty_list_is_an_error() {
+    for s in ["filelist:", "filelist:\"\"", "filelist:\"|;|\""] {
+        let e = err(s);
+        assert_eq!(e.kind, ErrorKind::Value, "{s}");
+        assert!(
+            e.message.contains("at least one name"),
+            "{s}: {}",
+            e.message
+        );
+    }
+}
+
+#[test]
+fn filelist_filename_is_still_unsupported() {
+    for s in [
+        "filelist-filename:x",
+        "filelist-full-path:x",
+        "network-index-host:x",
+    ] {
+        assert_eq!(err(s).kind, ErrorKind::Unsupported, "{s}");
+    }
+}
+
+#[test]
+fn not_filelist_excludes_the_names() {
+    check!("ext:txt !filelist:\"notes.txt|123.txt\"", ["red;blue.txt"]);
+    check!(
+        "ext:txt | filelist:readme",
+        ["123.txt", "Notes.TXT", "README", "red;blue.txt"]
+    );
+}
+
 // ---- functions: duplicates and sets ----------------------------------------------------
 
 const DM_2026_FILES: [&str; 8] = [
@@ -2236,7 +2299,7 @@ fn unsupported_functions_are_refused_with_the_reason() {
         "artist:x",
         "md5:x",
         "tag:x",
-        "filelist:x",
+        "filelist-filename:x",
     ] {
         let e = err(s);
         assert_eq!(e.kind, ErrorKind::Unsupported, "{s}");
