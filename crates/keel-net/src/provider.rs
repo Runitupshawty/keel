@@ -70,6 +70,47 @@ fn answer(r: Response) -> Result<Response> {
     }
 }
 
+/// Most entries one `node://` folder listing may hold: a peer answering `more` forever
+/// must not grow the listing without limit.
+const MAX_LISTED: usize = 1_000_000;
+
+/// Pages `fetch(after)` until the device says there is no more, failing once the
+/// listing passes `MAX_LISTED` entries or takes longer than `deadline` in all.
+fn collect_pages(
+    device: &str,
+    dir: &VPath,
+    deadline: Duration,
+    mut fetch: impl FnMut(Option<String>) -> Result<(Vec<EntryInfo>, bool)>,
+) -> Result<Vec<(Entry, Option<[u8; 32]>)>> {
+    let start = std::time::Instant::now();
+    let mut out = Vec::new();
+    let mut after = None;
+    loop {
+        ensure!(
+            start.elapsed() < deadline,
+            "listing {device} timed out after {}s",
+            deadline.as_secs()
+        );
+        let (entries, more) = fetch(after.clone())?;
+        let last = entries.last().map(|e| e.name.clone());
+        for info in entries.iter().filter(|e| valid_name(&e.name)) {
+            out.push((entry(dir.join(&info.name), info), info.content_id));
+        }
+        ensure!(
+            out.len() <= MAX_LISTED,
+            "{device} listed more than {MAX_LISTED} entries"
+        );
+        match last {
+            Some(last) if more => {
+                // A host must page forward; a repeated cursor would loop forever.
+                ensure!(after.as_ref() < Some(&last), "the device paged backwards");
+                after = Some(last);
+            }
+            _ => return Ok(out),
+        }
+    }
+}
+
 fn entry(path: VPath, info: &EntryInfo) -> Entry {
     let name = info.name.clone();
     Entry {
@@ -177,31 +218,19 @@ impl NodeProvider {
         source: &str,
         path: &str,
     ) -> Result<Vec<(Entry, Option<[u8; 32]>)>> {
-        let mut out = Vec::new();
-        let mut after = None;
-        loop {
+        let deadline = 4 * self.node.options.request_timeout;
+        collect_pages(&dir.authority, dir, deadline, |after| {
             let req = Request::List {
                 source: source.into(),
                 path: path.into(),
-                after: after.clone(),
+                after,
                 limit: PAGE_LIMIT,
             };
             let Response::Entries { entries, more } = self.request(peer, req)? else {
                 bail!("unexpected answer from the device");
             };
-            let last = entries.last().map(|e| e.name.clone());
-            for info in entries.iter().filter(|e| valid_name(&e.name)) {
-                out.push((entry(dir.join(&info.name), info), info.content_id));
-            }
-            match last {
-                Some(last) if more => {
-                    // A host must page forward; a repeated cursor would loop forever.
-                    ensure!(after.as_ref() < Some(&last), "the device paged backwards");
-                    after = Some(last);
-                }
-                _ => return Ok(out),
-            }
-        }
+            Ok((entries, more))
+        })
     }
 
     fn upload(&self, p: &VPath, exclusive: bool) -> Result<Box<dyn Write + Send>> {
@@ -500,5 +529,57 @@ impl Write for Upload {
             }
             Err(e) => Err(io::Error::other(format!("{e:#}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(from: usize, n: usize) -> Vec<EntryInfo> {
+        (from..from + n)
+            .map(|i| EntryInfo {
+                name: format!("{i:09}"),
+                is_dir: false,
+                size: 0,
+                modified: None,
+                content_id: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn endless_pages_stop_with_an_error() {
+        let dir = VPath::parse("node://peer/src").unwrap();
+        // Too many entries: the cap stops it.
+        let mut next = 0;
+        let err = collect_pages("peer", &dir, Duration::from_secs(3600), |_| {
+            next += 50_000;
+            Ok((page(next - 50_000, 50_000), true))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "peer listed more than 1000000 entries");
+        // Pages with nothing usable in them: the overall deadline stops it.
+        let mut next = 0;
+        let err = collect_pages("peer", &dir, Duration::from_millis(50), |_| {
+            next += 1;
+            std::thread::sleep(Duration::from_millis(5));
+            Ok((
+                vec![EntryInfo {
+                    name: format!("{next:09}/x"),
+                    ..page(0, 1).remove(0)
+                }],
+                true,
+            ))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        // A normal listing still completes.
+        let mut pages = vec![(page(3, 2), false), (page(0, 3), true)];
+        let all = collect_pages("peer", &dir, Duration::from_secs(5), |_| {
+            Ok(pages.pop().unwrap())
+        })
+        .unwrap();
+        assert_eq!(all.len(), 5);
     }
 }
