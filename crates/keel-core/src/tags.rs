@@ -254,10 +254,8 @@ pub(crate) fn view_of(r: &rusqlite::Row) -> rusqlite::Result<View> {
 }
 
 fn check_name(name: &str) -> Result<()> {
-    anyhow::ensure!(
-        !name.trim().is_empty() && name.trim() == name,
-        "invalid name {name:?}"
-    );
+    // The rule names received from other devices follow.
+    anyhow::ensure!(crate::sync::valid_tag_name(name), "invalid name {name:?}");
     Ok(())
 }
 

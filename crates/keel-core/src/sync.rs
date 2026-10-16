@@ -644,7 +644,11 @@ impl Library {
             return Ok(false);
         }
         let parent = match parent {
-            Some(p) => self.resolve_uid(p)?.filter(|p| *p != FAVORITES),
+            Some(p) => match self.resolve_uid(p)? {
+                Some(p) => Some(p).filter(|p| *p != FAVORITES),
+                // Its parent has not arrived: its siblings are not known yet.
+                None => return Ok(false),
+            },
             None => None,
         };
         let Some(id) = self.same_tag(name, parent)? else {
@@ -935,13 +939,17 @@ impl Library {
             let known_key = format!("sync_epoch:{device}");
             let known = self.shared.db.meta(&known_key)?;
             if known.as_deref() != Some(page.epoch.as_str()) {
-                self.shared.db.set_meta(&known_key, &page.epoch)?;
+                // The position goes back before the new log is saved: a failure between
+                // them never leaves the new log read on from the old position.
                 if known.is_some() {
                     self.shared
                         .db
                         .get()?
                         .execute("UPDATE sync_peer SET seq = 0 WHERE device = ?1", [device])?;
                     done.restart = true;
+                }
+                self.shared.db.set_meta(&known_key, &page.epoch)?;
+                if done.restart {
                     return Ok(done);
                 }
             }
@@ -989,7 +997,7 @@ impl Library {
                 _ => false,
             };
             let wins = !dead_tag
-                && winner.is_none_or(|(lamport, d)| {
+                && winner.clone().is_none_or(|(lamport, d)| {
                     let d = if d.is_empty() {
                         me.as_str()
                     } else {
@@ -1001,20 +1009,30 @@ impl Library {
                 done.stale += 1;
                 continue;
             }
-            c.execute(
-                "INSERT OR REPLACE INTO sync_key(key, lamport, device, op, live, ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            drop(c);
+            // Applied before it is stored as the winner: a failed apply is retried on the
+            // next pull instead of counting as stale.
+            tags_changed |= self.apply_op(device, &e.op, e.lamport)?;
+            // A row the apply wrote itself (a tombstone this device logs) stays.
+            let (held_lamport, held_device) = winner.unzip();
+            self.shared.db.get()?.execute(
+                "INSERT INTO sync_key(key, lamport, device, op, live, ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(key) DO UPDATE SET lamport = excluded.lamport,
+                     device = excluded.device, op = excluded.op, live = excluded.live,
+                     ts = excluded.ts
+                 WHERE sync_key.lamport IS ?7 AND sync_key.device IS ?8",
                 params![
                     key,
                     e.lamport as i64,
                     device,
                     serde_json::to_string(&e.op)?,
                     e.op.live(),
-                    crate::now()
+                    crate::now(),
+                    held_lamport,
+                    held_device
                 ],
             )?;
-            drop(c);
-            tags_changed |= self.apply_op(device, &e.op, e.lamport)?;
             match &e.op {
                 SyncOp::Tag { uid, .. } => {
                     touched.tags.insert(self.canon_uid(uid)?);
@@ -1088,7 +1106,13 @@ impl Library {
         let mut candidate = name.to_owned();
         let mut n = 2;
         while taken(&candidate)? {
-            candidate = format!("{name} ({n})");
+            // The name is cut (on a character) so it stays within the name limit.
+            let suffix = format!(" ({n})");
+            let mut end = name.len().min(MAX_NAME.saturating_sub(suffix.len()));
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            candidate = format!("{}{suffix}", &name[..end]);
             n += 1;
         }
         Ok(candidate)
@@ -1104,13 +1128,25 @@ impl Library {
                 color,
                 parent,
             } => {
-                let parent = match parent {
-                    Some(p) => self.resolve_uid(p)?.filter(|p| *p != FAVORITES),
-                    None => None,
+                // `waiting`: the parent has not arrived; `fix_parents` nests it later.
+                let (parent, waiting) = match parent {
+                    Some(p) => match self.resolve_uid(p)? {
+                        Some(p) => (Some(p).filter(|p| *p != FAVORITES), false),
+                        None => (None, true),
+                    },
+                    None => (None, false),
                 };
                 match self.resolve_uid(uid)? {
                     Some(FAVORITES) => Ok(false),
                     Some(id) => {
+                        let parent = match waiting {
+                            true => self.shared.db.get()?.query_row(
+                                "SELECT parent FROM tag WHERE id = ?1",
+                                [id],
+                                |r| r.get(0),
+                            )?,
+                            false => parent,
+                        };
                         let parent = match parent {
                             Some(p) if self.tag_tree(id)?.contains(&p) => None,
                             p => p,
@@ -1123,7 +1159,11 @@ impl Library {
                         Ok(true)
                     }
                     None => {
-                        let same = self.same_tag(name, parent)?;
+                        let same = match waiting {
+                            true => None,
+                            false => self.same_tag(name, parent)?,
+                        };
+                        let name = self.free_name(name, parent, None)?;
                         let c = self.shared.db.get()?;
                         match same {
                             // The same tag made on both devices: one tag here.
@@ -1374,6 +1414,7 @@ impl Library {
         for op in rows {
             let Ok(SyncOp::Tag {
                 uid,
+                name,
                 parent: Some(parent),
                 ..
             }) = serde_json::from_str(&op)
@@ -1383,10 +1424,11 @@ impl Library {
             let (Some(id), Some(p)) = (self.resolve_uid(&uid)?, self.resolve_uid(&parent)?) else {
                 continue;
             };
-            let (current, name): (Option<TagId>, String) = self.shared.db.get()?.query_row(
-                "SELECT parent, name FROM tag WHERE id = ?1",
+            // The received name: it may have been made free at the top meanwhile.
+            let current: Option<TagId> = self.shared.db.get()?.query_row(
+                "SELECT parent FROM tag WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )?;
             if current != Some(p) && p != FAVORITES && !self.tag_tree(id)?.contains(&p) {
                 let name = self.free_name(&name, Some(p), Some(id))?;
