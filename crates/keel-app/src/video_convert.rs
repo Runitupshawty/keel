@@ -439,7 +439,7 @@ fn known_encoder(ffmpeg: &Path, name: &str) -> Option<bool> {
 
 /// Whether this ffmpeg lists the encoder `name`. Runs `-encoders` with keel-core's tool
 /// timeout; only a successful listing is cached, so a failed probe is retried next time.
-fn has_encoder(ffmpeg: &Path, name: &str) -> bool {
+pub(crate) fn has_encoder(ffmpeg: &Path, name: &str) -> bool {
     if let Some(known) = known_encoder(ffmpeg, name) {
         return known;
     }
