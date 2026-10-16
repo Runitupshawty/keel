@@ -327,8 +327,12 @@ pub fn ui(
                     };
                     let text = egui::RichText::new(format!("{label}{arrow}")).strong();
                     let name = match sort {
-                        (k, true) if k == key => format!("{label}, sorted ascending"),
-                        (k, false) if k == key => format!("{label}, sorted descending"),
+                        (k, true) if k == key => {
+                            tr("view_details.sorted_ascending").replace("{name}", label)
+                        }
+                        (k, false) if k == key => {
+                            tr("view_details.sorted_descending").replace("{name}", label)
+                        }
                         _ => label.to_owned(),
                     };
                     let r = ui.add(egui::Button::new(text).frame(false));
@@ -401,10 +405,12 @@ pub fn ui(
                                         ui.add_space(tab.depth(e) as f32 * INDENT);
                                         if e.kind == Kind::Dir {
                                             let open = tab.is_expanded(&e.name);
-                                            let r = triangle(ui, open, muted).named(&format!(
-                                                "{} {shown}",
-                                                if open { "Collapse" } else { "Expand" }
-                                            ));
+                                            let verb = match open {
+                                                true => "view_details.collapse",
+                                                false => "view_details.expand",
+                                            };
+                                            let r = triangle(ui, open, muted)
+                                                .named(&tr(verb).replace("{name}", shown));
                                             let r =
                                                 r.on_hover_text(tr("view_details.alt_click_tip"));
                                             if r.clicked() {
@@ -426,7 +432,7 @@ pub fn ui(
                                             egui::Image::new(crate::icons::lock())
                                                 .fit_to_exact_size(egui::vec2(12.0, 12.0)),
                                         )
-                                        .on_hover_text("Password-protected");
+                                        .on_hover_text(tr("view_details.password_protected"));
                                     }
                                     match &mut renaming {
                                         Some((name, text)) if *name == e.name => {
@@ -498,14 +504,19 @@ pub fn ui(
                                             unreachable!("filtered")
                                         };
                                         ui.label(
-                                            egui::RichText::new("offline").small().color(muted),
+                                            egui::RichText::new(tr("view_details.offline"))
+                                                .small()
+                                                .color(muted),
                                         )
                                         .on_hover_text(
-                                            format!(
-                                                "{} is {}: listed from the library index",
-                                                s.label,
-                                                crate::library::offline_text(last_seen, reason)
-                                            ),
+                                            tr("view_details.offline_tip")
+                                                .replace("{name}", &s.label)
+                                                .replace(
+                                                    "{state}",
+                                                    &crate::library::offline_text(
+                                                        last_seen, reason,
+                                                    ),
+                                                ),
                                         );
                                     }
                                 };
@@ -652,7 +663,7 @@ pub fn ui(
                                 let fav = on.contains(&FAVORITES);
                                 let star =
                                     egui::Button::new(if fav { "★" } else { "☆" }).frame(false);
-                                if ui.add(star).tip("Favorite (Ctrl+D)").clicked() {
+                                if ui.add(star).tip(tr("view_details.favorite_tip")).clicked() {
                                     out.push(Action::Library(crate::library::LibCmd::TagPaths {
                                         paths: vec![e.path.clone()],
                                         tag: FAVORITES,
@@ -786,9 +797,8 @@ fn header_chooser(
 pub fn group_header(ui: &mut egui::Ui, label: &str, count: usize, muted: egui::Color32) {
     ui.label(egui::RichText::new(label).strong());
     ui.add_space(6.0);
-    let items = if count == 1 { "item" } else { "items" };
     ui.label(
-        egui::RichText::new(format!("{count} {items}"))
+        egui::RichText::new(crate::i18n::items(count))
             .small()
             .color(muted),
     );

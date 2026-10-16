@@ -4,9 +4,11 @@
 //! chip shows its term. Every chip is a Tab stop with a name of its own, and Space (or
 //! Enter) toggles the focused one.
 //!
-//! Only egui and `crate::chips`: keel-web shares this file by path.
+//! Only egui, `crate::chips` and `crate::i18n::tr`: keel-web shares this file by path (its
+//! `i18n` keeps the English).
 
 use crate::chips::{self, Chip, Group};
+use crate::i18n::tr;
 
 /// Tags offered at most (more are typed: `tag:name`).
 const MAX_TAGS: usize = 12;
@@ -58,8 +60,8 @@ pub fn chip_row(ui: &mut egui::Ui, query: &mut String, offer: &Offer) -> bool {
                     .corner_radius(8.0),
             )
             .on_hover_text(match on {
-                true => "Words also match the text inside documents. Off adds contents:off",
-                false => "Names only (contents:off). On searches the text inside documents too",
+                true => tr("chip_row.contents_on_tip"),
+                false => tr("chip_row.contents_off_tip"),
             });
         let name = contents.name();
         r.widget_info(|| {
@@ -145,9 +147,9 @@ fn ext_field(ui: &mut egui::Ui, query: &mut String) {
             .hint_text("ext"),
     );
     r.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Type: another extension")
+        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, tr("chip_row.ext_name"))
     });
-    let r = r.on_hover_text("Type an extension and press Enter: ext:<extension>");
+    let r = r.on_hover_text(tr("chip_row.ext_tip"));
     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         if let Some(c) = Chip::ext(&text).filter(|c| !chips::is_on(query, c)) {
             *query = chips::toggle(query, &c);

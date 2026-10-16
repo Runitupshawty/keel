@@ -169,6 +169,8 @@ library_crumb = "Biblioteca › {name}"
 filter = "Filtro"
 filter_hint = "escribe para filtrar"
 clear_filter = "Borrar filtro (Esc)"
+add_to_collection = "Añadir a la colección"
+remove_from_collection = "Quitar de la colección"
 
 [tab]
 favorites = "Favoritos"
@@ -2278,6 +2280,14 @@ copies_tip = "Copias del contenido y dominios de fallo que abarcan (archivos con
 tags = "Etiquetas"
 alt_click_tip = "Alt+clic: también cada carpeta interior"
 listing_tip = "Listando esta carpeta"
+collapse = "Contraer {name}"
+expand = "Expandir {name}"
+password_protected = "Protegido con contraseña"
+sorted_ascending = "{name}, orden ascendente"
+sorted_descending = "{name}, orden descendente"
+offline = "sin conexión"
+offline_tip = "{name} está {state}: se muestra desde el índice de la biblioteca"
+favorite_tip = "Favorito (Ctrl+D)"
 
 # Undo: the toasts, the palette entry and the questions (undo.rs).
 [undo]
@@ -2558,6 +2568,9 @@ restore_title = "Restaurar la biblioteca"
 backup_filter = "Copia de seguridad de Keel"
 tag_outside_mac = "Añade la unidad de la carpeta a la biblioteca para etiquetar elementos que no están en este Mac"
 tag_outside = "Añade la unidad de la carpeta a la biblioteca para etiquetarla"
+error = "Biblioteca: {error}"
+opened_here = "Biblioteca: {note}; se abrió en esta ventana"
+no_documents = "No se encontró la carpeta Documentos"
 
 [library_text]
 offline = "sin conexión (visto por última vez {seen})"
@@ -2973,6 +2986,8 @@ clear_temporary = "Vaciar las temporales (este proceso)"
 new = "Nueva colección…"
 eject_failed = "No se pudo empezar a expulsar"
 only_folders = "Solo se pueden añadir carpetas a la barra lateral"
+ejecting = "Expulsando {name}…"
+eject_error = "No se pudo expulsar {name}: {error}"
 
 [palette_collections]
 add_to = "Añadir a la colección: {name}"
@@ -2993,6 +3008,7 @@ sign_in = "Iniciar sesión"
 gone = "Esa cuenta en la nube ya no está configurada"
 link_cloud_only = "Copiar enlace funciona con archivos en la nube"
 link_busy = "Copiar enlace: responde primero a la pregunta abierta y vuelve a pedirlo para {name}"
+copy_link_error = "Copiar enlace: {error}"
 
 # The file list's Export results dialog, pickers and toasts (filelist_ui.rs).
 [filelist_ui]
@@ -3014,3 +3030,48 @@ load_failed = "Lista de archivos: {error}"
 exported_one = "Se exportó 1 fila a {path}"
 exported = "Se exportaron {n} filas a {path}"
 export_failed = "Exportar: {error}"
+
+# Gallery view: the size buttons, the date toggle and its headers (view_media.rs).
+[view_media]
+tile_size_tip = "Tamaño de las miniaturas (Ctrl+rueda)"
+dates = "Fechas"
+dates_tip = "Agrupar las fotos por el día en que se tomaron"
+other_files = "Carpetas y otros archivos"
+
+# The context menu's tag color dots and the Tags… button (tag_dots.rs).
+[tag_dots]
+tags_button = "Etiquetas…"
+tag_color = "Etiquetar {color}"
+untag_color = "Quitar la etiqueta {color}"
+tags_list = "Etiquetas: {names}"
+finder_error = "Etiquetas de Finder: {error}"
+gray = "Gris"
+green = "Verde"
+purple = "Morado"
+blue = "Azul"
+yellow = "Amarillo"
+red = "Rojo"
+orange = "Naranja"
+none = "Ninguno"
+
+# The size chart's empty state and hover tip (treemap/widget.rs).
+[treemap_chart]
+empty = "Nada que mostrar: aún no se conoce ningún tamaño aquí"
+share_of = "{size}, {pct} % de {name}"
+shown_folder = "la carpeta mostrada"
+share_of_all = "{pct} % de todo lo mostrado"
+besides = "Lo que contiene la carpeta además de los elementos mostrados"
+file_type = "Tipo: .{ext}"
+
+# The library search's filter chips (chip_row.rs; keel-web keeps the English).
+[chip_row]
+contents_on_tip = "Las palabras también coinciden con el texto dentro de los documentos. Desactivado añade contents:off"
+contents_off_tip = "Solo nombres (contents:off). Activado busca también el texto dentro de los documentos"
+ext_name = "Tipo: otra extensión"
+ext_tip = "Escribe una extensión y pulsa Intro: ext:<extensión>"
+
+# Windows: More options, the shell's own menu (shell_menu.rs).
+[shell_menu]
+not_local = "El menú de Windows funciona con archivos de una sola carpeta de este equipo"
+select_first = "Selecciona primero archivos o carpetas"
+error = "Más opciones: {error}"

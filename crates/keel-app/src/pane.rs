@@ -730,7 +730,7 @@ pub fn context_menu(
             ui.ctx().data(|d| d.get_temp(collections_id())).flatten();
         if let Some(collections) = collections {
             use crate::library::LibCmd;
-            ui.menu_button("Add to collection", |ui| {
+            ui.menu_button(tr("pane.add_to_collection"), |ui| {
                 for c in &collections {
                     let add = Action::Library(LibCmd::AddToCollection(c.id));
                     item(ui, &c.name, "", add);
@@ -739,11 +739,11 @@ pub fn context_menu(
                     ui.separator();
                 }
                 let new = Action::Library(LibCmd::NewCollection { add: true });
-                item(ui, "New collection…", "", new);
+                item(ui, tr("sidebar_collections.new"), "", new);
             });
             if tab.collection().is_some() {
                 let remove = Action::Library(LibCmd::RemoveFromCollection);
-                item(ui, "Remove from collection", "", remove);
+                item(ui, tr("pane.remove_from_collection"), "", remove);
             }
         }
         if let Some(e) = entry.filter(|e| crate::jobs::is_archive_file(e)) {

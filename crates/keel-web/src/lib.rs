@@ -30,6 +30,23 @@ mod app;
 #[cfg(target_arch = "wasm32")]
 #[path = "../../keel-app/src/chip_row.rs"]
 mod chip_row;
+/// `crate::i18n::tr` for the shared chip row: the web client keeps keel-app's English.
+#[cfg(target_arch = "wasm32")]
+mod i18n {
+    pub fn tr(key: &str) -> &str {
+        match key {
+            "chip_row.contents_on_tip" => {
+                "Words also match the text inside documents. Off adds contents:off"
+            }
+            "chip_row.contents_off_tip" => {
+                "Names only (contents:off). On searches the text inside documents too"
+            }
+            "chip_row.ext_name" => "Type: another extension",
+            "chip_row.ext_tip" => "Type an extension and press Enter: ext:<extension>",
+            _ => key,
+        }
+    }
+}
 /// `window.__keel` for tests/web-e2e: only with the `e2e` feature and `?e2e=1`.
 #[cfg(all(target_arch = "wasm32", feature = "e2e"))]
 mod e2e;

@@ -6,6 +6,7 @@ use super::layout::{self, Dir, Layout, R};
 use super::radial::{self, Partition};
 use super::shade::{self, Options};
 use super::tree::{NodeId, Tree, SPECIAL};
+use crate::i18n::tr;
 use egui::{
     Color32, ColorImage, EventFilter, Key, Mesh, Modifiers, PointerButton, Pos2, Rect, Response,
     Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
@@ -339,7 +340,7 @@ impl TreemapView {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Nothing to show: no sizes known here yet",
+                tr("treemap_chart.empty"),
                 egui::FontId::proportional(14.0),
                 ui.visuals().weak_text_color(),
             );
@@ -371,25 +372,26 @@ impl TreemapView {
                 100.0 * bytes as f64 / of as f64
             }
         };
-        ui.label(format!(
-            "{}, {:.1} % of {}",
-            crate::view_details::size_text_of(bytes),
-            pct(root.total),
-            if root.label.is_empty() {
-                "the shown folder"
-            } else {
-                &root.label
-            }
-        ));
+        let of = match root.label.is_empty() {
+            true => tr("treemap_chart.shown_folder"),
+            false => root.label.as_str(),
+        };
+        ui.label(
+            tr("treemap_chart.share_of")
+                .replace("{size}", &crate::view_details::size_text_of(bytes))
+                .replace("{pct}", &format!("{:.1}", pct(root.total)))
+                .replace("{name}", of),
+        );
         if self.root != 0 {
-            ui.label(format!("{:.1} % of everything shown", pct(t.node(0).total)));
+            let all = format!("{:.1}", pct(t.node(0).total));
+            ui.label(tr("treemap_chart.share_of_all").replace("{pct}", &all));
         }
         if t.node(n).synthetic {
-            ui.weak("What the folder holds besides the items shown");
+            ui.weak(tr("treemap_chart.besides"));
         }
         let key = t.key_of(n);
         if t.is_leaf(n) && !key.is_empty() && !key.starts_with(SPECIAL) {
-            ui.label(format!("Type: .{key}"));
+            ui.label(tr("treemap_chart.file_type").replace("{ext}", key));
         }
     }
 
