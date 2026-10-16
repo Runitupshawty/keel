@@ -127,7 +127,7 @@ error. Without it, a file edited in place with its time kept is never synced.
 
 The cost: every matching file is read in full on both sides, so a preview takes about as
 long as reading both trees. Cancel stops the preview with an error. The window's
-**Sync folders…** has no checkbox for it yet.
+**Sync folders…** has it as the **Compare contents** checkbox.
 
 ## Running
 
@@ -235,10 +235,12 @@ for each SRC file that will go (after all the copy lines), and the summary ends 
 With two panes open, each on a local folder, run **Sync folders…** from the command
 palette (it has no default key). SRC is the active pane's folder and DST the other
 pane's; **Swap** turns them round. Pick Copy, Mirror, Two-way or Archive, optionally type names to
-exclude (separated by spaces or commas, as `--exclude` takes them), and press
+exclude (separated by spaces or commas, as `--exclude` takes them), optionally tick
+**Compare contents** (the CLI's [`--checksum`](#comparing-contents): slower, as files whose
+size and time match are read on both sides), and press
 **Preview**. The preview runs in the background (with a Cancel button) and shows the
 totals and up to 1,000 steps. **Sync** runs exactly that preview as a job you can cancel
-from the jobs list; changing the mode, the folders or the excludes clears the preview
+from the jobs list; changing the mode, the folders, the excludes or Compare contents clears the preview
 first. A mirror asks "Move N items to the Trash?" before it runs, and an archive asks
 "Move N source files to the Trash after they are copied?" (the rules of
 [Archive](#archive) apply). When the job ends, a toast gives the counts (with the source
