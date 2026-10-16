@@ -61,6 +61,7 @@ mod pdf_images; // Save a PDF's pages as PNG images from the file list
 mod pdf_merge; // Merge PDFs from the file list
 mod pdf_pages; // Rotate or remove a PDF's pages from the file list
 mod pdf_split; // Split a PDF from the file list
+mod pdf_text; // Save a PDF's page text as a .txt file from the file list
 mod permanent_delete; // Task 85: Delete permanently
 mod platform;
 mod preview_panel;

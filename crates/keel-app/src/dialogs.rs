@@ -89,6 +89,7 @@ pub enum Dialog {
     ImagesToPdf(crate::pdf_from_images::ImagesPdfDialog),
     SplitPdf(crate::pdf_split::SplitDialog),
     PdfImages(crate::pdf_images::ImagesDialog),
+    PdfText(crate::pdf_text::TextDialog),
     PdfPages(crate::pdf_pages::PagesDialog),
     /// Backlog 8: Sync folders… (`folder_sync_ui`).
     FolderSync(Box<crate::folder_sync_ui::SyncDialog>),
@@ -387,6 +388,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
             Dialog::ImagesToPdf(d) => out = crate::pdf_from_images::ui(ui, d, &mut cancel),
             Dialog::SplitPdf(d) => out = crate::pdf_split::ui(ui, d, &mut cancel),
             Dialog::PdfImages(d) => out = crate::pdf_images::ui(ui, d, &mut cancel),
+            Dialog::PdfText(d) => out = crate::pdf_text::ui(ui, d, &mut cancel),
             Dialog::PdfPages(d) => out = crate::pdf_pages::ui(ui, d, &mut cancel),
             Dialog::FolderSync(d) => out = crate::folder_sync_ui::ui(ui, d, &mut cancel),
             Dialog::FolderOp(d) => out = crate::folder_ops::ui(ui, d, &mut cancel),

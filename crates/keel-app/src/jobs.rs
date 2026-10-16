@@ -668,6 +668,29 @@ impl Jobs {
         self.mark_stop_on_exit(id)
     }
 
+    /// Save a PDF's text as a .txt file: a toast names the new file and the PDF's folder is
+    /// refreshed.
+    pub fn pdf_text(&mut self, src: PathBuf, pages: Option<String>, tx: Sender<Msg>) -> u64 {
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let name = src.file_name().unwrap_or_default().to_string_lossy();
+        let id = self.spawn(
+            format!("Saving the text of {name}"),
+            tx,
+            move |report, cancel| {
+                let (out, count) = crate::pdf_text::run(&src, pages.as_deref(), report, cancel)?;
+                let into = out.file_name().unwrap_or_default().to_string_lossy();
+                let note = format!("Saved the text of {count} pages to {into}");
+                send(&ntx, &ctx, Msg::Note(note));
+                if let Some(dir) = out.parent() {
+                    let dir = VPath::local(dir);
+                    send(&ntx, &ctx, Msg::Changed { dir });
+                }
+                Ok(())
+            },
+        );
+        self.mark_stop_on_exit(id)
+    }
+
     /// Save a PDF's pages as images: a toast names the new folder and the PDF's folder is
     /// refreshed.
     pub fn pdf_images(

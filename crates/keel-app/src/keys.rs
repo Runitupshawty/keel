@@ -278,6 +278,7 @@ pub enum Action {
     RemovePdfPages,
     ExtractPdfPages,
     PdfToImages,
+    PdfToText,
     /// Sync folders…: the active pane's folder against the other pane's (`folder_sync_ui`).
     SyncFolders,
     /// The Sync folders dialog's answer: run `preview` (the plan the user saw) as a job.
@@ -293,6 +294,11 @@ pub enum Action {
         src: PathBuf,
         ranges: Option<String>,
         dpi: u32,
+    },
+    /// The Save text as .txt dialog's answer: `pages` like `1-3,5,7-`, `None` for every page.
+    PdfToTextRun {
+        src: PathBuf,
+        pages: Option<String>,
     },
     /// The PDF pages dialog's answer: `pages` like `1-3,5,7-`, `None` for every page.
     PdfPagesInto {

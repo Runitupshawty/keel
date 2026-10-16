@@ -2887,6 +2887,7 @@ impl AppState {
             }
             a @ (Action::SplitPdf
             | Action::PdfToImages
+            | Action::PdfToText
             | Action::RotatePdfPages
             | Action::RemovePdfPages
             | Action::ExtractPdfPages) => {
@@ -2906,6 +2907,7 @@ impl AppState {
                     Action::PdfToImages => {
                         Dialog::PdfImages(crate::pdf_images::ImagesDialog::new(src))
                     }
+                    Action::PdfToText => Dialog::PdfText(crate::pdf_text::TextDialog::new(src)),
                     Action::RotatePdfPages => {
                         Dialog::PdfPages(PagesDialog::new(src, PageOp::Rotate(90)))
                     }
@@ -2949,6 +2951,10 @@ impl AppState {
             Action::PdfToImagesInto { src, ranges, dpi } => {
                 self.undo.refuse("PDF to images");
                 self.jobs.pdf_images(src, ranges, dpi, self.tx.clone());
+            }
+            Action::PdfToTextRun { src, pages } => {
+                self.undo.refuse("PDF to text");
+                self.jobs.pdf_text(src, pages, self.tx.clone());
             }
             Action::PdfPagesInto { src, op, pages } => {
                 self.undo.refuse("PDF page edit");

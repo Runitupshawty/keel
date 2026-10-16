@@ -4364,6 +4364,37 @@ fn cloud_wizard_gcs_preset_prefills_the_s3_form() {
     assert!(s(&h).clouds.wizard.is_none());
 }
 
+/// Save text as .txt… opens its dialog for exactly one PDF; nothing is written.
+#[test]
+fn pdf_to_text_opens_its_dialog_for_one_pdf() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.pdf", "b.pdf", "notes.txt"] {
+        std::fs::write(dir.path().join(name), b"not really a pdf").unwrap();
+    }
+    let mut h = app(dir.path(), dir.path());
+    right_click_row(&mut h, "notes.txt");
+    assert!(!has(&h, "Save text as .txt…"), "not a PDF");
+    key(&mut h, NONE, Key::Escape);
+    sm(&mut h).tab_mut(0).click("a.pdf", false, false);
+    sm(&mut h).run(0, Action::PdfToText);
+    assert!(matches!(
+        s(&h).dialog,
+        Some(crate::dialogs::Dialog::PdfText(_))
+    ));
+    h.run();
+    click(&mut h, "Cancel");
+    assert!(s(&h).dialog.is_none());
+    right_click_row(&mut h, "a.pdf");
+    assert!(has(&h, "Save text as .txt…"));
+    key(&mut h, NONE, Key::Escape);
+    // Two PDFs: an error toast, no dialog.
+    sm(&mut h).tab_mut(0).click("b.pdf", true, false);
+    sm(&mut h).run(0, Action::PdfToText);
+    assert!(s(&h).dialog.is_none(), "two PDFs");
+    let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(names.len(), 3, "nothing written");
+}
+
 /// Save pages as images… opens its dialog for one PDF; nothing is written.
 #[test]
 fn pdf_to_images_opens_its_dialog() {
