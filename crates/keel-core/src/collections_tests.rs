@@ -122,3 +122,25 @@ fn gone_records_leave_the_collection_and_the_rest_survive_reopening() {
     lib.delete_collection(id).unwrap();
     assert!(files.path().join("b.txt").exists());
 }
+
+#[test]
+fn collection_item_writes_do_not_lose_concurrent_adds() {
+    let (_files, _data, lib, src) = fixture();
+    let trip = lib.create_collection("Trip").unwrap();
+    // Two writers (as the UI and a sync apply), each adding its own records one by one.
+    std::thread::scope(|s| {
+        for half in [0, 50] {
+            let (lib, src) = (&lib, &src);
+            s.spawn(move || {
+                for i in half..half + 50 {
+                    let rec = RecordRef {
+                        source: src.id.clone(),
+                        id: 1000 + i,
+                    };
+                    lib.add_items(trip, &[rec]).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(lib.item_refs(trip).unwrap().len(), 100);
+}

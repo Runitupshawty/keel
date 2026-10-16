@@ -1305,10 +1305,16 @@ impl Library {
                     [format!("cm:{uid}:"), format!("cm:{uid};")],
                 )?;
                 // What this device served of it goes too, with a tombstone of its own (as
-                // a deleted tag's), so a device pairing later does not get it back.
+                // a deleted tag's), so a device pairing later does not get it back. Items
+                // count: a device that only served items of it must say it is gone too.
                 let served: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sync_log WHERE key = ?1)",
-                    [format!("co:{uid}")],
+                    "SELECT EXISTS(SELECT 1 FROM sync_log WHERE key = ?1
+                         OR (key >= ?2 AND key < ?3))",
+                    [
+                        format!("co:{uid}"),
+                        format!("cm:{uid}:"),
+                        format!("cm:{uid};"),
+                    ],
                     |r| r.get(0),
                 )?;
                 drop(c);
@@ -1689,8 +1695,8 @@ impl Library {
     }
 
     /// `sync_reapply` for the received assignments a page may have made reachable: those
-    /// of the tags (the items of the collections) it brought or changed, and the path ones of `device`'s files whose
-    /// content id it brought.
+    /// of the tags (the items of the collections) it brought or changed, and the path ones
+    /// (tags and collection items) of `device`'s files whose content id it brought.
     fn reapply_touched(&self, device: &str, touched: &Touched) -> Result<usize> {
         let mut rows: Vec<(String, i64, String)> = Vec::new();
         let c = self.shared.db.get()?;
@@ -1707,7 +1713,7 @@ impl Library {
         }
         let mut by_path = c.prepare_cached(
             "SELECT device, lamport, op FROM sync_key
-             WHERE key LIKE 'as:%:p:%' AND live = 1 AND device = ?1
+             WHERE (key LIKE 'as:%:p:%' OR key LIKE 'cm:%:p:%') AND live = 1 AND device = ?1
                  AND substr(key, -length(?2)) = ?2",
         )?;
         for end in &touched.paths {
@@ -1814,8 +1820,8 @@ impl Library {
         self.log_sync(changes)
     }
 
-    /// Logs the content id of local files whose tags are kept by path, once they are
-    /// hashed (looked at when the library recounted since the last look).
+    /// Logs the content id of local files whose tags (or collection items) are kept by
+    /// path, once they are hashed (looked at when the library recounted since the last look).
     fn note_content(&self) -> Result<()> {
         let revision = self.protection_revision();
         if self.shared.sync_noted.swap(revision, Ordering::SeqCst) == revision {
@@ -1824,7 +1830,8 @@ impl Library {
         let rows: Vec<String> = {
             let c = self.shared.db.get()?;
             let mut stmt = c.prepare(
-                "SELECT op FROM sync_key WHERE key LIKE 'as:%:p::%' AND live = 1 AND device = ''",
+                "SELECT op FROM sync_key WHERE (key LIKE 'as:%:p::%' OR key LIKE 'cm:%:p::%')
+                     AND live = 1 AND device = ''",
             )?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -1832,10 +1839,14 @@ impl Library {
         let mut changes = Vec::new();
         let mut seen = HashSet::new();
         for op in rows {
-            let Ok(SyncOp::Assign {
+            let (Ok(SyncOp::Assign {
                 target: SyncTarget::Path { source, path },
                 ..
-            }) = serde_json::from_str(&op)
+            })
+            | Ok(SyncOp::Member {
+                target: SyncTarget::Path { source, path },
+                ..
+            })) = serde_json::from_str(&op)
             else {
                 continue;
             };

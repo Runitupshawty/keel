@@ -1181,3 +1181,46 @@ fn collections_made_before_sync_are_seeded_once() {
     b.pull(&a);
     assert_eq!(b.collection("Before").unwrap(), ["g.txt"]);
 }
+
+#[test]
+fn deleted_collection_tombstone_when_only_items_were_served() {
+    let b = device("devb", &[("f.txt", "x")]);
+    let c = device("devc", &[("g.txt", "y")]);
+    b.hash();
+    c.hash();
+    let trip = b.lib.create_collection("Trip").unwrap();
+    let uid = b.lib.collection_uid(trip).unwrap();
+    c.pull(&b);
+    // c adds an item of its own: it serves that item, never the collection itself.
+    let on_c = c.lib.collection_by_uid(&uid).unwrap().unwrap();
+    c.lib.add_to_collection(on_c, &[c.rec("g.txt")]).unwrap();
+    b.lib.delete_collection(trip).unwrap();
+    c.pull(&b);
+    assert!(c.collection_names().is_empty());
+    let page = c.lib.sync_page(0, SYNC_PAGE).unwrap();
+    assert!(
+        (page.entries.iter())
+            .any(|e| matches!(&e.op, SyncOp::CollectionDeleted { uid: u } if *u == uid)),
+        "{page:?}"
+    );
+    assert!(
+        !(page.entries.iter()).any(|e| matches!(e.op, SyncOp::Member { .. })),
+        "{page:?}"
+    );
+}
+
+#[test]
+fn content_arrival_reapplies_collection_path_items() {
+    let a = device("deva", &[("song.flac", "the same song")]);
+    let b = device("devb", &[("music/song.flac", "the same song")]);
+    b.hash();
+    let mix = a.lib.create_collection("Mix").unwrap();
+    a.lib.add_to_collection(mix, &[a.rec("song.flac")]).unwrap();
+    b.pull(&a);
+    assert_eq!(b.collection("Mix").unwrap(), Vec::<String>::new());
+    // a hashes the file: its next page says what the content is.
+    a.hash();
+    let done = b.pull(&a);
+    assert_eq!(done.applied, 1, "the content id: {done:?}");
+    assert_eq!(b.collection("Mix").unwrap(), ["song.flac"]);
+}
