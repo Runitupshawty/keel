@@ -3,6 +3,7 @@
 //! export the shown rows of any tab (Export dialog), and `keel filelist create|export`.
 
 use crate::cli::{ExportArgs, FilelistCmd};
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::state::{AppState, Msg};
 use crate::tab::{Tab, TabKind};
@@ -34,6 +35,10 @@ pub enum FileListCmd {
         opts: ExportOptions,
         selection: bool,
     },
+    /// Drop the active file list tab's selected rows from its list.
+    RemoveSelected,
+    /// Write the active file list tab's whole list back to its file.
+    Save,
 }
 
 pub enum FileListMsg {
@@ -45,6 +50,13 @@ pub enum FileListMsg {
     },
     /// An export finished: the file and how many rows, or why not.
     Exported(Result<(PathBuf, usize), String>),
+    /// A list was written back to its file (`list`: what was written).
+    Saved {
+        pane: usize,
+        path: PathBuf,
+        list: Arc<FileListSearcher>,
+        result: Result<(), String>,
+    },
 }
 
 /// The Export dialog.
@@ -195,6 +207,34 @@ impl AppState {
                     worker::send(&tx, &ctx, Msg::FileList(FileListMsg::Exported(result)));
                 });
             }
+            FileListCmd::RemoveSelected => match remove_selected(self.tab_mut(p)) {
+                Ok(n) => self
+                    .toasts
+                    .info(tr("menu.removed_rows").replace("{n}", &n.to_string())),
+                Err(key) => self.toasts.error(tr(key)),
+            },
+            FileListCmd::Save => {
+                let tab = self.tab(p);
+                let (Some(list), Some(path)) = (tab.filelist.clone(), tab.filelist_path.clone())
+                else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let opts = options(&ExportArgs::default(), &path)
+                    .unwrap_or_else(|_| ExportOptions::new(Format::Efu));
+                worker::spawn("keel-filelist-save", move || {
+                    let result = keel_vfs::du::export::atomic_write(&path, |w| {
+                        Ok(export(list.list(), &opts, w)?)
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                    let msg = FileListMsg::Saved {
+                        pane: p,
+                        path,
+                        list,
+                        result,
+                    };
+                    worker::send(&tx, &ctx, Msg::FileList(msg));
+                });
+            }
         }
     }
 
@@ -210,6 +250,29 @@ impl AppState {
                 path.display()
             )),
             FileListMsg::Exported(Err(e)) => self.toasts.error(format!("Export: {e}")),
+            FileListMsg::Saved {
+                pane,
+                path,
+                list,
+                result: Ok(()),
+            } => {
+                // A tab edited again while saving stays marked.
+                let tabs = self.panes.get_mut(pane).map(|p| p.tabs.iter_mut());
+                for tab in tabs.into_iter().flatten() {
+                    let same = tab.filelist.as_ref().is_some_and(|l| Arc::ptr_eq(l, &list));
+                    if same && tab.filelist_path.as_ref() == Some(&path) {
+                        tab.filelist_edited = false;
+                    }
+                }
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                self.toasts
+                    .info(tr("menu.saved_list").replace("{name}", &name.to_string_lossy()));
+            }
+            FileListMsg::Saved {
+                path,
+                result: Err(e),
+                ..
+            } => self.toasts.error(format!("{}: {e}", path.display())),
         }
     }
 
@@ -220,6 +283,7 @@ impl AppState {
             .map_or_else(|| self.tab(p).dir.clone(), VPath::local);
         let mut tab = Tab::search(dir);
         tab.filelist = Some(searcher);
+        tab.filelist_path = Some(path.to_path_buf());
         if let TabKind::Search { due, .. } = &mut tab.kind {
             *due = Some(Instant::now());
         }
@@ -229,6 +293,42 @@ impl AppState {
         pane.focus_filter = true;
         self.ctx.request_repaint();
     }
+}
+
+/// Drops `tab`'s selected rows from its file list and searches it again: how many went,
+/// or the i18n key of why not.
+fn remove_selected(tab: &mut Tab) -> Result<usize, &'static str> {
+    let Some(old) = tab.filelist.clone() else {
+        return Err("menu.not_a_list");
+    };
+    let gone: std::collections::HashSet<String> = rows(tab, true)
+        .entries
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    if gone.is_empty() {
+        return Err("menu.nothing_selected");
+    }
+    let list = old.list();
+    // The same path form a row gets (`filter` matches hits this way too).
+    let entries: Vec<_> = (list.entries.iter())
+        .filter(|e| !gone.contains(&VPath::local(&e.path).display()))
+        .cloned()
+        .collect();
+    let n = list.entries.len() - entries.len();
+    let list = FileList {
+        columns: list.columns.clone(),
+        entries,
+    };
+    tab.filelist = Some(Arc::new(
+        FileListSearcher::new(old.label(), list).with_cap(LIST_HITS),
+    ));
+    tab.filelist_edited = true;
+    tab.selected.clear();
+    if let TabKind::Search { due, .. } = &mut tab.kind {
+        *due = Some(Instant::now());
+    }
+    Ok(n)
 }
 
 /// Reads `path` on this (worker) thread and sends the tab's searcher.
@@ -572,6 +672,83 @@ mod tests {
             panic!("export dialog");
         };
         assert_eq!((dialog.shown, dialog.selected), (1, 0));
+    }
+
+    /// A 3-row EFU opened as a tab and listed in full.
+    fn opened(d: &Dir) -> (AppState, PathBuf) {
+        let efu = d.0.join("music.efu");
+        std::fs::write(
+            &efu,
+            "Filename,Size,Attributes\n/nowhere/Music,,16\n/nowhere/Music/song.mp3,100,32\n/nowhere/notes.txt,5,32\n",
+        )
+        .unwrap();
+        let mut state = state();
+        state.run(0, Action::FileList(FileListCmd::Open(Some(efu.clone()))));
+        loaded(&mut state);
+        searched(&mut state);
+        assert_eq!(state.tab_mut(0).visible(false).len(), 3);
+        (state, efu)
+    }
+
+    fn remove_notes(state: &mut AppState) {
+        let tab = state.tab_mut(0);
+        // A search row's name is its full path.
+        let row = tab.entries().iter().find(|e| e.path.name() == "notes.txt");
+        let name = row.unwrap().name.clone();
+        tab.selected.insert(name);
+        state.run(0, Action::FileList(FileListCmd::RemoveSelected));
+        searched(state);
+    }
+
+    fn saved(state: &mut AppState) {
+        state.run(0, Action::FileList(FileListCmd::Save));
+        loaded(state);
+    }
+
+    #[test]
+    fn removing_rows_drops_them_from_the_list_and_marks_it_edited() {
+        let d = Dir::new("remove");
+        let (mut state, _) = opened(&d);
+        // Nothing selected: nothing goes.
+        state.run(0, Action::FileList(FileListCmd::RemoveSelected));
+        assert!(!state.tab(0).filelist_edited);
+        remove_notes(&mut state);
+        let tab = state.tab_mut(0);
+        assert_eq!(tab.visible(false).len(), 2);
+        assert!(tab.filelist_edited);
+        assert!(tab.selected.is_empty());
+        assert_eq!(tab.title(), "music.efu •");
+        assert_eq!(tab.filelist.as_ref().unwrap().list().entries.len(), 2);
+    }
+
+    #[test]
+    fn saving_writes_the_list_back_and_clears_edited() {
+        let d = Dir::new("save");
+        let (mut state, efu) = opened(&d);
+        remove_notes(&mut state);
+        saved(&mut state);
+        let list = read_file(&efu, &Limits::default()).unwrap();
+        let names: Vec<&str> = list.entries.iter().map(|e| e.name()).collect();
+        assert_eq!(names, ["Music", "song.mp3"]);
+        assert!(!state.tab(0).filelist_edited);
+        assert_eq!(state.tab(0).title(), "music.efu");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Dir::new("mode");
+        let (mut state, efu) = opened(&d);
+        std::fs::set_permissions(&efu, std::fs::Permissions::from_mode(0o644)).unwrap();
+        remove_notes(&mut state);
+        saved(&mut state);
+        let mode = std::fs::metadata(&efu).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+        assert_eq!(
+            read_file(&efu, &Limits::default()).unwrap().entries.len(),
+            2
+        );
     }
 
     #[test]

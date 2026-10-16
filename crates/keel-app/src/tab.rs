@@ -225,6 +225,10 @@ pub struct Tab {
     pub highlight: Option<keel_search::Highlighter>,
     /// Task 77: a file list tab: its queries search this list (`filelist_ui`).
     pub filelist: Option<std::sync::Arc<keel_search::FileListSearcher>>,
+    /// The file a file list tab was opened from (Save list writes it back).
+    pub filelist_path: Option<std::path::PathBuf>,
+    /// Rows were removed from the list since it was opened or saved.
+    pub filelist_edited: bool,
     // --- Task 46 ---
     /// Shown in the Sizes view: biggest first, folders mixed with files (set by the pane
     /// before drawing).
@@ -316,6 +320,8 @@ impl Tab {
             snippets: Default::default(),
             highlight: None,
             filelist: None,
+            filelist_path: None,
+            filelist_edited: false,
             sizes_view: false,
             totals_key: None,
             totals: Default::default(),
@@ -413,9 +419,12 @@ impl Tab {
                 q => tr("tab.library_query").replace("{query}", q),
             },
             TabKind::Search { query, .. } if self.filelist.is_some() => {
-                let list = self.filelist.as_ref().map_or("", |s| s.label());
+                let mut list = self.filelist.as_ref().map_or("", |s| s.label()).to_owned();
+                if self.filelist_edited {
+                    list.push_str(" •");
+                }
                 match query.trim() {
-                    "" => list.to_owned(),
+                    "" => list,
                     q => format!("{list}: {q}"),
                 }
             }
