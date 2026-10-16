@@ -219,6 +219,24 @@ impl std::fmt::Display for TargetChanged {
 
 impl std::error::Error for TargetChanged {}
 
+/// A resumed transfer found a source different from the file its earlier run placed: a new
+/// file at a moved source's path, or a copy's source changed since. It is neither copied
+/// nor removed.
+#[derive(Debug)]
+pub struct SourceChanged(pub String);
+
+impl std::fmt::Display for SourceChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} changed since the stopped run; it was not copied or removed",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SourceChanged {}
+
 type Record<'j> =
     Box<dyn FnMut(Vec<(crate::VPath, Placed)>, Option<&Unfinished>) -> Result<()> + 'j>;
 
@@ -326,7 +344,20 @@ impl<'j> Journal<'j> {
 }
 
 fn folded_target(p: &crate::VPath) -> String {
-    format!("{}://{}{}", p.scheme, p.authority, p.path.to_lowercase())
+    format!("{}://{}{}", p.scheme, p.authority, fold_path(&p.path))
+}
+
+/// One key for the spellings a disk takes for one path: case-blind everywhere, and on
+/// macOS and Windows also NFC / NFD blind ([`fold_key`]).
+/// shortcut: accent-only different names (resume / résumé) share a key too, so they land
+/// one at a time or settle as a clash, never overwrite silently; use real Unicode
+/// normalisation if a dependency for it is ever allowed.
+fn fold_path(p: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        fold_key(p)
+    } else {
+        p.to_lowercase()
+    }
 }
 
 /// What a move placed (files, and folders moved whole by one rename): Overwrite never
@@ -402,6 +433,12 @@ fn settle(
     exact: bool,
     stat: impl Fn(&crate::VPath) -> Result<Option<(bool, Stamp)>>,
 ) -> Result<Settle> {
+    // FAT keeps modified times to 2 s.
+    let close = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (Some(a), Some(b)) => a.abs_diff(b) <= 2_000_000_000,
+        (a, b) => a == b,
+    };
+    let same = |now: Stamp| now.size == source.size && (!exact || close(now.mtime, source.mtime));
     match j.placed.get(key) {
         Some(Placed {
             target,
@@ -409,9 +446,13 @@ fn settle(
             ..
         }) => {
             return match stat(target)? {
+                // A move's source went once it was placed: a file there now is a new one.
+                Some((false, now)) if now == *stamp && !same(now) => {
+                    Err(SourceChanged(key.display()).into())
+                }
                 Some((false, now)) if now == *stamp => Ok(Settle::Done(target.clone())),
                 _ => Err(TargetChanged(target.display()).into()),
-            }
+            };
         }
         Some(Placed {
             target, file: None, ..
@@ -425,12 +466,6 @@ fn settle(
         .map(|u| u.target.clone());
     let ours = fresh || unfinished.is_some();
     let target = unfinished.clone().unwrap_or_else(|| proposed.clone());
-    // FAT keeps modified times to 2 s.
-    let close = |a: Option<i64>, b: Option<i64>| match (a, b) {
-        (Some(a), Some(b)) => a.abs_diff(b) <= 2_000_000_000,
-        (a, b) => a == b,
-    };
-    let same = |now: Stamp| now.size == source.size && (!exact || close(now.mtime, source.mtime));
     Ok(match stat(&target)? {
         None if unfinished.is_some() => Settle::Into(target),
         None => Settle::Normal,
@@ -714,7 +749,7 @@ impl Drop for Pool {
 
 /// `p` as one key for the names a case-insensitive disk takes for the same file.
 fn folded(p: &Path) -> PathBuf {
-    PathBuf::from(p.to_string_lossy().to_lowercase())
+    PathBuf::from(fold_path(&p.to_string_lossy()))
 }
 
 struct Job<'a, 'j> {
@@ -3157,6 +3192,23 @@ fn zip_time(time: std::time::SystemTime) -> Option<zip::DateTime> {
 #[cfg(test)]
 mod tests {
     use super::{is_partial, partial_name, sweep_local};
+
+    /// macOS and Windows take NFC and NFD spellings as one file: one key for both.
+    #[test]
+    fn nfc_and_nfd_paths_fold_to_one_key_where_the_disk_ignores_them() {
+        let (nfc, nfd) = ("/x/Caf\u{e9}.txt", "/x/cafe\u{301}.txt");
+        let folded = |p: &str| super::folded(std::path::Path::new(p));
+        assert_eq!(
+            folded(nfc) == folded(nfd),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        let target = |p: &str| super::folded_target(&crate::VPath::local(p));
+        assert_eq!(
+            target(nfc) == target(nfd),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        assert_eq!(folded("/x/A.txt"), folded("/x/a.txt"));
+    }
     #[test]
     fn partial_names_are_unique_bounded_and_recognised() {
         let (a, b) = (partial_name("report.pdf"), partial_name("report.pdf"));
