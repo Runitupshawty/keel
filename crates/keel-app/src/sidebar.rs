@@ -209,7 +209,7 @@ impl Sidebar {
                     // Hand-ordered collections.
                     Section::Collections => {
                         let new = |ui: &mut egui::Ui, out: &mut Vec<Action>| {
-                            if ui.button("New collection…").clicked() {
+                            if ui.button(tr("sidebar_collections.new")).clicked() {
                                 out.push(Action::Library(LibCmd::NewCollection { add: false }));
                                 ui.close_menu();
                             }
@@ -992,7 +992,7 @@ impl AppState {
             SidebarCmd::Eject(name) => {
                 self.toasts.info(format!("Ejecting {name}…"));
                 if !spawn_eject(name, self.tx.clone(), self.ctx.clone()) {
-                    self.toasts.error("Could not start ejecting");
+                    self.toasts.error(tr("sidebar_collections.eject_failed"));
                 }
             }
         }
@@ -1001,9 +1001,7 @@ impl AppState {
     /// Pins `dirs` in order before row `at` (the end when None).
     fn pin_all(&mut self, dirs: Vec<VPath>, at: Option<usize>) {
         if dirs.is_empty() {
-            return self
-                .toasts
-                .error("Only folders can be added to the sidebar");
+            return self.toasts.error(tr("sidebar_collections.only_folders"));
         }
         let sidebar = &self.sidebar;
         let places = |p: Place| sidebar.place(p);

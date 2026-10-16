@@ -2572,3 +2572,24 @@ temporary = "Temporary (this process)"
 restore = "Restore"
 clear_saved = "Clear Saved in this profile"
 clear_temporary = "Clear Temporary (this process)"
+
+[sidebar_collections]
+new = "New collection…"
+eject_failed = "Could not start ejecting"
+only_folders = "Only folders can be added to the sidebar"
+
+[palette_collections]
+add_to = "Add to collection: {name}"
+add_to_new = "Add to a new collection…"
+open = "Collection: {name}"
+rename = "Rename collection: {name}…"
+delete = "Delete collection: {name}…"
+new = "New collection…"
+
+[cloud_toasts]
+connected = "Connected to {label}"
+sign_in_expired = "{label}: the sign-in expired or was revoked"
+sign_in = "Sign in"
+gone = "That cloud account is no longer configured"
+link_cloud_only = "Copy link works on cloud files"
+link_busy = "Copy link: answer the open question first, then ask again for {name}"

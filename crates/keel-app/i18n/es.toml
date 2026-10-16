@@ -2681,3 +2681,24 @@ temporary = "Temporales (este proceso)"
 restore = "Restaurar"
 clear_saved = "Vaciar las guardadas en este perfil"
 clear_temporary = "Vaciar las temporales (este proceso)"
+
+[sidebar_collections]
+new = "Nueva colección…"
+eject_failed = "No se pudo empezar a expulsar"
+only_folders = "Solo se pueden añadir carpetas a la barra lateral"
+
+[palette_collections]
+add_to = "Añadir a la colección: {name}"
+add_to_new = "Añadir a una colección nueva…"
+open = "Colección: {name}"
+rename = "Cambiar el nombre de la colección: {name}…"
+delete = "Eliminar la colección: {name}…"
+new = "Nueva colección…"
+
+[cloud_toasts]
+connected = "Conectado a {label}"
+sign_in_expired = "{label}: el inicio de sesión caducó o se revocó"
+sign_in = "Iniciar sesión"
+gone = "Esa cuenta en la nube ya no está configurada"
+link_cloud_only = "Copiar enlace funciona con archivos en la nube"
+link_busy = "Copiar enlace: responde primero a la pregunta abierta y vuelve a pedirlo para {name}"
