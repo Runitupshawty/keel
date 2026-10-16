@@ -2575,3 +2575,47 @@ not_now = "Ahora no"
 entries = "Buscar en Keel y Analizar el uso del disco"
 entries_tip = "En el menú del Explorador para carpetas y unidades, solo para tu usuario (en Windows 11, en Mostrar más opciones). Desmárcalo para quitarlos."
 other_copy = "Registrado para otra copia de Keel: desmárcalo y vuelve a marcarlo para usar esta"
+
+[goto]
+title = "Ir a la carpeta"
+hint = "/usr/local o ~/Documents"
+hint_windows = 'C:\Users o ~\Documents'
+path = "Ruta de la carpeta"
+more = "{n} más"
+help = "Tab completa · Enter va · Esc cierra"
+no_provider = "Ningún proveedor para {path}"
+
+[jump]
+folders = "Carpetas"
+files = "Archivos"
+both = "Ambos"
+title_folders = "Saltar a una carpeta"
+title_files = "Buscar un archivo"
+title_both = "Buscar una carpeta o un archivo"
+indexing_folders = "indexando carpetas…"
+folders_indexing = "{n} carpetas, indexando…"
+folders_count = "{n} carpetas"
+indexing_files = "indexando archivos aquí… {n}"
+first_files = "primeros {n} archivos aquí"
+files_here = "{n} archivos aquí"
+reading_library = "leyendo la biblioteca…"
+first_library = "primeros {n} archivos de la biblioteca"
+library_files = "{n} archivos de la biblioteca"
+help = "Enter abre  ·  Ctrl+Enter pestaña nueva  ·  Shift+Enter otro panel  ·  F5 reindexa  ·  Esc cierra"
+
+[quick_search]
+title = "Búsqueda rápida de Keel"
+hint = "Buscar archivos"
+manage_omissions = "Gestionar omisiones"
+on_top = "Siempre encima (alternar)"
+
+[omissions]
+title = "Gestionar omisiones"
+intro = "Solo rutas exactas de resultados. Nunca se borran archivos ni carpetas."
+show = "Mostrar resultados omitidos"
+mode = "Modo de omisión: Delete omite resultados temporalmente"
+saved = "Guardadas en este perfil"
+temporary = "Temporales (este proceso)"
+restore = "Restaurar"
+clear_saved = "Vaciar las guardadas en este perfil"
+clear_temporary = "Vaciar las temporales (este proceso)"

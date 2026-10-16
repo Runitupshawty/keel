@@ -1,4 +1,5 @@
 //! Compact native search viewport, owned by the main process/profile.
+use crate::i18n::tr;
 use crate::{keys::Action, state::AppState, tab::Tab};
 
 pub fn id() -> egui::ViewportId {
@@ -66,7 +67,7 @@ impl QuickSearch {
         ctx.show_viewport_immediate(
             id(),
             egui::ViewportBuilder::default()
-                .with_title("Keel Quick Search")
+                .with_title(tr("quick_search.title"))
                 .with_inner_size([720.0, 420.0])
                 .with_min_inner_size([420.0, 220.0]),
             |ctx, _| {
@@ -102,7 +103,7 @@ impl QuickSearch {
                     {
                         let r = ui.add(
                             egui::TextEdit::singleline(query)
-                                .hint_text("Search files")
+                                .hint_text(tr("quick_search.hint"))
                                 .desired_width(f32::INFINITY),
                         );
                         if focus {
@@ -115,16 +116,7 @@ impl QuickSearch {
                         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             *due = Some(std::time::Instant::now());
                         }
-                        r.context_menu(|ui| {
-                            if ui.button("Manage omissions").clicked() {
-                                actions.push(Action::ManageOmissions);
-                                ui.close_menu();
-                            }
-                            if ui.button("Always on top (toggle)").clicked() {
-                                actions.push(Action::ToggleOnTop);
-                                ui.close_menu();
-                            }
-                        });
+                        r.context_menu(|ui| menu(ui, &mut actions));
                     }
                     if let Some(error) = &pane.tab().error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -213,6 +205,18 @@ impl QuickSearch {
             parent.refresh_omissions();
         }
         parent.settings.always_on_top = s.settings.always_on_top;
+    }
+}
+
+/// The search box's right-click menu.
+pub(crate) fn menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    if ui.button(tr("quick_search.manage_omissions")).clicked() {
+        actions.push(Action::ManageOmissions);
+        ui.close_menu();
+    }
+    if ui.button(tr("quick_search.on_top")).clicked() {
+        actions.push(Action::ToggleOnTop);
+        ui.close_menu();
     }
 }
 

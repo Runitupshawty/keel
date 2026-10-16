@@ -7,6 +7,7 @@
 
 use crate::a11y::Named;
 use crate::backend::LibraryBackend;
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::state::Msg;
 use crate::worker::{send, spawn};
@@ -54,17 +55,17 @@ impl JumpFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            JumpFilter::Folders => "Folders",
-            JumpFilter::Files => "Files",
-            JumpFilter::Both => "Both",
+            JumpFilter::Folders => tr("jump.folders"),
+            JumpFilter::Files => tr("jump.files"),
+            JumpFilter::Both => tr("jump.both"),
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
-            JumpFilter::Folders => "Jump to folder",
-            JumpFilter::Files => "Find a file",
-            JumpFilter::Both => "Find a folder or file",
+            JumpFilter::Folders => tr("jump.title_folders"),
+            JumpFilter::Files => tr("jump.title_files"),
+            JumpFilter::Both => tr("jump.title_both"),
         }
     }
 
@@ -387,26 +388,27 @@ impl Jump {
 
     /// The footer: what is listed, what is still being read, and the caps.
     pub fn status(&self) -> String {
+        let n = |key: &str, v: usize| tr(key).replace("{n}", &count(v));
         let mut parts = vec![match self.indexing {
-            true if self.indexed_at.is_none() => "indexing folders…".to_owned(),
-            true => format!("{} folders, indexing…", count(self.indexed)),
-            false => format!("{} folders", count(self.indexed)),
+            true if self.indexed_at.is_none() => tr("jump.indexing_folders").to_owned(),
+            true => n("jump.folders_indexing", self.indexed),
+            false => n("jump.folders_count", self.indexed),
         }];
         let t = &self.tree;
         if t.root.is_some() {
             parts.push(match (t.busy, t.capped) {
-                (true, _) => format!("indexing files here… {}", count(t.count)),
-                (false, true) => format!("first {} files here", count(self.tree_cap)),
-                (false, false) => format!("{} files here", count(t.count)),
+                (true, _) => n("jump.indexing_files", t.count),
+                (false, true) => n("jump.first_files", self.tree_cap),
+                (false, false) => n("jump.files_here", t.count),
             });
         }
         let l = &self.lib;
         if l.busy && l.at.is_none() {
-            parts.push("reading the library…".to_owned());
+            parts.push(tr("jump.reading_library").to_owned());
         } else if l.at.is_some() {
             parts.push(match l.capped {
-                true => format!("first {} library files", count(keel_core::FILE_NAMES_MAX)),
-                false => format!("{} library files", count(l.count)),
+                true => n("jump.first_library", keel_core::FILE_NAMES_MAX),
+                false => n("jump.library_files", l.count),
             });
         }
         let text = parts.join("  ·  ");
@@ -510,7 +512,8 @@ impl Jump {
                             true => crate::icons::file_icon(name),
                             false => crate::icons::folder(),
                         };
-                        let image = egui::Image::new(icon.clone()).fit_to_exact_size([16.0, 16.0].into());
+                        let image =
+                            egui::Image::new(icon.clone()).fit_to_exact_size([16.0, 16.0].into());
                         // Styled: the icon slot is drawn over (an emoji, a tint).
                         let image = if style.is_some() {
                             image.tint(egui::Color32::TRANSPARENT)
@@ -523,23 +526,37 @@ impl Jump {
                                 .frame(i == self.cursor),
                         );
                         if let Some(style) = &style {
-                            let label = format!("{name} {dir}, {}", crate::folder_style::describe(style, !found.file));
+                            let label = format!(
+                                "{name} {dir}, {}",
+                                crate::folder_style::describe(style, !found.file)
+                            );
                             r.clone().named(&label);
                             let at = egui::Rect::from_center_size(
-                                egui::pos2(r.rect.left() + ui.spacing().button_padding.x + 8.0, r.rect.center().y),
+                                egui::pos2(
+                                    r.rect.left() + ui.spacing().button_padding.x + 8.0,
+                                    r.rect.center().y,
+                                ),
                                 egui::vec2(16.0, 16.0),
                             );
-                            crate::folder_style::paint(ui, at, icon, Some(style), !found.file, false);
+                            crate::folder_style::paint(
+                                ui,
+                                at,
+                                icon,
+                                Some(style),
+                                !found.file,
+                                false,
+                            );
                         }
                         if i == self.cursor && (up + down) > 0 {
                             r.scroll_to_me(None);
                         }
                         if r.clicked() {
-                            let how = ui.input(|i| match (i.modifiers.command, i.modifiers.shift) {
-                                (true, _) => Open::NewTab,
-                                (_, true) => Open::OtherPane,
-                                _ => Open::Here,
-                            });
+                            let how =
+                                ui.input(|i| match (i.modifiers.command, i.modifiers.shift) {
+                                    (true, _) => Open::NewTab,
+                                    (_, true) => Open::OtherPane,
+                                    _ => Open::Here,
+                                });
                             go(found, how);
                         }
                     }
@@ -551,9 +568,7 @@ impl Jump {
                 }
                 ui.weak(self.status());
             });
-            ui.weak(
-                "Enter open  ·  Ctrl+Enter new tab  ·  Shift+Enter other pane  ·  F5 reindex  ·  Esc close",
-            );
+            ui.weak(tr("jump.help"));
             if f5 {
                 out = Some(Action::ReindexFolders);
             }
@@ -762,6 +777,54 @@ mod tests {
             file: false,
         };
         assert_eq!(root.split(), ("/", ""));
+    }
+
+    #[test]
+    fn jump_popup_speaks_spanish() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut jump = Jump::new(tx, egui::Context::default());
+        jump.indexing = true;
+        let shows = |lang: &str, jump: &Jump| {
+            crate::i18n::set(lang);
+            let words: Vec<&str> = (JumpFilter::ALL.iter())
+                .flat_map(|f| [f.label(), f.hint()])
+                .chain([tr("jump.help")])
+                .collect();
+            (words, jump.status())
+        };
+        let (es, status) = shows("es", &jump);
+        assert_eq!(
+            es,
+            [
+                "Carpetas",
+                "Saltar a una carpeta",
+                "Archivos",
+                "Buscar un archivo",
+                "Ambos",
+                "Buscar una carpeta o un archivo",
+                "Enter abre  ·  Ctrl+Enter pestaña nueva  ·  Shift+Enter otro panel  ·  F5 reindexa  ·  Esc cierra",
+            ]
+        );
+        assert_eq!(status, "Indexando carpetas…");
+        jump.indexing = false;
+        jump.indexed = 3;
+        jump.tree = FileList {
+            root: Some(PathBuf::from("here")),
+            busy: true,
+            count: 4_000,
+            ..FileList::default()
+        };
+        jump.lib.busy = true;
+        assert_eq!(
+            shows("es", &jump).1,
+            "3 carpetas  ·  indexando archivos aquí… 4,000  ·  leyendo la biblioteca…"
+        );
+        let (en, status) = shows("en", &jump);
+        assert_eq!(en[0], "Folders");
+        assert_eq!(
+            status,
+            "3 folders  ·  indexing files here… 4,000  ·  reading the library…"
+        );
     }
 
     #[test]
