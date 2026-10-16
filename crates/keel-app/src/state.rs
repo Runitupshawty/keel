@@ -2920,7 +2920,8 @@ impl AppState {
             | Action::PdfToText
             | Action::RotatePdfPages
             | Action::RemovePdfPages
-            | Action::ExtractPdfPages) => {
+            | Action::ExtractPdfPages
+            | Action::InsertPdfPages) => {
                 let paths = self.target_paths(p);
                 let [path] = &paths[..] else {
                     return self.toasts.error(tr("state.select_pdf"));
@@ -2943,6 +2944,9 @@ impl AppState {
                     }
                     Action::ExtractPdfPages => {
                         Dialog::PdfPages(PagesDialog::new(src, PageOp::Extract))
+                    }
+                    Action::InsertPdfPages => {
+                        Dialog::PdfInsert(crate::pdf_insert::InsertDialog::new(src))
                     }
                     _ => Dialog::PdfPages(PagesDialog::new(src, PageOp::Remove)),
                 });
@@ -2989,6 +2993,15 @@ impl AppState {
             Action::PdfPagesInto { src, op, pages } => {
                 self.undo.refuse("PDF page edit");
                 self.jobs.pdf_pages(src, op, pages, self.tx.clone());
+            }
+            Action::PdfInsertInto {
+                base,
+                from,
+                at,
+                pages,
+            } => {
+                self.undo.refuse("PDF page insert");
+                self.jobs.pdf_insert(base, from, at, pages, self.tx.clone());
             }
             Action::AddToZip | Action::CompressToZip => {
                 let Some(dir) = self.tab(p).dir.to_local_path() else {

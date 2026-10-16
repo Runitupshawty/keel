@@ -436,6 +436,13 @@ pub fn commands() -> Vec<Command> {
         )
         .ctx(),
         cmd(
+            "file.insert_pdf_pages",
+            "Insert pages into PDF…",
+            InsertPdfPages,
+            &[],
+        )
+        .ctx(),
+        cmd(
             "file.pdf_to_images",
             "Save PDF pages as images…",
             PdfToImages,

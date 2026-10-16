@@ -86,7 +86,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
 
 /// `stem` cut on a char boundary so the longest temp name, `.keel-partial-.<stem> - extracted
 /// pages NN.pdf.keel-partial` (53 bytes besides the stem), fits a 255-byte file name.
-fn cut_stem(stem: &str) -> String {
+pub(crate) fn cut_stem(stem: &str) -> String {
     let mut end = stem.len().min(255 - 53);
     while !stem.is_char_boundary(end) {
         end -= 1;
@@ -96,7 +96,7 @@ fn cut_stem(stem: &str) -> String {
 
 /// Creates the first free `<stem> - <tag>.pdf`, `<stem> - <tag> 2.pdf`… in `dir` with
 /// `create_new`, so no existing file is ever chosen; the empty file is ours to replace.
-fn reserve(dir: &Path, stem: &str, tag: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn reserve(dir: &Path, stem: &str, tag: &str) -> std::io::Result<PathBuf> {
     for number in 1.. {
         let p = match number {
             1 => dir.join(format!("{stem} - {tag}.pdf")),

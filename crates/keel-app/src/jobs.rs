@@ -763,6 +763,37 @@ impl Jobs {
         self.mark_stop_on_exit(id)
     }
 
+    /// Insert another PDF's pages into a copy of `base`: a toast names the new file and its
+    /// folder is refreshed.
+    pub fn pdf_insert(
+        &mut self,
+        base: PathBuf,
+        from: PathBuf,
+        at: u32,
+        pages: Option<String>,
+        tx: Sender<Msg>,
+    ) -> u64 {
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let name = base.file_name().unwrap_or_default().to_string_lossy();
+        let title = format!("Inserting pages into {name}");
+        let id = self.spawn(title, tx, move |report, cancel| {
+            let (out, count) =
+                crate::pdf_insert::run(&base, &from, at, pages.as_deref(), report, cancel)?;
+            let name = out.file_name().unwrap_or_default().to_string_lossy();
+            send(
+                &ntx,
+                &ctx,
+                Msg::Note(format!("Inserted pages; {name} has {count} pages")),
+            );
+            if let Some(dir) = out.parent() {
+                let dir = VPath::local(dir);
+                send(&ntx, &ctx, Msg::Changed { dir });
+            }
+            Ok(())
+        });
+        self.mark_stop_on_exit(id)
+    }
+
     pub(crate) fn spawn(
         &mut self,
         title: String,
