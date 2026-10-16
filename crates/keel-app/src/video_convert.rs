@@ -397,7 +397,15 @@ pub fn args(
     if edit.even_volume && takes_even_volume(format) && !mutes(format, edit) {
         // shortcut: single-pass loudnorm, and 44.1 kHz sources become 48 kHz (loudnorm
         // resamples to 192 kHz); a two-pass measure or keeping the source rate is the upgrade.
-        a.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-ar", "48000"].map(OsString::from));
+        // loudnorm emits sound under 3 s as one frame, over FLAC's 65535-sample block limit,
+        // so asetnsamples splits it into 4608-sample frames.
+        a.extend(
+            [
+                "-af",
+                "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,asetnsamples=n=4608:p=0",
+            ]
+            .map(OsString::from),
+        );
     }
     if format == Format::Mkv {
         a.extend(mkv_stream_fixes(trim, remux));
@@ -1878,12 +1886,65 @@ mod tests {
         ] {
             let a = strings(args(x264, format, None, Trim::default(), even, i, o, &[]));
             let at = |flag: &str| a.iter().position(|s| s == flag).expect(flag);
-            assert!(a[at("-af") + 1].starts_with("loudnorm="), "{a:?}");
-            assert_eq!(a[at("-ar") + 1], "48000", "{a:?}");
+            let chain = &a[at("-af") + 1];
+            assert!(chain.starts_with("loudnorm="), "{a:?}");
+            assert!(chain.contains("aresample=48000"), "{a:?}");
+            assert!(chain.contains("asetnsamples="), "{a:?}");
             let out = a.len() - 1;
             assert_eq!(a[out], "out");
-            assert!(at("-af") < out && at("-ar") < out, "{a:?}");
+            assert!(at("-af") < out, "{a:?}");
         }
+    }
+
+    /// Converts `clip` to FLAC with "Even out the volume" on and checks it worked.
+    fn even_volume_flac(clip: &Path, trim: Trim) {
+        let edit = Edit {
+            even_volume: true,
+            ..Edit::default()
+        };
+        run(
+            &[clip.to_path_buf()],
+            Format::Flac,
+            None,
+            trim,
+            edit,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = clip.with_extension("flac");
+        assert!(std::fs::metadata(out).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn even_volume_makes_flac_from_a_short_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        even_volume_flac(&clip, Trim::default());
+    }
+
+    #[test]
+    fn even_volume_makes_flac_when_the_trim_start_leaves_under_3_seconds() {
+        let Some(ffmpeg) = keel_core::find_tool("ffmpeg") else {
+            eprintln!("skipped: ffmpeg is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("tone.wav");
+        let status = Command::new(ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=4")
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not make the test tone");
+        let late_start = Trim {
+            start_ms: Some(2500),
+            end_ms: None,
+        };
+        even_volume_flac(&clip, late_start);
     }
 
     #[test]
