@@ -7,6 +7,8 @@ use regex::RegexBuilder;
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
+use crate::i18n::tr;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Case {
     Keep,
@@ -73,14 +75,14 @@ impl BulkRename {
     /// A problem with the settings themselves (not with one name).
     pub fn error(&self) -> Option<String> {
         if self.start.trim().parse::<i64>().is_err() {
-            return Some("Start must be a whole number".into());
+            return Some(tr("bulk_rename.start_not_number").to_owned());
         }
         if self.step.trim().parse::<i64>().is_err() {
-            return Some("Step must be a whole number".into());
+            return Some(tr("bulk_rename.step_not_number").to_owned());
         }
         if self.regex && !self.find.is_empty() {
             if let Err(e) = self.matcher() {
-                return Some(format!("Bad regex: {e}"));
+                return Some(tr("bulk_rename.bad_regex").replace("{error}", &e.to_string()));
             }
         }
         None
@@ -135,13 +137,13 @@ impl BulkRename {
                     .parent()
                     .is_some_and(|d| self.others.contains(&(d, fold_name(&news[i], self.fold))));
                 let problem = if news[i].trim().is_empty() {
-                    Some("Empty name".to_owned())
+                    Some(tr("bulk_rename.empty_name").to_owned())
                 } else if let Some(why) = crate::dialogs::invalid_name_for(&news[i], self.windows) {
                     Some(why)
                 } else if seen[&key(i)] > 1 {
-                    Some("Two items would get this name".to_owned())
+                    Some(tr("bulk_rename.same_name").to_owned())
                 } else if exists {
-                    Some("An item with this name already exists".to_owned())
+                    Some(tr("bulk_rename.exists").to_owned())
                 } else {
                     None
                 };
@@ -424,46 +426,46 @@ pub fn ui(
     cancel: &mut bool,
 ) -> Option<Vec<(VPath, String)>> {
     ui.set_width(560.0);
-    ui.strong(format!("Rename {}", crate::jobs::items(m.items.len())));
+    ui.strong(tr("bulk_rename.heading").replace("{items}", &crate::i18n::items(m.items.len())));
     ui.add_space(4.0);
     egui::Grid::new("bulk-rename-fields")
         .num_columns(2)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
-            ui.label("Pattern");
+            ui.label(tr("bulk_rename.pattern"));
             let r = ui.add(egui::TextEdit::singleline(&mut m.pattern).desired_width(f32::INFINITY));
             if std::mem::take(&mut m.focus) {
                 r.request_focus();
             }
             r.on_hover_text("{name} {ext} {n} {n:3} {date} {parent}");
             ui.end_row();
-            ui.label("Counter");
+            ui.label(tr("bulk_rename.counter"));
             ui.horizontal(|ui| {
-                ui.label("start");
+                ui.label(tr("bulk_rename.start"));
                 ui.add(egui::TextEdit::singleline(&mut m.start).desired_width(50.0));
-                ui.label("step");
+                ui.label(tr("bulk_rename.step"));
                 ui.add(egui::TextEdit::singleline(&mut m.step).desired_width(50.0));
             });
             ui.end_row();
-            ui.label("Find");
+            ui.label(tr("bulk_rename.find"));
             ui.add(egui::TextEdit::singleline(&mut m.find).desired_width(f32::INFINITY));
             ui.end_row();
-            ui.label("Replace with");
+            ui.label(tr("bulk_rename.replace_with"));
             ui.add(egui::TextEdit::singleline(&mut m.replace).desired_width(f32::INFINITY));
             ui.end_row();
             ui.label("");
             ui.horizontal(|ui| {
-                ui.checkbox(&mut m.regex, "regex");
-                ui.checkbox(&mut m.ignore_case, "case-insensitive");
+                ui.checkbox(&mut m.regex, tr("bulk_rename.regex"));
+                ui.checkbox(&mut m.ignore_case, tr("bulk_rename.case_insensitive"));
             });
             ui.end_row();
-            ui.label("Case");
+            ui.label(tr("bulk_rename.case"));
             ui.horizontal(|ui| {
                 for (c, t) in [
-                    (Case::Keep, "keep"),
-                    (Case::Lower, "lower"),
-                    (Case::Upper, "UPPER"),
-                    (Case::Title, "Title"),
+                    (Case::Keep, tr("bulk_rename.case_keep")),
+                    (Case::Lower, tr("bulk_rename.case_lower")),
+                    (Case::Upper, tr("bulk_rename.case_upper")),
+                    (Case::Title, tr("bulk_rename.case_title")),
                 ] {
                     ui.selectable_value(&mut m.case, c, t);
                 }
@@ -509,8 +511,11 @@ pub fn ui(
     let renames = m.renames();
     let mut out = None;
     ui.horizontal(|ui| {
-        let apply = ui.add_enabled(renames.is_some(), egui::Button::new("Apply"));
-        let no = ui.button("Cancel");
+        let apply = ui.add_enabled(
+            renames.is_some(),
+            egui::Button::new(tr("bulk_rename.apply")),
+        );
+        let no = ui.button(tr("bulk_rename.cancel"));
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && !no.has_focus();
         if apply.clicked() || enter {
             out = renames.clone();
@@ -716,5 +721,26 @@ mod tests {
         assert_eq!((out.renamed, out.failed.len()), (2, 1));
         let (text, ok) = summary(&out, 3, "Renamed");
         assert!(!ok && text.starts_with("Renamed 2 of 3 items. Failed: x: "));
+    }
+
+    #[test]
+    fn bulk_rename_reads_in_spanish() {
+        crate::i18n::set("es");
+        let mut m = model(&["a.txt", "b.txt"]);
+        m.pattern = "same.txt".into();
+        let problem = m.rows()[0].problem.clone();
+        m.start = "x".into();
+        let error = m.error();
+        let apply = tr("bulk_rename.apply").to_owned();
+        crate::i18n::set("en");
+        assert_eq!(
+            problem.as_deref(),
+            Some("Dos elementos recibirían este nombre")
+        );
+        assert_eq!(
+            error.as_deref(),
+            Some("El inicio debe ser un número entero")
+        );
+        assert_eq!(apply, "Aplicar");
     }
 }

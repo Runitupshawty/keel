@@ -3,14 +3,15 @@
 
 use super::layout::Algorithm;
 use super::shade::{Options, Preset, PALETTE};
+use crate::i18n::tr;
 use egui::{Color32, Sense, Stroke, Ui};
 
 /// Edits `o`; true when anything changed.
 pub fn options_ui(ui: &mut Ui, o: &mut Options) -> bool {
     let before = o.clone();
     ui.horizontal(|ui| {
-        ui.label("Style");
-        let current = o.preset().map_or("Custom", Preset::name);
+        ui.label(tr("treemap_panel.style"));
+        let current = o.preset().map_or(tr("treemap_panel.custom"), Preset::name);
         egui::ComboBox::from_id_salt("keel-treemap-preset")
             .selected_text(current)
             .show_ui(ui, |ui| {
@@ -24,15 +25,15 @@ pub fn options_ui(ui: &mut Ui, o: &mut Options) -> bool {
                 }
             });
         if ui
-            .button("Reset")
-            .on_hover_text("Back to the WinDirStat style")
+            .button(tr("treemap_panel.reset"))
+            .on_hover_text(tr("treemap_panel.reset_tip"))
             .clicked()
         {
             *o = Options::default();
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Layout");
+        ui.label(tr("treemap_panel.layout"));
         egui::ComboBox::from_id_salt("keel-treemap-layout")
             .selected_text(o.algorithm.name())
             .show_ui(ui, |ui| {
@@ -41,51 +42,50 @@ pub fn options_ui(ui: &mut Ui, o: &mut Options) -> bool {
                 }
             });
     });
-    ui.checkbox(&mut o.cushion, "Cushion shading")
-        .on_hover_text("Off draws flat tiles");
+    ui.checkbox(&mut o.cushion, tr("treemap_panel.cushion"))
+        .on_hover_text(tr("treemap_panel.cushion_tip"));
     ui.add_enabled_ui(o.cushion, |ui| {
-        ui.add(egui::Slider::new(&mut o.height, 0.0..=1.0).text("Cushion height"));
-        ui.add(egui::Slider::new(&mut o.scale, 0.0..=1.0).text("Scale factor"))
-            .on_hover_text("Each level's cushion height relative to its folder's");
-        ui.add(egui::Slider::new(&mut o.ambient, 0.0..=1.0).text("Ambient light"));
+        ui.add(
+            egui::Slider::new(&mut o.height, 0.0..=1.0).text(tr("treemap_panel.cushion_height")),
+        );
+        ui.add(egui::Slider::new(&mut o.scale, 0.0..=1.0).text(tr("treemap_panel.scale_factor")))
+            .on_hover_text(tr("treemap_panel.scale_tip"));
+        ui.add(egui::Slider::new(&mut o.ambient, 0.0..=1.0).text(tr("treemap_panel.ambient")));
         ui.horizontal(|ui| {
             light_pad(ui, &mut o.light);
             ui.vertical(|ui| {
-                ui.label("Light source");
+                ui.label(tr("treemap_panel.light_source"));
                 ui.add(egui::Slider::new(&mut o.light[0], -2.0..=2.0).text("x"));
                 ui.add(egui::Slider::new(&mut o.light[1], -2.0..=2.0).text("y"));
             });
         });
     });
-    ui.add(egui::Slider::new(&mut o.brightness, 0.0..=1.0).text("Brightness"));
+    ui.add(egui::Slider::new(&mut o.brightness, 0.0..=1.0).text(tr("treemap_panel.brightness")));
     ui.horizontal(|ui| {
-        ui.checkbox(&mut o.grid, "Grid");
+        ui.checkbox(&mut o.grid, tr("treemap_panel.grid"));
         ui.color_edit_button_srgb(&mut o.grid_color)
-            .on_hover_text("Grid color");
+            .on_hover_text(tr("treemap_panel.grid_color"));
     });
     ui.horizontal(|ui| {
-        ui.checkbox(&mut o.frames, "Folder frames");
+        ui.checkbox(&mut o.frames, tr("treemap_panel.frames"));
         ui.color_edit_button_srgb(&mut o.frame_color)
-            .on_hover_text("Frame color");
+            .on_hover_text(tr("treemap_panel.frame_color"));
     });
     ui.add_enabled(
         o.frames,
         egui::Slider::new(&mut o.frame_min, 4.0..=400.0)
             .logarithmic(true)
-            .text("Frame folders larger than (points)"),
+            .text(tr("treemap_panel.frame_min")),
     );
-    ui.checkbox(
-        &mut o.highlight_ext,
-        "Outline every file of the selected type",
-    );
-    ui.label("Colors by size rank of the file types");
+    ui.checkbox(&mut o.highlight_ext, tr("treemap_panel.highlight_ext"));
+    ui.label(tr("treemap_panel.palette"));
     ui.horizontal_wrapped(|ui| {
         for c in &mut o.palette {
             ui.color_edit_button_srgb(c);
         }
         if ui
-            .small_button("Default colors")
-            .on_hover_text("WinDirStat's 13 colors")
+            .small_button(tr("treemap_panel.default_colors"))
+            .on_hover_text(tr("treemap_panel.default_colors_tip"))
             .clicked()
         {
             o.palette = PALETTE.to_vec();
@@ -97,7 +97,7 @@ pub fn options_ui(ui: &mut Ui, o: &mut Options) -> bool {
 /// A square to drag the light source in: the dot is where the light comes from.
 fn light_pad(ui: &mut Ui, light: &mut [f32; 2]) {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(72.0, 72.0), Sense::click_and_drag());
-    let r = crate::a11y::Named::named(r, "Light source position");
+    let r = crate::a11y::Named::named(r, tr("treemap_panel.light_pad"));
     if let Some(p) = r.interact_pointer_pos() {
         let f = (p - rect.center()) / (rect.width() / 2.0);
         light[0] = (f.x * 2.0).clamp(-2.0, 2.0);
@@ -113,4 +113,28 @@ fn light_pad(ui: &mut Ui, light: &mut [f32; 2]) {
     let dot = c + egui::vec2(light[0], light[1]) * (rect.width() / 4.0);
     painter.circle_filled(dot, 5.0, Color32::from_rgb(255, 210, 60));
     painter.circle_stroke(dot, 5.0, Stroke::new(1.0_f32, v.text_color()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn treemap_panel_reads_in_spanish() {
+        crate::i18n::set("es");
+        let got = [
+            tr("treemap_panel.cushion"),
+            tr("treemap_panel.default_colors"),
+            tr("treemap_panel.reset_tip"),
+        ];
+        crate::i18n::set("en");
+        assert_eq!(
+            got,
+            [
+                "Sombreado de cojín",
+                "Colores predeterminados",
+                "Volver al estilo de WinDirStat"
+            ]
+        );
+    }
 }
