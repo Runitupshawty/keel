@@ -55,6 +55,10 @@ pub enum FileListCmd {
     RenameColumn(usize),
     /// Name the active file list tab's extra column at this index.
     SetColumnName(usize, String),
+    /// Ask for the name of a new, empty extra column for the active file list tab's list.
+    AddColumn,
+    /// Append an empty extra column with this name to the active file list tab's list.
+    NewColumn(String),
 }
 
 pub enum FileListMsg {
@@ -507,8 +511,38 @@ impl AppState {
                     index: i,
                     columns,
                     text,
+                    add: false,
                     focus: true,
                 });
+            }
+            FileListCmd::AddColumn => {
+                let Some(list) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                if let Some(key) = add_column_refusal(list.list()) {
+                    return self.toasts.error(tr(key));
+                }
+                let columns = list.list().columns.clone();
+                self.dialog = Some(crate::dialogs::Dialog::ColumnName {
+                    index: columns.len(),
+                    columns,
+                    text: String::new(),
+                    add: true,
+                    focus: true,
+                });
+            }
+            FileListCmd::NewColumn(name) => {
+                let Some(old) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                match add_column(old.list(), &name) {
+                    Ok(list) => {
+                        replace_list(self.tab_mut(p), list);
+                        self.toasts
+                            .info(tr("menu.added_column").replace("{name}", name.trim()));
+                    }
+                    Err(key) => self.toasts.error(tr(key)),
+                }
             }
             FileListCmd::SetColumnName(i, name) => {
                 let Some(old) = self.tab(p).filelist.clone() else {
@@ -843,11 +877,12 @@ const KNOWN_COLUMNS: [&str; 10] = [
     "Name",
 ];
 
-/// Why `name` cannot be the new name of extra column `i` of `columns` (an i18n key), if so.
+/// Why `name` cannot be the new name of extra column `i` of `columns` (an i18n key), if so;
+/// `i == columns.len()` is a new column.
 pub fn column_name_error(columns: &[String], i: usize, name: &str) -> Option<&'static str> {
     let name = name.trim();
     let taken = |(j, c): (usize, &String)| j != i && c.trim().eq_ignore_ascii_case(name);
-    if i >= columns.len() {
+    if i > columns.len() {
         Some("menu.no_such_column")
     } else if name.is_empty() {
         Some("menu.column_name_empty")
@@ -864,6 +899,9 @@ pub fn column_name_error(columns: &[String], i: usize, name: &str) -> Option<&'s
 
 /// `list` with its extra column `i` named `name` (trimmed); rows, kind and lossiness kept.
 fn rename_column(list: &FileList, i: usize, name: &str) -> Result<FileList, &'static str> {
+    if i >= list.columns.len() {
+        return Err("menu.no_such_column");
+    }
     if let Some(key) = column_name_error(&list.columns, i, name) {
         return Err(key);
     }
@@ -872,6 +910,48 @@ fn rename_column(list: &FileList, i: usize, name: &str) -> Result<FileList, &'st
     Ok(FileList {
         columns,
         entries: list.entries.clone(),
+        kind: list.kind,
+        lossy: list.lossy.clone(),
+    })
+}
+
+/// Why `list` cannot take another extra column (an i18n key), if so: text and M3U lists keep
+/// no columns, and the reader refuses a header wider than `MAX_COLUMNS`.
+fn add_column_refusal(list: &FileList) -> Option<&'static str> {
+    // The five EFU columns (Filename, Size, Date Modified, Date Created, Attributes) come first.
+    let max = filelist::MAX_COLUMNS - 5;
+    if matches!(list.kind, Some(ListKind::Txt | ListKind::M3u)) {
+        Some("menu.add_column_format")
+    } else if list.columns.len() >= max {
+        Some("menu.add_column_full")
+    } else {
+        None
+    }
+}
+
+/// `list` with a new, empty extra column named `name` (trimmed) after the others; kind and
+/// lossiness kept.
+fn add_column(list: &FileList, name: &str) -> Result<FileList, &'static str> {
+    if let Some(key) = add_column_refusal(list) {
+        return Err(key);
+    }
+    let n = list.columns.len();
+    if let Some(key) = column_name_error(&list.columns, n, name) {
+        return Err(key);
+    }
+    let mut columns = list.columns.clone();
+    columns.push(name.trim().to_owned());
+    let entries = (list.entries.iter())
+        .map(|e| {
+            let mut e = e.clone();
+            // Short rows are padded so the new value lands at index n.
+            e.extra.resize(n + 1, String::new());
+            e
+        })
+        .collect();
+    Ok(FileList {
+        columns,
+        entries,
         kind: list.kind,
         lossy: list.lossy.clone(),
     })
@@ -2458,6 +2538,105 @@ mod tests {
         assert_eq!(out.entries[1].extra, ["two"]);
         assert_eq!(out.kind, list.kind);
         assert_eq!(out.lossy.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn add_column_appends_an_empty_column_and_marks_the_list_edited() {
+        let d = Dir::new("add-col");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        state.run(0, Action::FileList(FileListCmd::AddColumn));
+        match &state.dialog {
+            Some(crate::dialogs::Dialog::ColumnName {
+                index, text, add, ..
+            }) => {
+                assert_eq!((*index, text.as_str(), *add), (2, "", true));
+            }
+            _ => panic!("no column name dialog"),
+        }
+        let cmd = FileListCmd::NewColumn(" Notes ".into());
+        state.run(0, Action::FileList(cmd));
+        assert_eq!(last_toast(&state).0, "Added the column Notes");
+        let tab = state.tab(0);
+        assert!(tab.filelist_edited);
+        let list = tab.filelist.as_ref().unwrap().list();
+        assert_eq!(list.columns, ["Comment", "Owner", "Notes"]);
+        assert_eq!(list.entries[0].extra, ["one", "ann", ""]);
+        assert_eq!(list.entries[1].extra, ["two", "bob", ""]);
+    }
+
+    #[test]
+    fn add_column_refuses_known_duplicate_and_empty_names() {
+        let mut list =
+            keel_search::filelist::read(OWNERS.as_bytes(), ListKind::Csv, &Limits::default())
+                .unwrap();
+        let err = |list: &FileList, name| add_column(list, name).err();
+        assert_eq!(err(&list, "owner"), Some("menu.column_name_taken"));
+        assert_eq!(err(&list, " Size "), Some("menu.column_name_known"));
+        assert_eq!(err(&list, "  "), Some("menu.column_name_empty"));
+        assert_eq!(err(&list, "a\tb"), Some("menu.column_name_control"));
+        // A short row is padded so its new value lands under the new column.
+        list.lossy = Some("why".into());
+        list.entries[1].extra.truncate(1);
+        let out = add_column(&list, "Notes").unwrap();
+        assert_eq!(out.entries[1].extra, ["two", "", ""]);
+        assert_eq!((out.kind, out.lossy.as_deref()), (list.kind, Some("why")));
+        // A list as wide as the reader allows takes no more columns.
+        list.columns = (0..filelist::MAX_COLUMNS - 5)
+            .map(|i| format!("c{i}"))
+            .collect();
+        assert_eq!(err(&list, "Notes"), Some("menu.add_column_full"));
+    }
+
+    #[test]
+    fn add_column_is_refused_on_text_and_m3u_lists() {
+        for (file, text) in [
+            ("files.txt", "/nowhere/a.txt\n/nowhere/b.txt\n"),
+            ("play.m3u", "/nowhere/song.mp3\n"),
+        ] {
+            let d = Dir::new("add-col-format");
+            let (mut state, _) = opened_text(&d, file, text);
+            let before = state.tab(0).filelist.clone().unwrap();
+            state.run(0, Action::FileList(FileListCmd::AddColumn));
+            assert!(state.dialog.is_none(), "{file}");
+            let (toast, level) = last_toast(&state);
+            assert_eq!(level, crate::toast::Level::Error);
+            assert!(
+                toast.starts_with("Text and M3U lists have no columns"),
+                "{toast}"
+            );
+            state.run(0, Action::FileList(FileListCmd::NewColumn("Notes".into())));
+            let tab = state.tab(0);
+            assert!(!tab.filelist_edited, "{file}");
+            assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+        }
+    }
+
+    #[test]
+    fn an_added_column_survives_save_and_reread() {
+        let d = Dir::new("add-col-save");
+        let text = "Filename,Size,Comment\n/nowhere/a.txt,1,one\n/nowhere/b.txt,2,two\n";
+        let (mut state, path) = opened_text(&d, "notes.efu", text);
+        let cmd = FileListCmd::NewColumn("Notes".into());
+        state.run(0, Action::FileList(cmd));
+        saved(&mut state);
+        let list = read_file(&path, &Limits::default()).unwrap();
+        assert_eq!(list.columns, ["Comment", "Notes"]);
+        assert_eq!(list.entries[0].extra, ["one", ""]);
+        assert_eq!(list.entries[1].extra, ["two", ""]);
+    }
+
+    #[test]
+    fn column_name_error_accepts_the_next_index_for_a_new_column() {
+        let columns = ["Comment".to_owned(), "Owner".to_owned()];
+        assert_eq!(column_name_error(&columns, 2, "Notes"), None);
+        assert_eq!(
+            column_name_error(&columns, 2, "comment"),
+            Some("menu.column_name_taken")
+        );
+        assert_eq!(
+            column_name_error(&columns, 3, "Notes"),
+            Some("menu.no_such_column")
+        );
     }
 
     /// `files` (path, size, modified) as an EFU with a `Tag` column ("keep").

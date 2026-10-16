@@ -270,7 +270,7 @@ fn push(list: &mut FileList, entry: Entry, limits: &Limits) -> anyhow::Result<()
 }
 
 /// Most columns a table's header may name (every row is padded to the header's width).
-const MAX_COLUMNS: usize = 1024;
+pub const MAX_COLUMNS: usize = 1024;
 
 fn read_table(r: impl BufRead, delim: u8, efu: bool, limits: &Limits) -> anyhow::Result<FileList> {
     let mut records = csv::Records::new(r, delim, limits.max_line);
