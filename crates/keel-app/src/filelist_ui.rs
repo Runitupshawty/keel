@@ -10,7 +10,7 @@ use crate::tab::{Tab, TabKind};
 use crate::worker;
 use keel_search::filelist::{
     self, create, export, filetime_from_system, read_file, split_wildcards, CreateOptions,
-    ExportOptions, FileList, Format, Limits, ATTR_DIRECTORY, ATTR_HIDDEN,
+    ExportOptions, FileList, Format, Limits, ListKind, ATTR_DIRECTORY, ATTR_HIDDEN,
 };
 use keel_search::{FileListSearcher, Query, Searcher};
 use keel_vfs::{Entry, Kind, VPath};
@@ -127,9 +127,13 @@ fn disk_entry(path: &Path) -> Option<filelist::Entry> {
     })
 }
 
-/// `paths` as file list entries, and how many could not be read.
+/// `paths` as file list entries, and how many could not be read (a path that is not
+/// UTF-8 counts: a list holds text, so it could not name the file again).
 fn disk_entries(paths: &[PathBuf]) -> (Vec<filelist::Entry>, usize) {
-    let entries: Vec<_> = paths.iter().filter_map(|p| disk_entry(p)).collect();
+    let entries: Vec<_> = (paths.iter())
+        .filter(|p| p.to_str().is_some())
+        .filter_map(|p| disk_entry(p))
+        .collect();
     let failed = paths.len() - entries.len();
     (entries, failed)
 }
@@ -144,8 +148,8 @@ pub fn rows(tab: &Tab, selection: bool) -> FileList {
         .map(list_entry)
         .collect();
     FileList {
-        columns: Vec::new(),
         entries,
+        ..FileList::default()
     }
 }
 
@@ -265,8 +269,16 @@ impl AppState {
                 else {
                     return self.toasts.error(tr("menu.not_a_list"));
                 };
-                let opts = options(&ExportArgs::default(), &path)
-                    .unwrap_or_else(|_| ExportOptions::new(Format::Efu));
+                if tab.filelist_saving {
+                    return self.toasts.info(tr("menu.save_in_progress"));
+                }
+                if let Some(why) = &list.list().lossy {
+                    return self
+                        .toasts
+                        .error(tr("menu.save_lossy").replace("{why}", why));
+                }
+                let opts = save_options(list.list().kind, &path);
+                self.tab_mut(p).filelist_saving = true;
                 worker::spawn("keel-filelist-save", move || {
                     let result = keel_vfs::du::export::atomic_write(&path, |w| {
                         Ok(export(list.list(), &opts, w)?)
@@ -329,23 +341,32 @@ impl AppState {
                 list,
                 result: Ok(()),
             } => {
-                // A tab edited again while saving stays marked.
-                let tabs = self.panes.get_mut(pane).map(|p| p.tabs.iter_mut());
-                for tab in tabs.into_iter().flatten() {
+                // The file now holds `list`: clean only where that is the tab's list; a
+                // tab edited since (or saved again, an older save finishing last) stays marked.
+                let mut current = false;
+                for tab in self.list_tabs(pane, &path) {
                     let same = tab.filelist.as_ref().is_some_and(|l| Arc::ptr_eq(l, &list));
-                    if same && tab.filelist_path.as_ref() == Some(&path) {
-                        tab.filelist_edited = false;
-                    }
+                    tab.filelist_edited = !same;
+                    tab.filelist_saving = false;
+                    current |= same;
                 }
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                self.toasts
-                    .info(tr("menu.saved_list").replace("{name}", &name.to_string_lossy()));
+                if current {
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    self.toasts
+                        .info(tr("menu.saved_list").replace("{name}", &name.to_string_lossy()));
+                }
             }
             FileListMsg::Saved {
+                pane,
                 path,
                 result: Err(e),
                 ..
-            } => self.toasts.error(format!("{}: {e}", path.display())),
+            } => {
+                for tab in self.list_tabs(pane, &path) {
+                    tab.filelist_saving = false;
+                }
+                self.toasts.error(format!("{}: {e}", path.display()))
+            }
             FileListMsg::Add {
                 pane,
                 list,
@@ -367,6 +388,16 @@ impl AppState {
                 self.toasts.info(text.replace("{n}", &n));
             }
         }
+    }
+
+    /// The file list tabs of `pane` opened from `path`.
+    fn list_tabs<'a>(
+        &'a mut self,
+        pane: usize,
+        path: &'a Path,
+    ) -> impl Iterator<Item = &'a mut Tab> {
+        let tabs = self.panes.get_mut(pane).map(|p| p.tabs.iter_mut());
+        (tabs.into_iter().flatten()).filter(move |t| t.filelist_path.as_deref() == Some(path))
     }
 
     /// A search tab over `searcher`'s entries, listing all of them at once.
@@ -412,6 +443,8 @@ fn remove_selected(tab: &mut Tab) -> Result<usize, &'static str> {
     let list = FileList {
         columns: list.columns.clone(),
         entries,
+        kind: list.kind,
+        lossy: list.lossy.clone(),
     };
     tab.filelist = Some(Arc::new(
         FileListSearcher::new(old.label(), list).with_cap(LIST_HITS),
@@ -452,6 +485,8 @@ fn add_rows(tab: &mut Tab, entries: Vec<filelist::Entry>) -> usize {
     let list = FileList {
         columns: list.columns.clone(),
         entries,
+        kind: list.kind,
+        lossy: list.lossy.clone(),
     };
     tab.filelist = Some(Arc::new(
         FileListSearcher::new(old.label(), list).with_cap(LIST_HITS),
@@ -520,6 +555,23 @@ fn temp_file(path: &Path) -> anyhow::Result<(PathBuf, std::fs::File)> {
         }
     }
     anyhow::bail!("no free temporary name next to {}", path.display())
+}
+
+/// How Save writes a list back to `path`: in the kind it was read as (M3U as `.m3u8` when
+/// the name says so), else in the format the name's extension gives.
+fn save_options(kind: Option<ListKind>, path: &Path) -> ExportOptions {
+    let by_name =
+        options(&ExportArgs::default(), path).unwrap_or_else(|_| ExportOptions::new(Format::Efu));
+    let format = match kind {
+        None => return by_name,
+        Some(ListKind::Efu) => Format::Efu,
+        Some(ListKind::Csv) => Format::Csv,
+        Some(ListKind::Tsv) => Format::Tsv,
+        Some(ListKind::Txt) => Format::Txt,
+        Some(ListKind::M3u) if by_name.format == Format::M3u8 => Format::M3u8,
+        Some(ListKind::M3u) => Format::M3u,
+    };
+    ExportOptions::new(format)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -635,7 +687,11 @@ fn filter(list: FileList, text: &str) -> Result<FileList, String> {
         .filter(|e| wanted.contains(&VPath::local(&e.path).display()))
         .cloned()
         .collect();
-    Ok(FileList { columns, entries })
+    Ok(FileList {
+        columns,
+        entries,
+        ..FileList::default()
+    })
 }
 
 fn fail(json: bool, text: &str, code: i32) -> i32 {
@@ -967,6 +1023,119 @@ mod tests {
         assert_eq!(names, ["Music", "song.mp3", "notes.txt", "a.bin"]);
         assert_eq!(list.entries[3].size, Some(5));
         assert!(!state.tab(0).filelist_edited);
+    }
+
+    /// `text` written as `name` in `d`, opened as tab 0 and listed in full.
+    fn opened_text(d: &Dir, name: &str, text: &str) -> (AppState, PathBuf) {
+        let path = d.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        let mut state = state();
+        state.run(0, Action::FileList(FileListCmd::Open(Some(path.clone()))));
+        loaded(&mut state);
+        searched(&mut state);
+        (state, path)
+    }
+
+    /// Fails when a file list message (a save finishing) arrives within 300 ms.
+    fn no_filelist_msg(state: &mut AppState) {
+        while let Ok(msg) = state.rx.recv_timeout(Duration::from_millis(300)) {
+            assert!(!matches!(msg, Msg::FileList(_)), "a save ran");
+            state.apply(msg);
+        }
+    }
+
+    fn last_toast(state: &AppState) -> (String, crate::toast::Level) {
+        let t = state.toasts.list.last().expect("a toast");
+        (t.text.clone(), t.level)
+    }
+
+    #[test]
+    fn save_refuses_a_lossy_list_and_leaves_the_file() {
+        let d = Dir::new("lossy");
+        let text = "#EXTM3U\n#EXTINF:12,Artist - Song\n/nowhere/song.mp3\n/nowhere/notes.txt\n";
+        let (mut state, path) = opened_text(&d, "play.m3u", text);
+        remove_notes(&mut state);
+        state.run(0, Action::FileList(FileListCmd::Save));
+        let (toast, level) = last_toast(&state);
+        assert_eq!(level, crate::toast::Level::Error);
+        assert!(toast.starts_with("Not saved: "), "{toast}");
+        assert!(!state.tab(0).filelist_saving);
+        assert!(state.tab(0).filelist_edited);
+        // Nothing was written, now or later.
+        no_filelist_msg(&mut state);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn save_keeps_a_plain_path_list_as_text() {
+        let d = Dir::new("lst");
+        let (mut state, path) =
+            opened_text(&d, "files.lst", "/nowhere/song.mp3\n/nowhere/notes.txt\n");
+        remove_notes(&mut state);
+        saved(&mut state);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), ["/nowhere/song.mp3"]);
+        assert!(!state.tab(0).filelist_edited);
+    }
+
+    #[test]
+    fn a_second_save_while_one_runs_is_refused() {
+        let d = Dir::new("save-twice");
+        let (mut state, _) = opened(&d);
+        remove_notes(&mut state);
+        state.run(0, Action::FileList(FileListCmd::Save));
+        assert!(state.tab(0).filelist_saving);
+        state.run(0, Action::FileList(FileListCmd::Save));
+        assert_eq!(
+            last_toast(&state),
+            (
+                tr("menu.save_in_progress").to_owned(),
+                crate::toast::Level::Info
+            )
+        );
+        loaded(&mut state);
+        assert!(!state.tab(0).filelist_saving);
+        assert!(!state.tab(0).filelist_edited);
+        // Only the one save ran.
+        no_filelist_msg(&mut state);
+    }
+
+    #[test]
+    fn an_older_save_finishing_last_keeps_the_tab_marked() {
+        let d = Dir::new("save-race");
+        let (mut state, efu) = opened(&d);
+        let older = state.tab(0).filelist.clone().unwrap();
+        remove_notes(&mut state);
+        let newer = state.tab(0).filelist.clone().unwrap();
+        let saved_msg = |list| {
+            Msg::FileList(FileListMsg::Saved {
+                pane: 0,
+                path: efu.clone(),
+                list,
+                result: Ok(()),
+            })
+        };
+        state.apply(saved_msg(newer));
+        assert!(!state.tab(0).filelist_edited);
+        let toasts = state.toasts.list.len();
+        // The file now holds the older list: the tab is not saved any more.
+        state.apply(saved_msg(older));
+        assert!(state.tab(0).filelist_edited);
+        assert_eq!(state.toasts.list.len(), toasts, "no Saved toast");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_count_as_failed_when_added() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = Dir::new("non-utf8");
+        let path = d.0.join(std::ffi::OsStr::from_bytes(b"bad\xff.bin"));
+        // shortcut: APFS refuses names that are not UTF-8, so on macOS this only checks
+        // that a missing one fails; Linux runs the real case.
+        let _ = std::fs::write(&path, b"x");
+        let (entries, failed) = disk_entries(&[path]);
+        assert!(entries.is_empty());
+        assert_eq!(failed, 1);
     }
 
     #[test]

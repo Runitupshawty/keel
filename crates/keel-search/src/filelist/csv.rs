@@ -26,7 +26,16 @@ pub struct Records<R> {
     max_line: usize,
     /// Physical line number of the last line read (1-based), for error messages.
     pub line: usize,
+    /// A field so far had bytes that are not UTF-8 (read as U+FFFD).
+    pub lossy: bool,
     buf: Vec<u8>,
+}
+
+/// `bytes` as text, setting `lossy` when some were not UTF-8.
+fn text(bytes: &[u8], lossy: &mut bool) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    *lossy |= matches!(text, std::borrow::Cow::Owned(_));
+    text.into_owned()
 }
 
 /// One physical line, without its `\n` / `\r\n`; None at the end. Errors when the line is
@@ -69,6 +78,7 @@ impl<R: BufRead> Records<R> {
             delim,
             max_line,
             line: 0,
+            lossy: false,
             buf: Vec::new(),
         }
     }
@@ -95,7 +105,7 @@ impl<R: BufRead> Records<R> {
                     return Ok(None);
                 }
                 // The input ended inside a quoted field: take what there is.
-                fields.push(String::from_utf8_lossy(&cur).into_owned());
+                fields.push(text(&cur, &mut self.lossy));
                 return Ok(Some(fields));
             };
             total += self.buf.len();
@@ -112,7 +122,7 @@ impl<R: BufRead> Records<R> {
                         State::Quoted
                     }
                     (_, b) if b == self.delim => {
-                        fields.push(String::from_utf8_lossy(&cur).into_owned());
+                        fields.push(text(&cur, &mut self.lossy));
                         cur.clear();
                         State::Start
                     }
@@ -131,7 +141,7 @@ impl<R: BufRead> Records<R> {
                 cur.extend_from_slice(&self.buf[end..]);
                 continue;
             }
-            fields.push(String::from_utf8_lossy(&cur).into_owned());
+            fields.push(text(&cur, &mut self.lossy));
             return Ok(Some(fields));
         }
     }

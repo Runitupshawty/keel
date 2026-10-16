@@ -19,8 +19,18 @@ fn exported(list: &FileList, format: Format, header: bool, bom: bool) -> String 
     String::from_utf8(out).unwrap()
 }
 
+/// `list` as reading it back as `kind` gives it.
+fn read_as(list: &FileList, kind: ListKind) -> FileList {
+    FileList {
+        kind: Some(kind),
+        ..list.clone()
+    }
+}
+
 fn sample() -> FileList {
     FileList {
+        kind: None,
+        lossy: None,
         columns: vec!["Title".into()],
         entries: vec![
             Entry {
@@ -183,11 +193,11 @@ fn efu_round_trip() {
         "{text}"
     );
     let back = efu(&text);
-    assert_eq!(back, list);
+    assert_eq!(back, read_as(&list, ListKind::Efu));
     // With a BOM, and the header option cannot drop EFU's header.
     let bom = exported(&list, Format::Efu, false, true);
     assert!(bom.starts_with("\u{feff}Filename,"));
-    assert_eq!(efu(&bom), list);
+    assert_eq!(efu(&bom), read_as(&list, ListKind::Efu));
 }
 
 #[test]
@@ -199,7 +209,11 @@ fn csv_and_tsv_use_iso_dates() {
         "{csv}"
     );
     let back = read(csv.as_bytes(), ListKind::Csv, &Limits::default()).unwrap();
-    assert_eq!(back, list, "CSV reads back the same");
+    assert_eq!(
+        back,
+        read_as(&list, ListKind::Csv),
+        "CSV reads back the same"
+    );
     let headless = exported(&list, Format::Csv, false, false);
     assert!(headless.starts_with("\"C:\\Music\","), "{headless}");
 
@@ -215,7 +229,11 @@ fn csv_and_tsv_use_iso_dates() {
     );
     assert_eq!(lines[3], "/home/user name/notes.txt\t0\t\t\t\t");
     let back = read(tsv.as_bytes(), ListKind::Tsv, &Limits::default()).unwrap();
-    assert_eq!(back, list, "TSV reads back the same");
+    assert_eq!(
+        back,
+        read_as(&list, ListKind::Tsv),
+        "TSV reads back the same"
+    );
 }
 
 #[test]
@@ -462,7 +480,7 @@ fn create_walks_in_path_order_with_metadata() {
     write_efu(&list, &mut out).unwrap();
     assert_eq!(
         read(&out[..], ListKind::Efu, &Limits::default()).unwrap(),
-        list
+        read_as(&list, ListKind::Efu)
     );
     // Bounded too.
     let small = Limits {
@@ -633,4 +651,82 @@ fn dates_after_year_9999_round_trip() {
     assert_eq!(parse_date("30828-01-01"), None);
     assert_eq!(parse_date("1600-12-31"), None);
     assert_eq!(parse_date("123456-01-01"), None);
+}
+
+fn lossy_reason(text: &[u8], kind: ListKind) -> Option<String> {
+    read(text, kind, &Limits::default()).unwrap().lossy
+}
+
+#[test]
+fn a_headerless_table_with_more_columns_is_lossy() {
+    assert!(lossy_reason(b"/a,1\n/b,2\n", ListKind::Csv).is_some());
+    assert!(lossy_reason(b"/a\t1\n", ListKind::Tsv).is_some());
+    // One column (or an empty second one) loses nothing.
+    assert_eq!(lossy_reason(b"/a\n/b,\n", ListKind::Csv), None);
+}
+
+#[test]
+fn an_unparsed_date_or_size_is_lossy() {
+    for text in [
+        "Filename,Size\n/a,big\n",
+        "Filename,Date Modified\n/a,yesterday\n",
+        "Filename,Date Created\n/a,soon\n",
+        "Filename,Attributes\n/a,rw\n",
+    ] {
+        assert!(
+            lossy_reason(text.as_bytes(), ListKind::Efu).is_some(),
+            "{text}"
+        );
+    }
+    let clean = "Filename,Size,Date Modified,Attributes\n/a,,,\n/b,5,133541212290000000,32\n";
+    assert_eq!(lossy_reason(clean.as_bytes(), ListKind::Efu), None);
+}
+
+#[test]
+fn m3u_directives_make_the_list_lossy() {
+    assert_eq!(lossy_reason(b"#EXTM3U\n/a.mp3\n", ListKind::M3u), None);
+    let list = read(
+        &b"#EXTM3U\n#EXTINF:123,Artist - Title\n/a.mp3\n"[..],
+        ListKind::M3u,
+        &Limits::default(),
+    )
+    .unwrap();
+    assert!(list.lossy.is_some());
+    assert_eq!(list.entries.len(), 1);
+    // In a plain text list `#` starts a path, not a comment.
+    assert_eq!(lossy_reason(b"#a\n", ListKind::Txt), None);
+}
+
+#[test]
+fn invalid_utf8_makes_the_list_lossy() {
+    assert!(lossy_reason(b"/a\xff\n", ListKind::Txt).is_some());
+    assert!(lossy_reason(b"/a\xff\n", ListKind::M3u).is_some());
+    assert!(lossy_reason(b"Filename\n/a\xff\n", ListKind::Efu).is_some());
+    assert!(lossy_reason(b"Filename\tSize\n\"/a\xff\"\t1\n", ListKind::Tsv).is_some());
+    assert_eq!(
+        lossy_reason("Filename\n/ä\n".as_bytes(), ListKind::Efu),
+        None
+    );
+}
+
+#[test]
+fn read_file_records_the_sniffed_kind() {
+    let d = TempDir::new("kind");
+    d.file("paths", b"/a\n/b\n");
+    d.file("efu", b"Filename,Size\n/a,1\n");
+    d.file("list.m3u8", b"/a\n");
+    let kind = |name: &str| read_file(&d.0.join(name), &Limits::default()).unwrap().kind;
+    assert_eq!(kind("paths"), Some(ListKind::Txt));
+    assert_eq!(kind("efu"), Some(ListKind::Efu));
+    assert_eq!(kind("list.m3u8"), Some(ListKind::M3u));
+    assert_eq!(FileList::default().kind, None);
+}
+
+#[test]
+fn a_clean_efu_round_trip_is_not_lossy() {
+    let text = exported(&sample(), Format::Efu, true, false);
+    let list = efu(&text);
+    assert_eq!(list.lossy, None);
+    assert_eq!(list.kind, Some(ListKind::Efu));
+    assert_eq!(list.entries, sample().entries);
 }

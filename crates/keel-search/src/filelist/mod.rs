@@ -78,6 +78,11 @@ pub struct FileList {
     /// `Date Created`, `Attributes`), as the header names them.
     pub columns: Vec<String>,
     pub entries: Vec<Entry>,
+    /// The kind [`read_file`] / [`read`] read this list as; None for a list built in memory.
+    pub kind: Option<ListKind>,
+    /// Why writing this list back to its file would lose data (columns or values that were
+    /// not kept, comments, bytes that were not UTF-8); None when a round trip is safe.
+    pub lossy: Option<String>,
 }
 
 /// What a file holds.
@@ -141,14 +146,28 @@ pub fn read_file(path: &Path, limits: &Limits) -> anyhow::Result<FileList> {
 
 /// Reads a file list of `kind` from `r`.
 pub fn read(r: impl BufRead, kind: ListKind, limits: &Limits) -> anyhow::Result<FileList> {
-    match kind {
+    let mut list = match kind {
         ListKind::Efu => read_table(r, b',', true, limits),
         ListKind::Csv => read_table(r, b',', false, limits),
         ListKind::Tsv => read_table(r, b'\t', false, limits),
         ListKind::Txt => read_lines(r, false, limits),
         ListKind::M3u => read_lines(r, true, limits),
-    }
+    }?;
+    list.kind = Some(kind);
+    Ok(list)
 }
+
+/// Records why writing `list` back would lose data (the first reason is kept).
+fn lossy(list: &mut FileList, why: &str) {
+    list.lossy.get_or_insert_with(|| why.to_owned());
+}
+
+/// `field` was there but did not parse as a value (kept as None).
+fn unparsed<T>(field: &Option<String>, value: &Option<T>) -> bool {
+    value.is_none() && field.as_deref().is_some_and(|f| !f.trim().is_empty())
+}
+
+const NOT_UTF8: &str = "the file is not valid UTF-8";
 
 /// Where each known column is in a table's rows.
 #[derive(Default)]
@@ -294,25 +313,52 @@ fn read_table(r: impl BufRead, delim: u8, efu: bool, limits: &Limits) -> anyhow:
                 _ => None,
             },
             // Headerless.
-            (None, None) => row.first().map(|p| p.trim().to_owned()),
+            (None, None) => {
+                if row.iter().skip(1).any(|f| !f.is_empty()) {
+                    lossy(&mut list, "it has columns besides the path and no header");
+                }
+                row.first().map(|p| p.trim().to_owned())
+            }
         };
         let Some(mut path) = path.filter(|p| !p.is_empty()) else {
             continue;
         };
-        let attributes = field(&row, l.attributes).and_then(|a| parse_attributes(&a));
+        let (size_f, modified_f, created_f, attributes_f) = (
+            field(&row, l.size),
+            field(&row, l.modified),
+            field(&row, l.created),
+            field(&row, l.attributes),
+        );
+        let size = size_f.as_deref().and_then(|s| s.trim().parse().ok());
+        let modified = modified_f.as_deref().and_then(parse_date);
+        let created = created_f.as_deref().and_then(parse_date);
+        let attributes = attributes_f.as_deref().and_then(parse_attributes);
+        if unparsed(&size_f, &size)
+            || unparsed(&modified_f, &modified)
+            || unparsed(&created_f, &created)
+            || unparsed(&attributes_f, &attributes)
+        {
+            lossy(
+                &mut list,
+                "a size, date or attributes value could not be read",
+            );
+        }
         let trailing = folder_path(&mut path);
         let entry = Entry {
             is_dir: trailing || attributes.is_some_and(|a| a & ATTR_DIRECTORY != 0),
             path,
-            size: field(&row, l.size).and_then(|s| s.trim().parse().ok()),
-            modified: field(&row, l.modified).and_then(|d| parse_date(&d)),
-            created: field(&row, l.created).and_then(|d| parse_date(&d)),
+            size,
+            modified,
+            created,
             attributes,
             extra: (l.extra.iter())
                 .map(|&(_, i)| row.get(i).cloned().unwrap_or_default())
                 .collect(),
         };
         push(&mut list, entry, limits)?;
+    }
+    if records.lossy {
+        lossy(&mut list, NOT_UTF8);
     }
     Ok(list)
 }
@@ -322,7 +368,13 @@ fn read_lines(mut r: impl BufRead, comments: bool, limits: &Limits) -> anyhow::R
     let (mut buf, mut line) = (Vec::new(), 0);
     while let Some(end) = csv::read_line(&mut r, &mut buf, limits.max_line, &mut line)? {
         let text = String::from_utf8_lossy(&buf[..end]);
+        if matches!(text, std::borrow::Cow::Owned(_)) {
+            lossy(&mut list, NOT_UTF8);
+        }
         let text = text.trim();
+        if comments && text.starts_with('#') && text != "#EXTM3U" {
+            lossy(&mut list, "its # lines (playlist directives) are not kept");
+        }
         if text.is_empty() || (comments && text.starts_with('#')) {
             continue;
         }
