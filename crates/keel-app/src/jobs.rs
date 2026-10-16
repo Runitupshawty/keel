@@ -2,6 +2,7 @@
 //! progress and cancel, shown in a panel at the bottom of the window.
 
 use crate::clipboard::Clipboard;
+use crate::i18n::tr;
 use crate::state::Msg;
 use crate::worker::{send, spawn};
 use crossbeam_channel::Sender;
@@ -853,13 +854,17 @@ fn job_row(ui: &mut egui::Ui, job: &Job, dismiss: &mut Option<u64>) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match &job.done {
                         None => {
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(tr("jobs.cancel")).clicked() {
                                 job.cancel.store(true, Ordering::Relaxed);
                             }
                         }
                         Some(_) if job.clears() => {}
                         Some(_) => {
-                            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text(tr("jobs.dismiss"))
+                                .clicked()
+                            {
                                 *dismiss = Some(job.id);
                             }
                         }
@@ -870,20 +875,18 @@ fn job_row(ui: &mut egui::Ui, job: &Job, dismiss: &mut Option<u64>) {
                             .show_percentage(),
                     );
                     let (text, error) = match &job.done {
-                        None if job.cancelled() => ("Cancelling…".to_owned(), false),
+                        None if job.cancelled() => (tr("jobs.cancelling").to_owned(), false),
                         None => (job.progress.current.clone(), false),
                         Some(Ok(())) if job.cancelled() => {
-                            ("Done (cancel too late)".to_owned(), false)
+                            (tr("jobs.done_too_late").to_owned(), false)
                         }
                         Some(Ok(())) if job.progress.skipped > 0 => (
-                            format!(
-                                "Done; skipped {} already there",
-                                items(job.progress.skipped)
-                            ),
+                            tr("jobs.done_skipped")
+                                .replace("{items}", &crate::i18n::items(job.progress.skipped)),
                             false,
                         ),
-                        Some(Ok(())) => ("Done".to_owned(), false),
-                        Some(Err(e)) if is_cancel(e) => ("Cancelled".to_owned(), false),
+                        Some(Ok(())) => (tr("jobs.done").to_owned(), false),
+                        Some(Err(e)) if is_cancel(e) => (tr("jobs.cancelled").to_owned(), false),
                         Some(Err(e)) => (format!("{e:#}"), true),
                     };
                     let mut label = egui::RichText::new(text);
@@ -1346,6 +1349,32 @@ mod tests {
             encrypted: false,
             ext: String::new(),
         }
+    }
+
+    #[test]
+    fn jobs_panel_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let job = |done: Option<anyhow::Result<()>>| Job {
+            id: 1,
+            title: "Copying 1 item to /x".into(),
+            progress: Progress::default(),
+            cancel: Arc::default(),
+            done,
+            finished: None,
+            remote: false,
+            stop_on_exit: false,
+            running: Arc::default(),
+        };
+        let shows = |lang: &str, done: Option<anyhow::Result<()>>, labels: [&str; 2]| {
+            crate::i18n::set(lang);
+            let job = job(done);
+            let h = egui_kittest::Harness::new_ui(|ui| job_row(ui, &job, &mut None));
+            labels.map(|l| h.query_by_label(l).is_some())
+        };
+        assert_eq!(shows("es", None, ["Cancelar", "Cancel"]), [true, false]);
+        assert_eq!(shows("es", Some(Ok(())), ["Hecho", "Done"]), [true, false]);
+        assert_eq!(shows("en", None, ["Cancelar", "Cancel"]), [false, true]);
+        assert_eq!(shows("en", Some(Ok(())), ["Hecho", "Done"]), [false, true]);
     }
 
     #[test]
