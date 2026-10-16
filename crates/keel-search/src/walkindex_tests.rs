@@ -944,3 +944,67 @@ fn plain_queries_still_rank_exact_names_first() {
         ["notes.txt", "notes.txt.bak", "my notes.txt"]
     );
 }
+
+fn paths(s: &WalkIndexSearcher, query: &Query) -> Vec<PathBuf> {
+    s.query(query)
+        .unwrap()
+        .iter()
+        .map(|h| PathBuf::from(h.path.display()))
+        .collect()
+}
+
+#[test]
+fn typed_in_replaces_pane_folder_in_full_query() {
+    let d = Dirs::new();
+    d.file("a/report.pdf", b"x");
+    d.file("b/report.pdf", b"x");
+    let s = d.open();
+    let query = Query {
+        within: Some(d.root.join("a")),
+        ..q(&format!("in:\"{}\" ext:pdf", d.root.join("b").display()))
+    };
+    assert_eq!(paths(&s, &query), [d.root.join("b/report.pdf")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn typed_in_resolves_links_in_full_query() {
+    let d = Dirs::sample();
+    let s = d.open();
+    let link = d.root.parent().unwrap().join("docs-link");
+    std::os::unix::fs::symlink(d.root.join("docs"), &link).unwrap();
+    let query = q(&format!("in:\"{}\" ext:txt", link.display()));
+    assert_eq!(names(&s, &query), ["report notes.txt"]);
+}
+
+#[test]
+fn date_created_queries_use_created_time() {
+    let d = Dirs::sample();
+    let s = d.open();
+    // Some filesystems report no creation time: nothing to check there.
+    if s.info(&d.root.join("src/main.rs"))
+        .unwrap()
+        .created
+        .is_none()
+    {
+        return;
+    }
+    assert_eq!(names(&s, &q("dc:>=yesterday ext:rs")), ["main.rs"]);
+    assert!(names(&s, &q("dc:unknown ext:rs")).is_empty());
+}
+
+#[test]
+fn merged_full_query_results_rank_by_path() {
+    let hit = |p: &str| Hit {
+        path: keel_vfs::VPath::local(p),
+        is_dir: false,
+        size: 0,
+        modified: None,
+        snippet: None,
+    };
+    let query = q("report.pdf !x");
+    assert!(needs_query(&query));
+    let merged = merge_hits(&query, vec![hit("/b/report.pdf"), hit("/a/my report.pdf")]);
+    let got: Vec<String> = merged.iter().map(|h| h.path.display()).collect();
+    assert_eq!(got, ["/a/my report.pdf", "/b/report.pdf"]);
+}

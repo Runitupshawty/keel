@@ -13,8 +13,9 @@ everything Everything supports keeps working there.
 > attributes. The Keel index (the walk index, the fallback searcher when Everything and the
 > NTFS index are not there) reads the full language too: a query with a function (`size:`,
 > `dm:`, `ext:`, ...), `|`, `!` or `< >` is evaluated by `keel-query` against the index's names,
-> paths, sizes, modified dates and attributes, while plain words, wildcards, `folder:`, `in:` and
-> `regex:` keep the faster matcher. The library search and the other backends (the NTFS index,
+> paths, sizes, modified and created dates and attributes, while plain words, wildcards, `folder:`,
+> `in:` and `regex:` keep the faster matcher. There a typed `in:` replaces the pane's folder and is
+> resolved like one (links followed, case ignored), and results are listed by path. The library search and the other backends (the NTFS index,
 > folder indexes, Spotlight, locate, ETP) do not use it yet; they move over in a following
 > change. Until then the library keeps the syntax described in [Library](library.md).
 

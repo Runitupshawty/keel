@@ -801,7 +801,8 @@ pub(crate) fn compile(query: &Query) -> anyhow::Result<Matcher> {
 /// like one index would (exact name, then prefix, then the rest, each by path), at
 /// most `query.max`.
 pub(crate) fn merge_hits(query: &Query, hits: Vec<Hit>) -> Vec<Hit> {
-    let quality = compile(query).ok();
+    // Keel's indexes rank a full-language query by path alone (see `full_query`).
+    let quality = (!needs_query(query)).then(|| compile(query).ok()).flatten();
     let key = |h: &Hit| {
         let path = h.path.display();
         // Windows paths ignore case; elsewhere `A` and `a` are two files.
@@ -1412,7 +1413,12 @@ impl keel_query::Props for IndexRow<'_> {
     }
     fn date(&self, which: keel_query::DateProp) -> Option<keel_query::Timestamp> {
         let m = self.meta();
-        (which == keel_query::DateProp::Modified && m.mtime != NO_TIME).then_some(m.mtime)
+        let t = match which {
+            keel_query::DateProp::Modified => m.mtime,
+            keel_query::DateProp::Created => m.created,
+            _ => NO_TIME,
+        };
+        (t != NO_TIME).then_some(t)
     }
     fn attributes(&self) -> Option<u32> {
         Some(self.meta().attrs)
@@ -1421,6 +1427,7 @@ impl keel_query::Props for IndexRow<'_> {
 
 /// Evaluates `q` with keel-query over every live entry of `table`, ranked by path (a query
 /// that needs keel-query is never one plain literal, so exact/prefix ranking never applies).
+/// A typed `in:` replaces the pane folder and is resolved like [`compile`] resolves it.
 // shortcut: single-threaded and walks every entry, parallelise with Table::par if large
 // indexes are slow.
 fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
@@ -1434,13 +1441,16 @@ fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
         whole_filename_wildcards: q.whole_filename_wildcards,
         ..keel_query::Options::default()
     };
-    let parsed = keel_query::parse(&q.text, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // shortcut: only the first typed `in:` is taken out; a second one stays for keel-query
+    // (an unresolved, case-sensitive prefix), loop take_within if that ever matters.
+    let (dir, text) = crate::scope(q);
+    let parsed = keel_query::parse(&text, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
     let max = q.max as usize;
     if max == 0 {
         return Ok(Vec::new());
     }
-    let within = q.within.as_deref().map(within_prefix);
-    let rows: Vec<IndexRow> = (table.entries.iter().enumerate())
+    let within = dir.as_deref().map(within_prefix);
+    let rows = (table.entries.iter().enumerate())
         .filter(|(_, e)| e.live && e.parent != NONE && (!q.folders_only || e.meta.is_dir))
         .map(|(slot, _)| IndexRow {
             table,
@@ -1450,22 +1460,38 @@ fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
         .filter(|r| {
             (within.as_ref())
                 .is_none_or(|w| r.path().replace('\\', "/").to_lowercase().starts_with(w))
-        })
-        .collect();
-    let mut found: Vec<(String, usize)> = (parsed.select(&rows, None)?.into_iter())
-        .map(|i| (rows[i].path().to_ascii_lowercase(), i))
-        .collect();
-    if found.len() > max {
-        found.select_nth_unstable(max - 1);
-        found.truncate(max);
-    }
-    found.sort_unstable();
+        });
+    // (lowercase path, slot) of the best `max` matches, by path.
+    let found: Vec<(String, u32)> = if parsed.has_set_functions() {
+        // Set functions (`dupe:`, `count:`, ...) need every matching row at once.
+        let rows: Vec<IndexRow> = rows.collect();
+        let mut found: Vec<(String, u32)> = (parsed.select(&rows, None)?.into_iter())
+            .map(|i| (rows[i].path().to_ascii_lowercase(), rows[i].slot))
+            .collect();
+        if found.len() > max {
+            found.select_nth_unstable(max - 1);
+            found.truncate(max);
+        }
+        found.sort_unstable();
+        found
+    } else {
+        // One row at a time: only matches keep their path, and only the best `max`.
+        let mut best = std::collections::BinaryHeap::with_capacity(max + 1);
+        for r in rows.filter(|r| parsed.matches(r)) {
+            best.push((r.path().to_ascii_lowercase(), r.slot));
+            if best.len() > max {
+                best.pop();
+            }
+        }
+        best.into_sorted_vec()
+    };
     Ok(found
         .into_iter()
-        .map(|(_, i)| {
-            let (r, m) = (&rows[i], rows[i].meta());
+        .map(|(_, slot)| {
+            let m = table.entries[slot as usize].meta;
+            let path = table.path_of(slot).unwrap_or_default();
             Hit {
-                path: keel_vfs::VPath::local(r.path()),
+                path: keel_vfs::VPath::local(path),
                 is_dir: m.is_dir,
                 size: m.size,
                 modified: time_of(m.mtime),
