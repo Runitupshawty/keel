@@ -1,6 +1,7 @@
 //! Local video and audio conversion with ffmpeg: new sibling files, never replacing an
 //! existing path.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use anyhow::{Context, Result};
 use keel_vfs::{Progress, VPath};
@@ -34,14 +35,15 @@ impl Format {
         }
     }
 
+    /// The dialog's name for the format, in the interface language.
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Mp4 => "MP4 video (H.264, AAC)",
-            Self::M4a => "M4A audio (AAC)",
-            Self::Mp3 => "MP3 audio",
-            Self::Flac => "FLAC audio (lossless)",
-            Self::Gif => "Animated GIF (no sound)",
-        }
+        tr(match self {
+            Self::Mp4 => "video_convert.mp4",
+            Self::M4a => "video_convert.m4a",
+            Self::Mp3 => "video_convert.mp3",
+            Self::Flac => "video_convert.flac",
+            Self::Gif => "video_convert.gif",
+        })
     }
 }
 
@@ -78,7 +80,8 @@ pub struct Trim {
 }
 
 impl Trim {
-    /// The dialog's two fields; the end must come after the start.
+    /// The dialog's two fields; the end must come after the start. The error is in the
+    /// interface language (UI thread only; run() checks again in English).
     pub fn parse(start: &str, end: &str) -> Result<Self, String> {
         let trim = Self {
             start_ms: parse_time(start)?,
@@ -87,7 +90,7 @@ impl Trim {
         if trim.valid() {
             Ok(trim)
         } else {
-            Err("The end must be after the start".into())
+            Err(tr("video_convert.bad_order").into())
         }
     }
 
@@ -97,13 +100,13 @@ impl Trim {
 }
 
 /// Milliseconds from `SS`, `MM:SS` or `HH:MM:SS`, the seconds with up to three decimals;
-/// blank is `None`.
+/// blank is `None`. The error is in the interface language.
 pub fn parse_time(text: &str) -> Result<Option<u64>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
-    let bad = || format!("\"{text}\" is not a time; use seconds, M:SS or H:MM:SS");
+    let bad = || tr("video_convert.bad_time").replace("{text}", text);
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let fields: Vec<&str> = text.split(':').collect();
     let (last, rest) = fields.split_last().ok_or_else(bad)?;
@@ -332,11 +335,10 @@ fn mp3_known_or_unknown() -> bool {
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option<Action> {
-    ui.strong("Convert video or audio");
-    ui.label(format!(
-        "Convert {} beside the originals",
-        crate::jobs::items(d.src.len())
-    ));
+    ui.strong(tr("video_convert.title"));
+    ui.label(
+        tr("video_convert.convert_items").replace("{items}", &crate::i18n::items(d.src.len())),
+    );
     for f in [
         Format::Mp4,
         Format::Gif,
@@ -347,7 +349,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         let ok = f != Format::Mp3 || d.mp3;
         let radio = ui
             .add_enabled(ok, egui::RadioButton::new(d.format == f, f.label()))
-            .on_disabled_hover_text("This ffmpeg has no MP3 encoder");
+            .on_disabled_hover_text(tr("video_convert.no_mp3"));
         if radio.clicked() {
             d.format = f;
             // Full-size GIFs are huge.
@@ -357,8 +359,12 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         }
     }
     if matches!(d.format, Format::Mp4 | Format::Gif) {
-        let size = |h: Option<u32>| h.map_or("Original size".into(), |h| format!("{h}p"));
-        egui::ComboBox::from_label("Size")
+        let size = |h: Option<u32>| {
+            h.map_or(tr("video_convert.original_size").into(), |h| {
+                format!("{h}p")
+            })
+        };
+        egui::ComboBox::from_label(tr("video_convert.size"))
             .selected_text(size(d.max_height))
             .show_ui(ui, |ui| {
                 for h in [None, Some(1080), Some(720), Some(480)] {
@@ -366,15 +372,19 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 }
             })
             .response
-            .on_hover_text("Smaller sizes make smaller files. Videos are never made larger.");
+            .on_hover_text(tr("video_convert.size_hover"));
     }
-    let hover = "Leave blank to keep the whole file. Times as seconds, M:SS or H:MM:SS.";
+    let hover = tr("video_convert.trim_hover");
     egui::Grid::new("convert_media_trim")
         .num_columns(2)
         .show(ui, |ui| {
             for (label, text, hint) in [
-                ("Start", &mut d.start, "0:00"),
-                ("End", &mut d.end, "end of file"),
+                (tr("video_convert.start"), &mut d.start, "0:00"),
+                (
+                    tr("video_convert.end"),
+                    &mut d.end,
+                    tr("video_convert.end_hint"),
+                ),
             ] {
                 let label = ui.label(label);
                 ui.add(
@@ -391,10 +401,10 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
     if let Err(e) = &trim {
         ui.colored_label(ui.visuals().error_fg_color, e);
     }
-    ui.weak("Uses ffmpeg. Existing files are kept. Audio formats keep only the first audio track.");
+    ui.weak(tr("video_convert.note"));
     let mut out = None;
     ui.horizontal(|ui| {
-        let go = ui.add_enabled(trim.is_ok(), egui::Button::new("Convert"));
+        let go = ui.add_enabled(trim.is_ok(), egui::Button::new(tr("video_convert.convert")));
         crate::a11y::first_focus(&go);
         if let (true, Ok(trim)) = (go.clicked(), trim) {
             out = Some(Action::ConvertMedia {
@@ -404,7 +414,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 trim,
             });
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("video_convert.cancel")).clicked();
     });
     out
 }
@@ -617,6 +627,35 @@ fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_video_dialog_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let mut d = ConvertDialog::new(vec![PathBuf::from("a.mov")]);
+            d.start = "x".into();
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, d: &mut ConvertDialog| {
+                    super::ui(ui, d, &mut false);
+                },
+                d,
+            );
+            let found = |label| h.query_by_label_contains(label).is_some();
+            (
+                found("Convertir vídeo o audio"),
+                found("GIF animado (sin sonido)"),
+                found("no es un tiempo"),
+                found("Convert video or audio"),
+            )
+        };
+        assert_eq!(shows("es"), (true, true, true, false));
+        assert_eq!(shows("en"), (false, false, false, true));
+        // The dialog's own order check too; run()'s ensure stays English.
+        crate::i18n::set("es");
+        assert!(Trim::parse("10", "5").unwrap_err().contains("posterior"));
+        crate::i18n::set("en");
+    }
 
     #[cfg(unix)]
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {

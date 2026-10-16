@@ -1,6 +1,7 @@
 //! Split a PDF from the file list: one new file per page, or per range, in a new folder
 //! beside the PDF, so no existing file is ever replaced.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::pdf_merge::is_pdf;
 use anyhow::{Context, Result};
@@ -23,19 +24,16 @@ impl SplitDialog {
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut SplitDialog, cancel: &mut bool) -> Option<Action> {
-    ui.strong("Split PDF");
+    ui.strong(tr("pdf_dialogs.split_title"));
     ui.label(d.src.file_name().unwrap_or_default().to_string_lossy());
     ui.horizontal(|ui| {
-        ui.label("Pages:");
-        ui.add(
-            egui::TextEdit::singleline(&mut d.ranges)
-                .hint_text("1-3,5,7- (empty: one file per page)"),
-        );
+        ui.label(tr("pdf_dialogs.pages"));
+        ui.add(egui::TextEdit::singleline(&mut d.ranges).hint_text(tr("pdf_dialogs.split_hint")));
     });
-    ui.weak("The parts go in a new folder beside the PDF.");
+    ui.weak(tr("pdf_dialogs.split_note"));
     let mut out = None;
     ui.horizontal(|ui| {
-        let go = ui.button("Split");
+        let go = ui.button(tr("pdf_dialogs.split"));
         crate::a11y::first_focus(&go);
         if go.clicked() {
             let ranges = d.ranges.trim();
@@ -44,7 +42,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut SplitDialog, cancel: &mut bool) -> Option<A
                 ranges: (!ranges.is_empty()).then(|| ranges.to_owned()),
             });
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("pdf_dialogs.cancel")).clicked();
     });
     out
 }
