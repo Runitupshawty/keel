@@ -5,8 +5,8 @@
 //! command line is the confirmation), except `keel plan`, whose plan `keel execute` runs.
 
 use crate::cli::{
-    Command, Conflict, DaemonCmd, DuArgs, LibraryCmd, LinkKind, OrganizeBy, PdfCmd, PlanCmd,
-    SourcesCmd, TagCmd,
+    Command, Conflict, DaemonCmd, DuArgs, ImageCmd, LibraryCmd, LinkKind, OrganizeBy, PdfCmd,
+    PlanCmd, SourcesCmd, TagCmd,
 };
 use keel_api::client::Client;
 use keel_api::config::HostConfig;
@@ -212,6 +212,7 @@ pub fn run(cmd: Command, profile: &str, json: bool) -> i32 {
         // main) in its own process group: a pdfium crash ends only the child, and Ctrl-C ends
         // keel, after which the child removes its own `.keel-partial-` file and exits.
         Command::Pdf(p) => return pdf(p),
+        Command::Image(i) => return image(i, json),
         cmd => cmd,
     };
     let cfg = match HostConfig::load(profile) {
@@ -1395,11 +1396,76 @@ fn command(
         | Command::Es { .. }
         | Command::Recover(_)
         | Command::Pdf(_)
+        | Command::Image(_)
         | Command::FolderSync(_) => {
             unreachable!("handled by run")
         }
     };
     Ok(doc.filter(|_| json))
+}
+
+/// `keel image convert`: each file on its own, so one that fails does not stop the rest.
+fn image(cmd: ImageCmd, json: bool) -> i32 {
+    let ImageCmd::Convert {
+        files,
+        to,
+        max,
+        quality,
+        turn,
+        flip,
+        crop,
+        black_and_white,
+    } = cmd;
+    // Never set: Ctrl-C ends the process (see `ImageCmd::Convert`).
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let (mut written, mut failed) = (Vec::new(), Vec::new());
+    // writeln!, not println!: a closed pipe (`| head -1`) never panics.
+    let mut out = std::io::stdout().lock();
+    for file in &files {
+        match crate::image_convert::run(
+            std::slice::from_ref(file),
+            to,
+            quality,
+            turn.unwrap_or_default(),
+            flip.unwrap_or_default(),
+            max,
+            crop.unwrap_or_default(),
+            black_and_white,
+            &|_| {},
+            &never,
+        ) {
+            Ok(paths) => {
+                for path in paths {
+                    // As text: a path that is not UTF-8 cannot be a JSON string.
+                    let path = path.display().to_string();
+                    if !json {
+                        let _ = writeln!(out, "Wrote {path}");
+                    }
+                    written.push(path);
+                }
+            }
+            Err(e) => {
+                let (path, error) = (file.display().to_string(), format!("{e:#}"));
+                if !json {
+                    // Most errors already name the file; the rest get it in front.
+                    if error.contains(&path) {
+                        eprintln!("keel: {error}");
+                    } else {
+                        eprintln!("keel: {path}: {error}");
+                    }
+                }
+                failed.push(json!({ "path": path, "error": error }));
+            }
+        }
+    }
+    if json {
+        let _ = writeln!(out, "{}", json!({ "written": written, "failed": failed }));
+    }
+    if failed.is_empty() {
+        OK
+    } else {
+        FAILED
+    }
 }
 
 /// `keel pdf merge` / `split` / `images` / `text` / `from-images` …: one line per file written.

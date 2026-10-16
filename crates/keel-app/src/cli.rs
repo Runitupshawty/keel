@@ -237,6 +237,10 @@ pub enum Command {
     /// Exit codes: 0 ok, 1 failed, 2 usage.
     #[command(subcommand)]
     Pdf(PdfCmd),
+    /// Convert pictures, as Convert image… does in the window. Exit codes: 0 ok, 1 failed
+    /// (some file could not be converted; the others still are), 2 usage.
+    #[command(subcommand)]
+    Image(ImageCmd),
     /// Folder sync between two local folders. `preview` lists what a one-way copy, mirror,
     /// two-way sync or archive would do and writes nothing; `run` carries one out. Exit codes: 0 ok, 1 failed, 2 usage (unusable folders).
     #[command(subcommand)]
@@ -512,6 +516,42 @@ pub enum RecoverCmd {
         /// The list `keel recover scan --save` wrote (default: the last scan's).
         #[arg(long, value_name = "FILE")]
         from: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum ImageCmd {
+    /// Write a converted copy beside each picture: `<name>.<ext>`, or
+    /// `<name> - converted 1.<ext>` and so on when that name is taken, so no existing file
+    /// is replaced. Prints `Wrote <path>` per file (with --json one
+    /// `{"written": [...], "failed": [{"path", "error"}]}`). Ctrl-C ends keel at once: a
+    /// picture being written then leaves an empty `<name>.<ext>` and a hidden
+    /// `.<name>.<ext>.keel-partial` beside it.
+    Convert {
+        /// The pictures to convert.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The new format.
+        #[arg(long, value_enum)]
+        to: crate::image_convert::Format,
+        /// Scale pictures down to fit within PIXELS x PIXELS (never enlarged).
+        #[arg(long, value_name = "PIXELS", value_parser = clap::value_parser!(u32).range(1..))]
+        max: Option<u32>,
+        /// JPEG and AVIF compression: a smaller file or a better picture.
+        #[arg(long, value_enum, default_value = "standard")]
+        quality: crate::image_convert::JpegQuality,
+        /// Turn 90° right (clockwise), 90° left or 180°.
+        #[arg(long, value_enum)]
+        turn: Option<crate::image_convert::Turn>,
+        /// Flip after the turn.
+        #[arg(long, value_enum)]
+        flip: Option<crate::image_convert::Flip>,
+        /// Cut the centre to this shape (it follows the picture: portrait gives 3:4 and so on).
+        #[arg(long, value_enum)]
+        crop: Option<crate::image_convert::Crop>,
+        /// Make the picture grey (transparency is kept).
+        #[arg(long)]
+        black_and_white: bool,
     },
 }
 
@@ -2431,6 +2471,61 @@ mod tests {
                 checksum: false,
             })
         );
+    }
+
+    #[test]
+    fn image_convert_parses() {
+        use crate::image_convert::{Crop, Flip, Format, JpegQuality, Turn};
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&[
+                "image",
+                "convert",
+                "a.png",
+                "b.tiff",
+                "--to",
+                "jpg",
+                "--max",
+                "800",
+                "--quality",
+                "better",
+                "--turn",
+                "180",
+                "--flip",
+                "horizontal",
+                "--crop",
+                "4:3",
+                "--black-and-white",
+            ]),
+            Command::Image(ImageCmd::Convert {
+                files: vec!["a.png".into(), "b.tiff".into()],
+                to: Format::Jpeg,
+                max: Some(800),
+                quality: JpegQuality::Better,
+                turn: Some(Turn::Half),
+                flip: Some(Flip::Horizontal),
+                crop: Some(Crop::FourThree),
+                black_and_white: true,
+            })
+        );
+        assert_eq!(
+            cmd(&["image", "convert", "a.png", "--to", "webp", "--turn", "left"]),
+            Command::Image(ImageCmd::Convert {
+                files: vec!["a.png".into()],
+                to: Format::WebP,
+                max: None,
+                quality: JpegQuality::Standard,
+                turn: Some(Turn::Left),
+                flip: None,
+                crop: None,
+                black_and_white: false,
+            })
+        );
+        assert!(parse(&["image", "convert", "a.png", "--to", "jpeg"]).is_ok());
+        assert!(parse(&["image", "convert", "a.png", "--to", "heic"]).is_err());
+        assert!(parse(&["image", "convert", "a.png", "--to", "png", "--max", "0"]).is_err());
+        assert!(parse(&["image", "convert", "a.png", "--to", "png", "--turn", "none"]).is_err());
+        assert!(parse(&["image", "convert", "--to", "png"]).is_err());
     }
 
     #[test]
