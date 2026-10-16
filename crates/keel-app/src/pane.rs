@@ -1155,6 +1155,13 @@ pub fn drag_and_drop(
         }
         return;
     }
+    // A file list tab only adds rows: every row takes a drop as one on the list itself.
+    if tab.filelist.is_some() {
+        if let Some(p) = r.dnd_release_payload::<DragPayload>() {
+            out.push(p.action(tab.dir.clone()));
+        }
+        return;
+    }
     let archive = crate::jobs::is_addable_archive(entry);
     if entry.kind != keel_vfs::Kind::Dir && !archive {
         return;

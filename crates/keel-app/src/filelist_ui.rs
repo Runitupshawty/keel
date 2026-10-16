@@ -69,11 +69,12 @@ pub enum FileListMsg {
         list: Arc<FileListSearcher>,
         result: Result<(), String>,
     },
-    /// Picked files were read for a list (`list`: the tab's list when they were picked;
-    /// `failed`: paths whose metadata could not be read).
+    /// Picked files were read for a list (`list`, `path`: the tab's list and its file when
+    /// they were picked; `failed`: paths whose metadata could not be read).
     Add {
         pane: usize,
         list: Arc<FileListSearcher>,
+        path: PathBuf,
         entries: Vec<filelist::Entry>,
         failed: usize,
     },
@@ -260,6 +261,7 @@ pub fn dialog_ui(ui: &mut egui::Ui, d: &mut ExportDialog, cancel: &mut bool) -> 
 fn send_added(
     p: usize,
     list: Arc<FileListSearcher>,
+    path: PathBuf,
     paths: &[PathBuf],
     tx: &crossbeam_channel::Sender<Msg>,
     ctx: &egui::Context,
@@ -268,6 +270,7 @@ fn send_added(
     let msg = FileListMsg::Add {
         pane: p,
         list,
+        path,
         entries,
         failed,
     };
@@ -280,9 +283,10 @@ impl AppState {
         let Some(list) = self.tab(p).filelist.clone() else {
             return self.toasts.error(tr("menu.not_a_list"));
         };
+        let path = self.tab(p).filelist_path.clone().unwrap_or_default();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         if !worker::spawn("keel-filelist-add", move || {
-            send_added(p, list, &paths, &tx, &ctx)
+            send_added(p, list, path, &paths, &tx, &ctx)
         }) {
             self.toasts.error(tr("menu.add_failed"));
         }
@@ -386,8 +390,8 @@ impl AppState {
                 let Some(list) = tab.filelist.clone() else {
                     return self.toasts.error(tr("menu.not_a_list"));
                 };
-                let dir = tab.filelist_path.as_deref().and_then(Path::parent);
-                let dir = dir.map(Path::to_path_buf);
+                let path = tab.filelist_path.clone().unwrap_or_default();
+                let dir = path.parent().map(Path::to_path_buf);
                 worker::spawn("keel-filelist-add", move || {
                     let picked = crate::platform::file_dialog("Add to file list", |mut d| {
                         if let Some(dir) = dir {
@@ -396,7 +400,7 @@ impl AppState {
                         d.pick_files()
                     });
                     if let Some(paths) = picked {
-                        send_added(p, list, &paths, &tx, &ctx);
+                        send_added(p, list, path, &paths, &tx, &ctx);
                     }
                 });
             }
@@ -538,10 +542,17 @@ impl AppState {
             FileListMsg::Add {
                 pane,
                 list,
+                path,
                 entries,
                 failed,
             } => {
-                let Some(tab) = self.list_tab(pane, &list) else {
+                // The list may have changed since (another add, an edit): add to its tab anyway.
+                let tab = if self.list_tab(pane, &list).is_some() {
+                    self.list_tab(pane, &list)
+                } else {
+                    self.list_tabs(pane, &path).next()
+                };
+                let Some(tab) = tab else {
                     return self.toasts.error(tr("menu.not_a_list"));
                 };
                 let n = match add_rows(tab, entries) {
@@ -1406,9 +1417,11 @@ mod tests {
         let (entries, failed) = disk_entries(&paths);
         assert_eq!(failed, 1);
         let list = state.tab(0).filelist.clone().unwrap();
+        let path = state.tab(0).filelist_path.clone().unwrap();
         state.apply(Msg::FileList(FileListMsg::Add {
             pane: 0,
             list,
+            path,
             entries,
             failed,
         }));
@@ -1486,6 +1499,88 @@ mod tests {
             1
         );
         assert!(!state.tab(0).filelist_edited);
+    }
+
+    /// Fails when a transfer is planned within 300 ms.
+    fn no_plan(state: &mut AppState) {
+        while let Ok(msg) = state.rx.recv_timeout(Duration::from_millis(300)) {
+            let plan = matches!(msg, Msg::Planned { .. } | Msg::PlanFailed { .. });
+            assert!(!plan, "a transfer was planned");
+            state.apply(msg);
+        }
+    }
+
+    #[test]
+    fn drop_on_a_list_from_the_lists_own_folder_adds_rows() {
+        let d = Dir::new("drop-same-dir");
+        let path = d.0.join("files.txt");
+        std::fs::write(&path, "/nowhere/old.bin\n").unwrap();
+        let file = d.0.join("a.bin");
+        std::fs::write(&file, b"12345").unwrap();
+        let mut state = state();
+        state.dual = true;
+        let x = VPath::local(&d.0);
+        state.run(0, Action::Navigate(x.clone()));
+        state.run(1, Action::FileList(FileListCmd::Open(Some(path))));
+        loaded(&mut state);
+        assert_eq!(state.tab(1).dir, x);
+        let drop = Action::Drop {
+            paths: vec![VPath::local(&file)],
+            from: Some((0, x.clone())),
+            dst: x,
+        };
+        state.run(1, drop);
+        loaded(&mut state);
+        assert_eq!(
+            state.tab(1).filelist.as_ref().unwrap().list().entries.len(),
+            2
+        );
+        assert_eq!(last_toast(&state).0, "Added 1 rows to the list");
+        no_plan(&mut state);
+    }
+
+    #[test]
+    fn extract_drop_on_a_list_tab_is_refused() {
+        let d = Dir::new("drop-extract");
+        let (mut state, _) = opened(&d);
+        let zip = VPath::local(d.0.join("a.zip"));
+        let src = crate::jobs::ArchiveSrc {
+            archive: zip,
+            base: String::new(),
+            entries: vec!["x.txt".into()],
+        };
+        let dst = state.tab(0).dir.clone();
+        state.run(0, Action::Extract { src, dst });
+        let (text, level) = last_toast(&state);
+        assert_eq!(text, tr("menu.add_local_only"));
+        assert_eq!(level, crate::toast::Level::Error);
+        no_plan(&mut state);
+        assert!(!d.0.join("x.txt").exists());
+    }
+
+    #[test]
+    fn add_after_the_list_changed_still_adds_rows() {
+        let d = Dir::new("add-stale");
+        let (mut state, _) = opened(&d);
+        let old = state.tab(0).filelist.clone().unwrap();
+        assert_eq!(add_files(&mut state, &d, &["a.bin"]), 4);
+        assert!(!Arc::ptr_eq(state.tab(0).filelist.as_ref().unwrap(), &old));
+        let b = d.0.join("b.bin");
+        std::fs::write(&b, b"1").unwrap();
+        let (entries, failed) = disk_entries(&[b]);
+        let path = state.tab(0).filelist_path.clone().unwrap();
+        state.apply(Msg::FileList(FileListMsg::Add {
+            pane: 0,
+            list: old,
+            path,
+            entries,
+            failed,
+        }));
+        assert_ne!(last_toast(&state).0, tr("menu.not_a_list"));
+        assert_eq!(
+            state.tab(0).filelist.as_ref().unwrap().list().entries.len(),
+            5
+        );
     }
 
     #[test]

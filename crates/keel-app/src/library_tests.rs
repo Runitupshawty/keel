@@ -1475,3 +1475,55 @@ fn frozen_scope_names_a_frozen_folder_only() {
     assert_eq!(frozen_scope(&at("library://src/docs")), None);
     assert_eq!(frozen_scope(&VPath::local(std::env::temp_dir())), None);
 }
+
+/// A drop on a file list tab only adds rows, with the library open: a `library://` path
+/// as its real path, never a copy into the list's folder, and never refused while the
+/// daemon is lost.
+#[test]
+fn library_drop_on_a_list_tab_is_not_a_copy() {
+    let (tmp, lib, id) = fixture("filelist-drop", false);
+    let mut s = state_with(&lib, &tmp);
+    let docs = tmp.join("docs");
+    s.library.sources = vec![SourceSummary {
+        id: id.clone(),
+        label: "Docs".into(),
+        root: VPath::local(&docs),
+        kind: SourceKind::Folder,
+        status: SourceStatus::Online { indexed_at: None },
+        generation: 1,
+    }];
+    let list = tmp.join("files.txt");
+    std::fs::write(&list, "/nowhere/old.bin\n").unwrap();
+    s.run(
+        0,
+        Action::FileList(crate::filelist_ui::FileListCmd::Open(Some(list))),
+    );
+    pump_until(&mut s, "list opened", |s| s.tab(0).filelist.is_some());
+    let rows = |s: &AppState| s.tab(0).filelist.as_ref().unwrap().list().entries.len();
+    let dst = s.tab(0).dir.clone();
+    s.run(
+        0,
+        Action::Drop {
+            paths: vec![vlib::path(&id.0, "a.txt")],
+            from: None,
+            dst: dst.clone(),
+        },
+    );
+    pump_until(&mut s, "library row added", |s| rows(s) == 2);
+    let list = s.tab(0).filelist.as_ref().unwrap().list();
+    assert!(list.entries.iter().any(|e| e.name() == "a.txt"));
+    // The daemon is gone: still only a row, not LOST.
+    s.library.lost = true;
+    s.run(
+        0,
+        Action::Drop {
+            paths: vec![VPath::local(docs.join("c.txt"))],
+            from: None,
+            dst,
+        },
+    );
+    pump_until(&mut s, "source row added", |s| rows(s) == 3);
+    assert!(s.toasts.list.iter().all(|t| t.text != LOST));
+    assert!(s.library.plan.is_none());
+    assert!(!tmp.join("a.txt").exists() && !tmp.join("c.txt").exists());
+}
