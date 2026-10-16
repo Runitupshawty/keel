@@ -580,6 +580,40 @@ pub fn pdf_to_images(
     Ok(written)
 }
 
+/// The most text `pdf_to_text` writes.
+const MAX_TEXT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Writes the text of the pages `pages` lists (`"1-3,5,7-"`, 1-based; `None`: every page) of
+/// `input` to the new UTF-8 file `out`, line ends as `\n` and a form feed after every page
+/// (as pdftotext does); the pages written. Never replaces a file, and leaves nothing on failure.
+pub fn pdf_to_text(input: &Path, pages: Option<&str>, out: &Path) -> Result<u32, String> {
+    let pdfium = pdfium()?;
+    let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (doc, count) = open_for_edit(pdfium, input)?;
+    let listed = listed_pages(pages, count)?;
+    write_new(out, |file| {
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::new(file);
+        let mut total = 0u64;
+        for &index in &listed {
+            let failed = |error: PdfiumError| format!("page {}: {error}", u32::from(index) + 1);
+            let page = doc.pages().get(index).map_err(failed)?;
+            let mut text = page.text().map_err(failed)?.all().replace("\r\n", "\n");
+            text = text.replace('\r', "\n");
+            text.push('\x0c');
+            total += text.len() as u64;
+            if total > MAX_TEXT_BYTES {
+                return Err("the text is over 256 MiB".into());
+            }
+            writer
+                .write_all(text.as_bytes())
+                .map_err(|error| error.to_string())?;
+        }
+        writer.flush().map_err(|error| error.to_string())
+    })?;
+    Ok(listed.len() as u32)
+}
+
 /// Writes page `page` (1-based) of `doc` to the new PNG `out` at `dpi`, scaled down so no
 /// side passes 10,000 pixels and the picture stays under 100 megapixels.
 fn page_png(doc: &PdfDocument, page: u32, dpi: u32, out: &Path) -> Result<(), String> {
@@ -730,7 +764,7 @@ pub fn parse_ranges(spec: &str, pages: u32) -> Result<Vec<RangeInclusive<u32>>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{check_total, merge_pdfs, parse_ranges, part_stem, pdf_to_images};
+    use super::{check_total, merge_pdfs, parse_ranges, part_stem, pdf_to_images, pdf_to_text};
     use std::path::{Path, PathBuf};
 
     /// pdfium bound from target/deps, or false (the test is skipped).
@@ -1085,6 +1119,67 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         assert!(pdf_to_images(&corrupt(), None, dir.path(), 150).is_err());
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn text_writes_each_page_and_a_form_feed() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let two = dir.path().join("two.pdf");
+        let pages = merge_pdfs(&[sample(), sample()], &two).unwrap();
+        let out = dir.path().join("two.txt");
+        assert_eq!(pdf_to_text(&two, None, &out), Ok(pages));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.matches('\x0c').count(), pages as usize, "{text:?}");
+        assert!(text.ends_with('\x0c'));
+        assert!(!text.contains('\r'));
+        assert_eq!(text.matches("Keel").count(), 2, "{text:?}");
+        assert_eq!(names(dir.path()), vec!["two.pdf", "two.txt"]);
+    }
+
+    #[test]
+    fn text_of_a_page_range() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let two = dir.path().join("two.pdf");
+        merge_pdfs(&[sample(), sample()], &two).unwrap();
+        let out = dir.path().join("two.txt");
+        assert_eq!(pdf_to_text(&two, Some("2"), &out), Ok(1));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.matches('\x0c').count(), 1, "{text:?}");
+        assert_eq!(text.matches("Keel").count(), 1, "{text:?}");
+    }
+
+    #[test]
+    fn text_never_replaces_a_file() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("sample.txt");
+        std::fs::write(&out, b"keep").unwrap();
+        let error = pdf_to_text(&sample(), None, &out).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"keep");
+        assert_eq!(names(dir.path()), vec!["sample.txt"]);
+    }
+
+    #[test]
+    fn text_refuses_a_bad_range() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("sample.txt");
+        for spec in ["0", "9999", "x", ""] {
+            assert!(pdf_to_text(&sample(), Some(spec), &out).is_err(), "{spec}");
+        }
+        assert!(pdf_to_text(&corrupt(), None, &out).is_err());
         assert!(names(dir.path()).is_empty());
     }
 

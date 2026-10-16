@@ -236,6 +236,7 @@ keel pdf split report.pdf --pages 1-3,5,7- -o Parts
 keel pdf rotate scan.pdf --by 90 --pages 2,4- -o turned.pdf
 keel pdf remove-pages report.pdf --pages 1,5-6 -o shorter.pdf
 keel pdf images report.pdf --pages 1-3 --dpi 300 -o Pictures
+keel pdf text report.pdf --pages 2-4 -o report.txt
 keel pdf from-images scan1.png scan2.jpg -o scans.pdf
 ```
 
@@ -244,6 +245,8 @@ keel pdf from-images scan1.png scan2.jpg -o scans.pdf
 `rotate` writes a copy of a PDF with the pages of `--pages` (every page without it) turned clockwise by `--by` degrees: 90, 180 or 270, anything else is refused. The turn adds to a page's current rotation, so a page already at 90 turned by 90 ends at 180. `remove-pages` writes a copy without the pages of `--pages`, keeping the rest in order; removing every page is refused. Both take the same ranges as `split`, a page listed twice counts once, and both print the new file with the number of pages turned (`turned.pdf (3 pages rotated)`) or left (`shorter.pdf (4 pages left)`). Like merge and split, they never replace a file, the input included: pick a new name for the output.
 
 `images` saves pages of a PDF as PNG pictures in an existing folder, one per page: the pages of `--pages` (same ranges as `split`, a page listed twice is saved once), else every page, named `report - page 5.png`. `--dpi` sets the resolution, 36 to 600 (default 150; anything else is a usage error); a very large page is scaled down so no side passes 10,000 pixels and no picture passes 100 megapixels. Like `split`, a name that is taken stops it before anything is written, and each picture is printed on a line of its own; if a later page fails, the pictures already written are removed.
+
+`text` saves the text of a PDF's pages to a new UTF-8 text file: the pages of `--pages` (same ranges as `split`, a page listed twice is written once, pages in order), else every page. Line ends are `\n`, and each page is followed by a form feed (as `pdftotext` writes them), so a page with no text, a scan say, is just the form feed. Text over 256 MiB is refused. Like `merge`, it never replaces a file, leaves nothing behind on a failure, and prints the result (`Wrote the text of 3 pages to report.txt`).
 
 `from-images` goes the other way: it writes a new PDF with one page per image, in the order given (PNG, JPEG, GIF, WebP, BMP, TIFF and more). Each page is the image's size at 96 dpi (a 1920 x 1080 picture makes a 1440 x 810 pt page), scaled down keeping its shape so no side passes 14,400 pt, the largest a PDF allows. An image over 100 megapixels or 30,000 pixels on a side is refused (`image too large`), and so is a file that is not an image the PDF maker can read; either stops it before anything is written. A photo is turned upright by its EXIF orientation first, so a portrait phone picture makes a portrait page. All the images of one PDF together may hold at most 1000 megapixels (`too many pixels for one PDF`); split a bigger set into several PDFs. Like `merge`, it never replaces a file and prints the result (`Wrote 2 pages to scans.pdf`).
 
