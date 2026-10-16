@@ -150,8 +150,25 @@ fn short_name(part: &str) -> bool {
         && ext.len() <= 3
 }
 
+/// Whether one name is also another's folder (`a` with `a/b`). Sorted with `/` below
+/// every other byte (valid names hold no NUL), a name's descendants follow it directly,
+/// so one sort finds it (hashing every folder prefix would be quadratic in a deep name).
+fn file_and_folder(names: HashSet<&str>) -> bool {
+    let key = |s: &str| {
+        s.bytes()
+            .map(|b| if b == b'/' { 0 } else { b })
+            .collect::<Vec<_>>()
+    };
+    let mut sorted: Vec<&str> = names.into_iter().collect();
+    sorted.sort_by_cached_key(|s| key(s));
+    sorted
+        .windows(2)
+        .any(|w| w[1].strip_prefix(w[0]).is_some_and(|r| r.starts_with('/')))
+}
+
 /// A drop offer a receiver may consider: a 32-hex-digit id and 1..=`MAX_FILES` distinct,
-/// valid relative paths (on Windows, none shaped like an 8.3 short name).
+/// valid relative paths, none also another's folder (on Windows, none shaped like an 8.3
+/// short name).
 pub(crate) fn offer_valid(id: &str, files: &[(String, u64)]) -> bool {
     let names: HashSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
     valid_id(id)
@@ -159,6 +176,7 @@ pub(crate) fn offer_valid(id: &str, files: &[(String, u64)]) -> bool {
         && files.len() <= MAX_FILES
         && names.len() == files.len()
         && files.iter().all(|(p, _)| valid_rel(p))
+        && !file_and_folder(names)
         && !(cfg!(windows) && files.iter().any(|(p, _)| p.split('/').any(short_name)))
 }
 
@@ -355,27 +373,75 @@ pub fn sweep(inbox: &Path, older_than: Duration) {
     }
 }
 
+/// Makes `dir` a real directory unless something else (a file, a link…) is there: true
+/// when it is one now.
+fn real_dir(dir: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    let made = match dir.symlink_metadata() {
+        Ok(m) => return Ok(m.is_dir()),
+        Err(e) if e.kind() == ErrorKind::NotFound => std::fs::create_dir(dir),
+        Err(e) => return Err(e),
+    };
+    match made {
+        Ok(()) => Ok(true),
+        // A concurrent drop made it first.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(dir.symlink_metadata()?.is_dir()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Moves the verified staging file to `inbox/rel`, or `name (n).ext` beside it when that
 /// is taken; never replaces anything (no-replace rename, so two drops landing one name at
-/// once both arrive). Refused when `rel`'s folder really is (after links, junctions and
-/// short names) outside the inbox or inside a staging folder.
+/// once both arrive). `rel`'s folders are walked down from the inbox and made one at a
+/// time: a folder name held by a file becomes the first free `name (n)` folder (so the
+/// offer's other files under it land there too), and a link or junction is followed only
+/// to a folder really inside the inbox and outside any staging folder. Refused otherwise,
+/// before anything is made.
 pub(crate) fn publish(staged: &Path, inbox: &Path, rel: &str) -> Result<PathBuf> {
-    let target = rel.split('/').fold(inbox.to_owned(), |p, c| p.join(c));
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-        let real = std::fs::canonicalize(parent)?;
-        let inside = real
-            .strip_prefix(std::fs::canonicalize(inbox)?)
-            .map_err(|_| anyhow!("{rel} leads outside the inbox"))?
-            .to_owned();
-        ensure!(
-            !inside.components().any(|c| c
-                .as_os_str()
+    let root = std::fs::canonicalize(inbox)?;
+    let staging = |p: &Path| {
+        p.components().any(|c| {
+            c.as_os_str()
                 .to_string_lossy()
-                .starts_with(".keel-partial-")),
+                .starts_with(".keel-partial-")
+        })
+    };
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let leaf = parts.pop().unwrap_or_default();
+    let mut cur = inbox.to_owned();
+    for c in parts {
+        ensure!(
+            !c.starts_with(".keel-partial-"),
             "{rel} leads into a staging folder"
         );
+        let next = cur.join(c);
+        cur = if next
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            let real = std::fs::canonicalize(&next).ok();
+            let inside = real
+                .as_deref()
+                .and_then(|r| r.strip_prefix(&root).ok())
+                .filter(|_| next.is_dir())
+                .ok_or_else(|| anyhow!("{rel} leads outside the inbox"))?;
+            ensure!(!staging(inside), "{rel} leads into a staging folder");
+            real.unwrap_or_default()
+        } else if real_dir(&next)? {
+            next
+        } else {
+            let mut free = None;
+            for n in 1..10_000 {
+                let p = cur.join(format!("{c} ({n})"));
+                if real_dir(&p)? {
+                    free = Some(p);
+                    break;
+                }
+            }
+            free.ok_or_else(|| anyhow!("no free folder name for {rel}"))?
+        };
     }
+    let target = cur.join(leaf);
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem.to_owned(), format!(".{ext}")),
