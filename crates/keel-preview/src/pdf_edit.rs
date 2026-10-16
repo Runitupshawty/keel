@@ -18,11 +18,13 @@ static OWNED_PARTIAL: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Removes the partial file this process made and still owns, if any: an edit child calls it
 /// when its parent is gone. Never `out` itself, and never a partial `write_new` did not create.
-pub(crate) fn remove_owned_partial() {
+/// The lock comes back held: kept until exit, `write_new` makes no new partial in between.
+pub(crate) fn remove_owned_partial() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
     let mut owned = OWNED_PARTIAL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(partial) = owned.take() {
         let _ = std::fs::remove_file(partial);
     }
+    owned
 }
 
 /// `paths` for a child's stdin: each path's bytes and a NUL, then one more NUL.
@@ -176,6 +178,8 @@ fn write_new(
     // upgrade to a no-replace rename if that ever matters.
     taken(out)?;
     let partial = partial_of(out)?;
+    // Held across the create, so `remove_owned_partial` never misses a partial just made.
+    let mut owned = OWNED_PARTIAL.lock().unwrap_or_else(|e| e.into_inner());
     // create_new: never follow a planted link or truncate a file keel did not make.
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
@@ -191,7 +195,8 @@ fn write_new(
         }
         Err(error) => return Err(format!("{}: {error}", partial.display())),
     };
-    *OWNED_PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(partial.clone());
+    *owned = Some(partial.clone());
+    drop(owned);
     let result = write(&mut file).and_then(|()| file.sync_all().map_err(|error| error.to_string()));
     drop(file);
     // Held across the rename and the cleanup, so remove_owned_partial never races either.
@@ -233,7 +238,7 @@ pub fn merge_pdfs(inputs: &[PathBuf], out: &Path) -> Result<u32, String> {
 }
 
 /// `merge_pdfs` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
-/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+/// pdfium's lock stays free for previews; in this process otherwise (tests).
 pub fn merge_pdfs_cancellable(
     inputs: &[PathBuf],
     out: &Path,
@@ -289,7 +294,7 @@ fn count_in_child(
 }
 
 /// `rotate_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
-/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+/// pdfium's lock stays free for previews; in this process otherwise (tests).
 pub fn rotate_pdf_cancellable(
     input: &Path,
     pages: Option<&str>,
@@ -319,7 +324,7 @@ pub fn rotate_pdf_cancellable(
 }
 
 /// `remove_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
-/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+/// pdfium's lock stays free for previews; in this process otherwise (tests).
 pub fn remove_pages_cancellable(
     input: &Path,
     pages: &str,
@@ -346,7 +351,7 @@ pub fn remove_pages_cancellable(
 }
 
 /// `extract_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
-/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+/// pdfium's lock stays free for previews; in this process otherwise (tests).
 pub fn extract_pages_cancellable(
     input: &Path,
     pages: &str,
@@ -373,7 +378,7 @@ pub fn extract_pages_cancellable(
 }
 
 /// `split_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
-/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests). A
+/// pdfium's lock stays free for previews; in this process otherwise (tests). A
 /// cancelled child may leave written parts and a `.keel-partial-` file in `out_dir`.
 pub fn split_pdf_cancellable(
     input: &Path,
@@ -411,7 +416,7 @@ fn split_in_child(
 }
 
 /// `pdf_to_images` in the `isolate_pdf_text` child when there is one, so `cancel` kills it
-/// and pdfium's lock stays free for previews; in this process otherwise (the CLI, tests). A
+/// and pdfium's lock stays free for previews; in this process otherwise (tests). A
 /// cancelled child may leave written PNGs and a `.keel-partial-` file in `out_dir`.
 pub fn pdf_to_images_cancellable(
     input: &Path,
@@ -432,7 +437,7 @@ pub fn pdf_to_images_cancellable(
 }
 
 /// `pdf_to_text` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
-/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests). A
+/// pdfium's lock stays free for previews; in this process otherwise (tests). A
 /// cancelled or crashed child's `.keel-partial-` file is removed.
 pub fn pdf_to_text_cancellable(
     input: &Path,
@@ -469,7 +474,7 @@ fn text_file_in_child(
 }
 
 /// `images_to_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it
-/// and pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+/// and pdfium's lock stays free for previews; in this process otherwise (tests).
 pub fn images_to_pdf_cancellable(
     inputs: &[PathBuf],
     out: &Path,
@@ -541,11 +546,19 @@ fn run_child(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own process group: a terminal's Ctrl-C ends keel only, and the child, seeing its
+    // stdin close, removes its own partial file instead of dying half-way through it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     let mut child = command
         .spawn()
@@ -1307,6 +1320,27 @@ mod tests {
         assert_eq!(read(b"a.pdf\0\0").unwrap(), [PathBuf::from("a.pdf")]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_child_runs_in_a_process_group_of_its_own() {
+        let pgid_of = |pid: &str| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "pgid=", "-p", pid])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let script = ["-c".as_ref(), "ps -o pgid= -p $$; echo $$".as_ref()];
+        let text =
+            super::run_child(Path::new("/bin/sh"), &script, None, "sh", &cancel, || {}).unwrap();
+        let [child_group, child] = text.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("{text:?}");
+        };
+        assert_eq!(child_group, child, "the child leads its own group");
+        assert_ne!(child_group, pgid_of(&std::process::id().to_string()));
+    }
+
     #[test]
     fn owned_partial_is_removed_but_a_planted_one_is_not() {
         // pdfium's lock, as every write_new caller holds it: no other write_new runs meanwhile.
@@ -1315,7 +1349,7 @@ mod tests {
         let out = dir.path().join("out.pdf");
         let partial = super::partial_of(&out).unwrap();
         let gone = || {
-            std::thread::spawn(super::remove_owned_partial)
+            std::thread::spawn(|| drop(super::remove_owned_partial()))
                 .join()
                 .unwrap()
         };

@@ -273,7 +273,7 @@ fn exit_when_parent_gone(
 
 /// An edit child's `on_gone`: its own half-written partial removed, then exit 6.
 fn gone() {
-    crate::pdf_edit::remove_owned_partial();
+    let _held = crate::pdf_edit::remove_owned_partial();
     std::process::exit(6);
 }
 
