@@ -1244,3 +1244,88 @@ fn an_offer_with_a_file_and_a_folder_of_that_name_is_invalid() {
     assert!(spacedrop::offer_valid(id, &offer(&["a", "ab/c"])));
     assert!(spacedrop::offer_valid(id, &offer(&["a", "a!/b", "a.txt"])));
 }
+
+#[test]
+fn a_published_file_stays_published_when_the_log_cannot_be_written() {
+    let pair = pair();
+    let inbox = tempfile::tempdir().unwrap();
+    pair.handler
+        .on_drop(inbox.path().to_owned(), |d: IncomingDrop| {
+            d.reply.answer(true)
+        });
+    let id = "efefefefefefefefefefefefefefefef";
+    assert_eq!(
+        offer(&pair, id, &[("a.txt", 1), ("b.txt", 1)]),
+        Response::Ok
+    );
+    // The published log cannot be appended to (a folder in its place).
+    let staging = staged(inbox.path()).expect("staging folder");
+    std::fs::create_dir(staging.join("published")).unwrap();
+    let _ = put(&pair, id, "a.txt", b"a");
+    let partial = Request::StatPartial {
+        source: format!("drop:{id}"),
+        path: "a.txt".into(),
+    };
+    assert!(
+        matches!(
+            raw(&pair, partial),
+            Response::Partial { complete: true, .. }
+        ),
+        "published"
+    );
+    // Sent again: refused.
+    let ctx = RequestCtx {
+        peer: PeerId(pair.guest.id()),
+        label: "guest".into(),
+    };
+    let at = WriteAt {
+        offset: 0,
+        size: 1,
+        final_: true,
+        expect: Some(*blake3::hash(b"a").as_bytes()),
+    };
+    let body = Box::new(std::io::Cursor::new(b"a".to_vec()));
+    let again = pair
+        .rt
+        .block_on(pair.host.drop_piece(&ctx, id, "a.txt", body, at));
+    let err = again.expect_err("refused");
+    assert!(err.to_string().contains("already received"), "{err:#}");
+    let mut got = names(inbox.path());
+    got.retain(|n| !n.starts_with(".keel-partial-"));
+    assert_eq!(got, ["a.txt"], "one copy");
+    pair.close();
+}
+
+#[test]
+fn a_status_wait_dropped_mid_wait_lets_the_offer_expire() {
+    let wait = Duration::from_millis(400);
+    let pair = crate::library_tests::pair_with(NodeOptions {
+        drop_answer_wait: wait,
+        ..NodeOptions::offline()
+    });
+    let inbox = tempfile::tempdir().unwrap();
+    let held = hold(&pair, inbox.path());
+    let id = "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc";
+    assert_eq!(offer(&pair, id, &[("a.txt", 1)]), Response::Pending);
+    let prompt = held.lock().pop().unwrap();
+    // A status wait whose request goes away (its connection closed) mid-wait.
+    let host = pair.host.clone();
+    let ctx = RequestCtx {
+        peer: PeerId(pair.guest.id()),
+        label: "guest".into(),
+    };
+    let task = pair.rt.spawn(async move {
+        let long = Duration::from_secs(600);
+        host.drop_status(&ctx, id, long).await
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    task.abort();
+    assert!(pair.rt.block_on(task).is_err_and(|e| e.is_cancelled()));
+    // Not polled since: withdrawn like any other.
+    wait_for("the withdrawal", || prompt.reply.withdrawn());
+    assert!(matches!(
+        raw(&pair, Request::DropStatus { id: id.into() }),
+        Response::Error(_)
+    ));
+    pair.close();
+}

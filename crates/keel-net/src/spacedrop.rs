@@ -647,16 +647,13 @@ impl Node {
             };
             match decided {
                 Err(mut answer) => {
+                    let _waiting = Waiting {
+                        drops: &self.drops,
+                        peer,
+                        id,
+                    };
                     let _ = tokio::time::timeout(wait, answer.wait_for(Option::is_some)).await;
                     wait = Duration::ZERO;
-                    let mut drops = self.drops.lock();
-                    if let Some(Offer::Asking {
-                        waiting, polled, ..
-                    }) = drops.get_mut(&peer).and_then(|m| m.get_mut(id))
-                    {
-                        *waiting = false;
-                        *polled = Instant::now();
-                    }
                 }
                 Ok(false) => {
                     let gone = self.drops.lock().get_mut(&peer).and_then(|m| m.remove(id));
@@ -796,45 +793,58 @@ impl Node {
             return Ok(());
         }
         let (rel, marks, into) = (path.to_owned(), dir.join("published"), inbox.clone());
-        let target = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let (drops, owned) = (self.drops.clone(), id.to_owned());
+        let (target, finished) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut piece = piece;
             piece.verify(at.expect)?;
             let target = publish(&piece.path, &into, &rel)?;
             piece.done = true;
-            // A restarted receiver knows which files it already published.
-            use std::io::Write;
-            let mut log = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(marks)?;
-            writeln!(log, "{i}")?;
-            log.sync_all()?;
-            Ok(target)
+            // Recorded here, not after the await: the request may be dropped meanwhile,
+            // and a retry of a published file would land twice.
+            let finished = {
+                let mut drops = drops.lock();
+                let Some(m) = drops.get_mut(&peer) else {
+                    return Ok((target, false));
+                };
+                let done = match m.get_mut(&owned) {
+                    Some(Offer::Accepted(d)) if !d.published[i] => {
+                        d.published[i] = true;
+                        d.left -= 1;
+                        // Remembered: a sender that lost this reply re-offers or asks again.
+                        (d.left == 0).then(|| Offer::Completed {
+                            list: list_hash(&d.files),
+                            files: d.files.len(),
+                            at: Instant::now(),
+                        })
+                    }
+                    _ => None,
+                };
+                let finished = done.is_some();
+                if let Some(done) = done {
+                    m.insert(owned, done);
+                }
+                finished
+            };
+            // A restarted receiver knows which files it already published. Best effort:
+            // the file is in the inbox and this session knows.
+            let logged = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&marks)?;
+                writeln!(log, "{i}")?;
+                log.sync_all()
+            })();
+            if let Err(e) = logged {
+                tracing::warn!("spacedrop: logging {} as published: {e}", marks.display());
+            }
+            Ok((target, finished))
         })
         .await??;
-        let finished = {
-            let mut drops = self.drops.lock();
-            match drops.get_mut(&peer).and_then(|m| m.get_mut(id)) {
-                Some(Offer::Accepted(d)) if !d.published[i] => {
-                    d.published[i] = true;
-                    d.left -= 1;
-                    d.left == 0
-                }
-                _ => false,
-            }
-        };
+        // Skipped when the request is dropped at the await above (the file is published
+        // and recorded regardless; only the log line, event and staging cleanup are lost).
         if finished {
-            // Remembered: a sender that lost this reply re-offers or asks again.
-            if let Some(m) = self.drops.lock().get_mut(&peer) {
-                if let Some(Offer::Accepted(d)) = m.get(id) {
-                    let done = Offer::Completed {
-                        list: list_hash(&d.files),
-                        files: d.files.len(),
-                        at: Instant::now(),
-                    };
-                    m.insert(id.to_owned(), done);
-                }
-            }
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
         let saved = target
@@ -875,6 +885,26 @@ impl Node {
             if let Offer::Accepted(d) = offer {
                 let _ = std::fs::remove_dir_all(&d.dir);
             }
+        }
+    }
+}
+
+/// A `DropStatus` waiting on the user: when it ends (also when the request is dropped
+/// mid-wait) the offer takes waiters again and counts as just polled, so it can expire.
+struct Waiting<'a> {
+    drops: &'a Mutex<Drops>,
+    peer: PeerId,
+    id: &'a str,
+}
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut drops = self.drops.lock();
+        if let Some(Offer::Asking {
+            waiting, polled, ..
+        }) = drops.get_mut(&self.peer).and_then(|m| m.get_mut(self.id))
+        {
+            *waiting = false;
+            *polled = Instant::now();
         }
     }
 }
