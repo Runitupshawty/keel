@@ -170,9 +170,15 @@ fn check_outside(target: &str, root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Remote spools older than this were left by a crash (keel-vfs uses the same for partials).
+const STALE_SPOOL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 impl Mounts {
     /// Remote writes spool under `spool` until they are uploaded.
     pub fn new(spool: PathBuf) -> Self {
+        let dir = spool.clone();
+        // Background: a big spool folder must not hold up start.
+        std::thread::spawn(move || staged::sweep_spool(&dir, STALE_SPOOL));
         Self {
             active: Mutex::default(),
             spool,

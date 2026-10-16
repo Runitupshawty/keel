@@ -5,7 +5,8 @@
 //! publishing is one rename); for a remote target it is a temp file that publishing uploads
 //! to `<name>.keel-partial-<pid>-<n>` next to the target and then renames over it. Until
 //! then other programs see the old file (or none); an aborted write leaves no file behind
-//! (staging names are hidden by the mount and swept by `keel_vfs::ops` after a day). A
+//! (staging names are hidden by the mount and swept by `keel_vfs::ops` after a day; remote
+//! `keel-mount-*` spools a crash left behind are swept by [`sweep_spool`] at start). A
 //! write that cannot be published is kept under `<name> (unsaved <date>).<ext>` (beside a
 //! local target, in the spool folder for a remote one), a name nothing sweeps.
 
@@ -13,7 +14,43 @@ use keel_vfs::{Provider, VPath};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Prefix of a remote write's spool file in the spool folder.
+const SPOOL_PREFIX: &str = "keel-mount-";
+
+/// Removes remote spools (`keel-mount-*` files) older than `older_than` from `dir`: a
+/// crashed daemon leaves them behind. Never follows links, skips folders and other names
+/// (such as kept `(unsaved ...)` files), and only logs errors.
+pub(crate) fn sweep_spool(dir: &Path, older_than: Duration) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => return tracing::warn!("cannot read spool folder {}: {e}", dir.display()),
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SPOOL_PREFIX)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let stale = fs::symlink_metadata(&path).is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > older_than)
+        });
+        if stale {
+            if let Err(e) = fs::remove_file(&path) {
+                tracing::warn!("cannot remove stale spool {}: {e}", path.display());
+            }
+        }
+    }
+}
 
 pub(crate) enum Spool {
     /// Next to a local target.
@@ -117,7 +154,7 @@ impl Staged {
             None => {
                 fs::create_dir_all(spool_dir)?;
                 let mut tmp = tempfile::Builder::new()
-                    .prefix("keel-mount-")
+                    .prefix(SPOOL_PREFIX)
                     .tempfile_in(spool_dir)?;
                 // Only a missing target starts empty: a failed read must not truncate.
                 let exists = keep
@@ -539,5 +576,41 @@ mod tests {
         s.abort();
         assert!(p.stat(&fresh).is_err(), "an aborted write leaves no file");
         assert_eq!(fs::read_dir(spool.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod spool_tests {
+    use super::*;
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    #[test]
+    fn sweep_removes_only_old_spool_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - 2 * DAY;
+        for name in ["keel-mount-old", "keel-mount-new", "report (unsaved 1).txt"] {
+            let f = File::create(dir.path().join(name)).unwrap();
+            if name != "keel-mount-new" {
+                f.set_modified(old).unwrap();
+            }
+        }
+        fs::create_dir(dir.path().join("keel-mount-dir")).unwrap();
+        sweep_spool(dir.path(), DAY);
+        let mut left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["keel-mount-dir", "keel-mount-new", "report (unsaved 1).txt"]
+        );
+    }
+
+    #[test]
+    fn sweep_of_a_missing_dir_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        sweep_spool(&dir.path().join("missing"), DAY);
     }
 }
