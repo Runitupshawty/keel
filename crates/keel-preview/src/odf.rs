@@ -21,6 +21,22 @@ pub(crate) fn render(req: &Request, ext: &str) -> Preview {
     }
 }
 
+/// Most text one paragraph or cell keeps: `<text:s text:c="256"/>` is 22 bytes of XML for 256
+/// spaces, so a hostile file could otherwise grow one paragraph about 12 times its own size.
+const MAX_PARA: usize = 1 << 20;
+
+/// Appends `s` to `p` within `MAX_PARA` and what is left of the document's `budget`; false
+/// once text was dropped.
+fn push(p: &mut String, s: &str, budget: &mut usize) -> bool {
+    let mut end = s.len().min(MAX_PARA.saturating_sub(p.len())).min(*budget);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    p.push_str(&s[..end]);
+    *budget -= end;
+    end == s.len()
+}
+
 #[derive(Default)]
 struct Table {
     name: String,
@@ -40,6 +56,8 @@ pub(crate) fn parse(xml: &[u8], ext: &str) -> Result<Vec<DocBlock>, quick_xml::E
         (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut rows = 0usize;
     let mut truncated = false;
+    // The document's text never outgrows its content.xml (which the package caps at 64 MiB).
+    let mut budget = xml.len();
     loop {
         let event = reader.read_event()?;
         if skip > 0 {
@@ -57,14 +75,17 @@ pub(crate) fn parse(xml: &[u8], ext: &str) -> Result<Vec<DocBlock>, quick_xml::E
                 if matches!(e.name().as_ref(), "text:s" | "text:tab" | "text:line-break") =>
             {
                 if let Some((_, t)) = &mut para {
-                    match e.name().as_ref() {
-                        "text:tab" => t.push('\t'),
-                        "text:line-break" => t.push('\n'),
+                    let spaces;
+                    let s = match e.name().as_ref() {
+                        "text:tab" => "\t",
+                        "text:line-break" => "\n",
                         _ => {
                             let n = attr(&e, "text:c").and_then(|c| c.parse().ok());
-                            t.extend(std::iter::repeat_n(' ', n.unwrap_or(1usize).min(256)));
+                            spaces = " ".repeat(n.unwrap_or(1usize).min(256));
+                            &spaces
                         }
-                    }
+                    };
+                    truncated |= !push(t, s, &mut budget);
                 }
             }
             Event::Start(e) => match e.name().as_ref() {
@@ -118,17 +139,17 @@ pub(crate) fn parse(xml: &[u8], ext: &str) -> Result<Vec<DocBlock>, quick_xml::E
             }
             Event::Text(t) => {
                 if let Some((_, p)) = &mut para {
-                    p.push_str(&t.xml10_content());
+                    truncated |= !push(p, &t.xml10_content(), &mut budget);
                 }
             }
             Event::CData(t) => {
                 if let Some((_, p)) = &mut para {
-                    p.push_str(&t.xml10_content());
+                    truncated |= !push(p, &t.xml10_content(), &mut budget);
                 }
             }
             Event::GeneralRef(r) => {
                 if let (Some((_, p)), Some(s)) = (&mut para, entity(&r)) {
-                    p.push_str(&s);
+                    truncated |= !push(p, &s, &mut budget);
                 }
             }
             Event::End(e) => match e.name().as_ref() {
@@ -141,10 +162,14 @@ pub(crate) fn parse(xml: &[u8], ext: &str) -> Result<Vec<DocBlock>, quick_xml::E
                                 continue;
                             }
                             if let Some(cell) = &mut table.cell {
-                                if !cell.is_empty() {
-                                    cell.push('\n');
+                                if cell.len() >= MAX_PARA {
+                                    truncated = true;
+                                } else {
+                                    if !cell.is_empty() {
+                                        cell.push('\n');
+                                    }
+                                    cell.push_str(text);
                                 }
-                                cell.push_str(text);
                             } else if level > 0 {
                                 blocks.push(DocBlock::Heading(level, text.to_owned()));
                             } else if lists > 0 {
