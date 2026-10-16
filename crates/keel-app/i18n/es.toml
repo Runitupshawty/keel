@@ -344,6 +344,7 @@ hide_unlistable_tip = "Los resultados de búsqueda dejan fuera los archivos de c
 "folder.organize" = "Organizar por…"
 "folder.attributes" = "Atributos…"
 "folder.sync" = "Sincronizar carpetas…"
+"sidebar.next_space" = "Siguiente espacio"
 "folder.link" = "Crear enlace…"
 "folder.remove_empty" = "Quitar carpetas vacías…"
 "folder.dates" = "Poner a las carpetas la fecha del cambio más reciente de dentro…"
@@ -2747,6 +2748,10 @@ open = "Colección: {name}"
 rename = "Cambiar el nombre de la colección: {name}…"
 delete = "Eliminar la colección: {name}…"
 new = "Nueva colección…"
+
+[palette_spaces]
+switch_to = "Cambiar al espacio: {name}"
+new = "Nuevo espacio"
 
 [cloud_toasts]
 connected = "Conectado a {label}"

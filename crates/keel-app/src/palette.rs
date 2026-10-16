@@ -5,6 +5,7 @@ use crate::keymap::{Bindings, Pal};
 use crate::keys::Action;
 use crate::library::LibCmd;
 use crate::profiles::SessionCmd;
+use crate::sidebar_prefs::SidebarCmd;
 use egui::{Id, Key, Modal, Modifiers};
 use keel_search::Fuzzy;
 
@@ -28,6 +29,10 @@ pub struct Palette {
     /// The library's collections (open, add to, rename, delete), set before `show`; None
     /// while the library is closed.
     pub collections: Option<Vec<keel_core::Collection>>,
+    /// Every Space's name (`SidebarSettings::space_names`) and the active one, set before
+    /// `show`: "Switch to Space: <name>" for each other one, then New Space.
+    pub spaces: Vec<String>,
+    pub space: String,
     /// The profile's named sessions: "Open session: <name>", "Delete session: <name>".
     pub sessions: Vec<String>,
     /// "Undo <what>" for the newest file operation, set before `show`.
@@ -114,6 +119,31 @@ fn collection_items(collections: &[keel_core::Collection], selection: bool) -> V
     items
 }
 
+/// Spaces: switch to each one but the active one ("" = the default Favorites), then New
+/// Space.
+fn space_items(names: &[String], active: &str) -> Vec<Item> {
+    let tr = crate::i18n::tr;
+    let item = |label: String, cmd: SidebarCmd| Item {
+        label,
+        shortcut: String::new(),
+        action: Action::Sidebar(cmd),
+    };
+    let mut items: Vec<Item> = (names.iter())
+        .filter(|n| n.as_str() != active)
+        .map(|n| {
+            let shown = if n.is_empty() {
+                tr("sidebar.favorites")
+            } else {
+                n
+            };
+            let label = tr("palette_spaces.switch_to").replace("{name}", shown);
+            item(label, SidebarCmd::SwitchSpace(n.clone()))
+        })
+        .collect();
+    items.push(item(tr("palette_spaces.new").into(), SidebarCmd::NewSpace));
+    items
+}
+
 impl Palette {
     /// Opens with the global actions, plus the context ones when something is selected.
     pub fn show(&mut self, selection: bool, keys: &Bindings) {
@@ -121,6 +151,7 @@ impl Palette {
         if let Some(collections) = &self.collections {
             items.extend(collection_items(collections, selection));
         }
+        items.extend(space_items(&self.spaces, &self.space));
         items.extend(self.undo.clone().map(|label| Item {
             label,
             shortcut: keys.label(&Action::Undo),
@@ -415,6 +446,24 @@ mod tests {
         assert_eq!(refresh(&p), "F5, F9");
         let paste = p.items.iter().find(|i| i.action == Action::Paste).unwrap();
         assert_eq!(paste.shortcut, crate::keys::shortcut_label("Ctrl+V"));
+    }
+
+    #[test]
+    fn space_items_offer_each_other_space_and_new_space() {
+        let names = ["", "Home", "Work"].map(String::from);
+        let items = space_items(&names, "Work");
+        let actions: Vec<_> = items.iter().map(|i| i.action.clone()).collect();
+        assert_eq!(
+            actions,
+            [
+                Action::Sidebar(SidebarCmd::SwitchSpace(String::new())),
+                Action::Sidebar(SidebarCmd::SwitchSpace("Home".into())),
+                Action::Sidebar(SidebarCmd::NewSpace),
+            ]
+        );
+        assert!(items[1].label.ends_with("Home"), "{}", items[1].label);
+        assert!(!items[0].label.ends_with(": "), "the default list is named");
+        assert!(items.iter().all(|i| !i.label.contains("Work")));
     }
 
     #[test]

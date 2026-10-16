@@ -2804,6 +2804,8 @@ impl AppState {
                     .collect();
                 self.palette.collections =
                     (self.library.is_open()).then(|| self.library.collections.clone());
+                self.palette.spaces = self.settings.sidebar.space_names();
+                self.palette.space = self.settings.sidebar.space.clone();
                 // The "Shell: …" entries follow on the first "shell" typed (palette_shell).
                 self.palette.show(selection, &self.keys);
             }

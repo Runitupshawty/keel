@@ -981,6 +981,11 @@ impl AppState {
             SidebarCmd::SwitchSpace(name) => {
                 self.settings.sidebar.switch_to(&name);
             }
+            SidebarCmd::NextSpace => {
+                if let Some(name) = self.settings.sidebar.next_space() {
+                    self.settings.sidebar.switch_to(&name);
+                }
+            }
             SidebarCmd::RenameSpace(name) => {
                 if let Err(key) = self.settings.sidebar.rename_space(&name) {
                     self.toasts.error(tr(key));
@@ -1171,6 +1176,28 @@ mod tests {
         assert_eq!(s.settings.sidebar.space, "");
         assert_eq!(s.settings.sidebar.favorites, home);
         assert_eq!(s.settings.sidebar.space_names(), [""]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Next Space (a bindable command) walks the Spaces in menu order and wraps; with one
+    /// Space it does nothing.
+    #[test]
+    fn next_space_command_switches_and_wraps() {
+        let tmp = std::env::temp_dir().join(format!("keel-sidebar-next-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut s = state(&tmp);
+        let cmd = |s: &mut AppState, c: SidebarCmd| s.run(0, Action::Sidebar(c));
+        cmd(&mut s, SidebarCmd::NextSpace);
+        assert_eq!(
+            s.settings.sidebar.space, "",
+            "one Space: nothing to switch to"
+        );
+        cmd(&mut s, SidebarCmd::NewSpace);
+        cmd(&mut s, SidebarCmd::SwitchSpace(String::new()));
+        cmd(&mut s, SidebarCmd::NextSpace);
+        assert_eq!(s.settings.sidebar.space, "Space 1");
+        cmd(&mut s, SidebarCmd::NextSpace);
+        assert_eq!(s.settings.sidebar.space, "", "wraps to Favorites");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

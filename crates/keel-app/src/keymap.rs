@@ -581,6 +581,13 @@ pub fn commands() -> Vec<Command> {
         cmd("pane.switch", "Switch pane", SwitchPane, &["F6"]).global(),
         cmd("folder.sync", "Sync folders…", SyncFolders, &[]).global(),
         cmd(
+            "sidebar.next_space",
+            "Next Space",
+            Sidebar(crate::sidebar_prefs::SidebarCmd::NextSpace),
+            &[],
+        )
+        .global(),
+        cmd(
             "view.preview",
             "Toggle preview panel",
             TogglePreview,

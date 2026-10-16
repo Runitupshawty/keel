@@ -1521,6 +1521,8 @@ fn fingerprint(s: &AppState) -> String {
             // Task 65.
             s.settings.show_sidebar,
             crate::toolbar::customizing(&s.ctx),
+            // The Space shown (New Space, Switch to Space, Next Space).
+            s.settings.sidebar.space.clone(),
         )
     )
 }
