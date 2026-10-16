@@ -1627,12 +1627,9 @@ fn command_palette_every_command() {
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        let at = *found.last().unwrap_or_else(|| {
-            panic!(
-                "{label:?} listed\n{}",
-                palette_diag(&h, Pos2::ZERO, &prev)
-            )
-        });
+        let at = *found
+            .last()
+            .unwrap_or_else(|| panic!("{label:?} listed\n{}", palette_diag(&h, Pos2::ZERO, &prev)));
         let diag = palette_diag(&h, at, &prev);
         click_at(&mut h, at, NONE, PointerButton::Primary);
         assert!(
