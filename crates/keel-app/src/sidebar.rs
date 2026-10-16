@@ -187,42 +187,59 @@ impl Sidebar {
                 ui.separator();
                 spaces_menu(ui, prefs, out);
             };
-            if header(ui, Section::Favorites, prefs, theme, out, fav_menu) {
-                self.favorites(ui, prefs, current, out);
-            }
-            ui.add_space(SECTION_GAP);
-            if header(ui, Section::Locations, prefs, theme, out, add_menu) {
-                self.locations(ui, current, archives, out);
-            }
-            ui.add_space(SECTION_GAP);
-            if header(ui, Section::Library, prefs, theme, out, |_, _| ()) {
-                crate::library_ui::sidebar(ui, library, current, out);
-            }
-            // Hand-ordered collections (nothing while there are none).
-            if library.is_open() && !library.collections.is_empty() {
-                ui.add_space(SECTION_GAP);
-                let new = |ui: &mut egui::Ui, out: &mut Vec<Action>| {
-                    if ui.button("New collection…").clicked() {
-                        out.push(Action::Library(LibCmd::NewCollection { add: false }));
-                        ui.close_menu();
+            // Each section in the user's order, then a gap; a section with nothing to show
+            // (no collections, bookmarks or tags) is left out, gap and all.
+            for section in prefs.section_order() {
+                match section {
+                    Section::Favorites => {
+                        if header(ui, section, prefs, theme, out, fav_menu) {
+                            self.favorites(ui, prefs, current, out);
+                        }
                     }
-                };
-                if header(ui, Section::Collections, prefs, theme, out, new) {
-                    crate::library_ui::sidebar_collections(ui, library, out);
+                    Section::Locations => {
+                        if header(ui, section, prefs, theme, out, add_menu) {
+                            self.locations(ui, current, archives, out);
+                        }
+                    }
+                    Section::Library => {
+                        if header(ui, section, prefs, theme, out, |_, _| ()) {
+                            crate::library_ui::sidebar(ui, library, current, out);
+                        }
+                    }
+                    // Hand-ordered collections.
+                    Section::Collections => {
+                        if !library.is_open() || library.collections.is_empty() {
+                            continue;
+                        }
+                        let new = |ui: &mut egui::Ui, out: &mut Vec<Action>| {
+                            if ui.button("New collection…").clicked() {
+                                out.push(Action::Library(LibCmd::NewCollection { add: false }));
+                                ui.close_menu();
+                            }
+                        };
+                        if header(ui, section, prefs, theme, out, new) {
+                            crate::library_ui::sidebar_collections(ui, library, out);
+                        }
+                    }
+                    // Task 76: bookmarks of searches.
+                    Section::Bookmarks => {
+                        if crate::bookmarks::published(ui.ctx()).bookmarks.is_empty() {
+                            continue;
+                        }
+                        if header(ui, section, prefs, theme, out, |_, _| ()) {
+                            crate::bookmarks::sidebar(ui, out);
+                        }
+                    }
+                    Section::Tags => {
+                        if !library.is_open() || library.tags.is_empty() {
+                            continue;
+                        }
+                        if header(ui, section, prefs, theme, out, |_, _| ()) {
+                            crate::library_ui::sidebar_tags(ui, library, out);
+                        }
+                    }
                 }
-            }
-            // Task 76: bookmarks of searches (nothing while there are none).
-            if !crate::bookmarks::published(ui.ctx()).bookmarks.is_empty() {
                 ui.add_space(SECTION_GAP);
-                if header(ui, Section::Bookmarks, prefs, theme, out, |_, _| ()) {
-                    crate::bookmarks::sidebar(ui, out);
-                }
-            }
-            if library.is_open() && !library.tags.is_empty() {
-                ui.add_space(SECTION_GAP);
-                if header(ui, Section::Tags, prefs, theme, out, |_, _| ()) {
-                    crate::library_ui::sidebar_tags(ui, library, out);
-                }
             }
             ui.add_space(SECTION_GAP);
         });
@@ -588,6 +605,21 @@ fn header(
             out.push(toggle);
             ui.close_menu();
         }
+        let order = prefs.section_order();
+        let at = order.iter().position(|s| *s == section);
+        for (up, key, ok) in [
+            (true, "sidebar.move_section_up", at.is_some_and(|i| i > 0)),
+            (
+                false,
+                "sidebar.move_section_down",
+                at.is_some_and(|i| i + 1 < order.len()),
+            ),
+        ] {
+            if ui.add_enabled(ok, egui::Button::new(tr(key))).clicked() {
+                out.push(Action::Sidebar(SidebarCmd::MoveSection { section, up }));
+                ui.close_menu();
+            }
+        }
         menu(ui, out);
     });
     open
@@ -927,6 +959,9 @@ impl AppState {
                 self.settings.sidebar.move_to(from, to);
             }
             SidebarCmd::Toggle(section) => self.settings.sidebar.toggle(section),
+            SidebarCmd::MoveSection { section, up } => {
+                self.settings.sidebar.move_section(section, up)
+            }
             SidebarCmd::ResetFavorites => {
                 self.settings.sidebar.favorites = crate::sidebar_prefs::seeds();
             }
@@ -1128,6 +1163,60 @@ mod tests {
         assert_eq!(s.settings.sidebar.space, "");
         assert_eq!(s.settings.sidebar.favorites, home);
         assert_eq!(s.settings.sidebar.space_names(), [""]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Move section up/down redraws the sections in the new order; a header click still
+    /// collapses its section.
+    #[test]
+    fn moving_a_section_reorders_the_drawn_sidebar_and_toggle_still_works() {
+        use egui_kittest::kittest::Queryable;
+        let tmp = std::env::temp_dir().join(format!("keel-sidebar-order-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui, (s, out): &mut (AppState, Vec<Action>)| {
+                let theme = s.theme.clone();
+                let current = s.panes[s.active].tab().dir.clone();
+                (s.sidebar).ui(
+                    ui,
+                    &theme,
+                    &s.settings.sidebar,
+                    &current,
+                    &[],
+                    &s.library,
+                    out,
+                );
+            },
+            (state(&tmp), Vec::new()),
+        );
+        let top = |h: &egui_kittest::Harness<(AppState, Vec<Action>)>, label: &str| {
+            let node = h.get_by_label(label);
+            node.raw_bounds().expect("bounds").y0
+        };
+        h.run();
+        assert!(top(&h, "Locations") < top(&h, "Library"));
+        let s = &mut h.state_mut().0;
+        let up = SidebarCmd::MoveSection {
+            section: Section::Library,
+            up: true,
+        };
+        s.run(0, Action::Sidebar(up));
+        h.run();
+        assert!(
+            top(&h, "Library") < top(&h, "Locations"),
+            "Library moved up"
+        );
+        assert!(top(&h, "Favorites") < top(&h, "Library"));
+        h.get_by_label("Locations").click();
+        h.run();
+        let (s, out) = h.state_mut();
+        let toggle = Action::Sidebar(SidebarCmd::Toggle(Section::Locations));
+        assert!(out.contains(&toggle), "the header click sends Toggle");
+        for a in std::mem::take(out) {
+            s.run(0, a);
+        }
+        assert!(s.settings.sidebar.is_hidden(Section::Locations));
+        assert_eq!(s.settings.sidebar.section_order()[1], Section::Library);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
