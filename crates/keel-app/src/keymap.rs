@@ -557,6 +557,7 @@ pub fn commands() -> Vec<Command> {
         .global()
         .typing(),
         cmd("pane.switch", "Switch pane", SwitchPane, &["F6"]).global(),
+        cmd("folder.sync", "Sync folders…", SyncFolders, &[]).global(),
         cmd(
             "view.preview",
             "Toggle preview panel",

@@ -30,6 +30,7 @@ mod finder_icons; // Task 68: the built-in Keel Finder icon theme
 mod folder_ops; // Task 60: folder operation dialogs
 mod folder_style; // Task 56: folder colors and icons
 mod folder_sync_cli; // Backlog 8: `keel folder-sync preview`
+mod folder_sync_ui; // Backlog 8: Sync folders… in the window
 mod fonts; // also the web client's (keel-web includes it by path)
 #[cfg(test)]
 mod fuzz_tests;

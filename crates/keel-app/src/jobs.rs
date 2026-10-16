@@ -637,6 +637,35 @@ impl Jobs {
         self.mark_stop_on_exit(id)
     }
 
+    /// Backlog 8: runs the folder sync `preview` the user saw; a toast gives the counts (and
+    /// the first failure) and both folders are refreshed.
+    pub fn folder_sync(
+        &mut self,
+        src: PathBuf,
+        dst: PathBuf,
+        mode: keel_vfs::folder_sync::Mode,
+        preview: Arc<keel_vfs::folder_sync::Preview>,
+        tx: Sender<Msg>,
+    ) -> u64 {
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let name = dst.file_name().unwrap_or_default().to_string_lossy();
+        let id = self.spawn(format!("Syncing to {name}"), tx, move |_report, cancel| {
+            let done = crate::folder_sync_ui::run(&src, &dst, mode, &preview, cancel)?;
+            let text = crate::folder_sync_ui::summary(&done);
+            let msg = match done.failed.is_empty() {
+                true => Msg::Note(text),
+                false => Msg::Toast(text),
+            };
+            send(&ntx, &ctx, msg);
+            for dir in [&src, &dst] {
+                let dir = VPath::local(dir);
+                send(&ntx, &ctx, Msg::Changed { dir });
+            }
+            Ok(())
+        });
+        self.mark_stop_on_exit(id)
+    }
+
     /// Save a PDF's pages as images: a toast names the new folder and the PDF's folder is
     /// refreshed.
     pub fn pdf_images(

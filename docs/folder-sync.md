@@ -183,6 +183,18 @@ SRC (`copy back`, `update back`, `mkdir back`). No last-sync record is kept or n
   usage. `--two-way` with `--mirror` is a usage error. The library call is
   `folder_sync::apply_two_way`; `apply` and `apply_with` refuse a two-way preview.
 
+## In the window
+
+With two panes open, each on a local folder, run **Sync folders…** from the command
+palette (it has no default key). SRC is the active pane's folder and DST the other
+pane's; **Swap** turns them round. Pick Copy, Mirror or Two-way, optionally type names to
+exclude (separated by spaces or commas, as `--exclude` takes them), and press
+**Preview**. The preview runs in the background (with a Cancel button) and shows the
+totals and up to 1,000 steps. **Sync** runs exactly that preview as a job you can cancel
+from the jobs list; changing the mode, the folders or the excludes clears the preview
+first. A mirror asks "Move N items to the Trash?" before it runs. When the job ends, a
+toast gives the counts and, if any step failed, the first error.
+
 ## Exit codes
 
 | Code | Meaning |

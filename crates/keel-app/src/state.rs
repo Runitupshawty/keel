@@ -245,6 +245,11 @@ pub enum Msg {
         quota: Option<keel_vfs::Quota>,
     },
     /// "Copy link" answered for `path`.
+    /// Backlog 8: the Sync folders dialog's preview `req` answered.
+    FolderSync {
+        req: u64,
+        result: Result<keel_vfs::folder_sync::Preview, String>,
+    },
     CloudLink {
         path: VPath,
         result: anyhow::Result<keel_vfs::ShareLink>,
@@ -1071,6 +1076,11 @@ impl AppState {
             Msg::FileList(msg) => self.filelist_msg(msg),
             Msg::CloudQuota { id, quota } => self.cloud_quota(id, quota),
             Msg::CloudLink { path, result } => self.cloud_link(path, result),
+            Msg::FolderSync { req, result } => {
+                if let Some(Dialog::FolderSync(d)) = &mut self.dialog {
+                    d.answered(req, result);
+                }
+            }
         }
     }
 
@@ -2899,6 +2909,33 @@ impl AppState {
                     }
                     _ => Dialog::PdfPages(PagesDialog::new(src, PageOp::Remove)),
                 });
+            }
+            Action::SyncFolders => {
+                // SRC is this pane's local folder, DST the other pane's.
+                let local = |t: &Tab| {
+                    (!t.is_search() && !t.is_trash())
+                        .then(|| t.dir.to_local_path())
+                        .flatten()
+                };
+                let (Some(src), Some(dst)) = (
+                    self.dual.then(|| local(self.tab(p))).flatten(),
+                    self.dual.then(|| local(self.tab(1 - p))).flatten(),
+                ) else {
+                    return self.toasts.error(tr("folder_sync.two_local_panes"));
+                };
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                let d = crate::folder_sync_ui::SyncDialog::new(src, dst, tx, ctx);
+                self.dialog = Some(Dialog::FolderSync(Box::new(d)));
+            }
+            Action::SyncFoldersRun {
+                src,
+                dst,
+                mode,
+                preview,
+            } => {
+                self.undo.refuse("folder sync");
+                self.jobs
+                    .folder_sync(src, dst, mode, preview, self.tx.clone());
             }
             Action::SplitPdfInto { src, ranges } => {
                 self.undo.refuse("PDF split");

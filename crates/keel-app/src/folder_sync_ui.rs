@@ -1,0 +1,451 @@
+//! Sync folders… (Backlog 8, first slice in the window): previews the active pane's folder
+//! (SRC) against the other pane's (DST) on a worker thread, then runs the plan the user saw
+//! as a cancellable job, through `keel_vfs::folder_sync` as `keel folder-sync` does.
+
+use crate::i18n::tr;
+use crate::keys::Action;
+use crate::state::Msg;
+use crossbeam_channel::Sender;
+use humansize::{format_size, DECIMAL};
+use keel_vfs::folder_sync::{self, Applied, Mode, Preview, Step};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Rows the step list shows; the rest are counted on one line.
+pub const MAX_ROWS: usize = 1000;
+
+pub struct SyncDialog {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub mode: Mode,
+    pub exclude: String,
+    /// The newest preview asked for: older answers are dropped.
+    req: u64,
+    /// The running preview's cancel flag.
+    running: Option<Arc<AtomicBool>>,
+    pub preview: Option<Result<Arc<Preview>, String>>,
+    /// Mirror: Sync was pressed once and asks about the Trash.
+    pub confirm: bool,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+}
+
+impl Drop for SyncDialog {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl SyncDialog {
+    pub fn new(src: PathBuf, dst: PathBuf, tx: Sender<Msg>, ctx: egui::Context) -> Self {
+        Self {
+            src,
+            dst,
+            mode: Mode::Copy,
+            exclude: String::new(),
+            req: 0,
+            running: None,
+            preview: None,
+            confirm: false,
+            tx,
+            ctx,
+        }
+    }
+
+    /// Forgets the preview (and stops one running), so Sync never runs a stale plan.
+    pub fn clear(&mut self) {
+        if let Some(cancel) = self.running.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.preview = None;
+        self.confirm = false;
+        self.req += 1;
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.clear();
+        }
+    }
+
+    pub fn swap(&mut self) {
+        std::mem::swap(&mut self.src, &mut self.dst);
+        self.clear();
+    }
+
+    /// Starts a preview on a worker thread; its answer comes back as `Msg::FolderSync`.
+    pub fn start_preview(&mut self) {
+        self.clear();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running = Some(cancel.clone());
+        let (req, mode, tx, ctx) = (self.req, self.mode, self.tx.clone(), self.ctx.clone());
+        let (src, dst, exclude) = (self.src.clone(), self.dst.clone(), self.exclude.clone());
+        crate::worker::spawn("keel-sync-preview", move || {
+            let result = preview(&src, &dst, mode, &exclude, &cancel);
+            crate::worker::send(&tx, &ctx, Msg::FolderSync { req, result });
+        });
+    }
+
+    /// A preview's answer; one for an older request is dropped.
+    pub fn answered(&mut self, req: u64, result: Result<Preview, String>) {
+        if req == self.req && self.running.is_some() {
+            self.running = None;
+            self.preview = Some(result.map(Arc::new));
+        }
+    }
+
+    fn ready(&self) -> Option<&Arc<Preview>> {
+        self.preview.as_ref()?.as_ref().ok()
+    }
+
+    /// The Sync button: the job's action, or (mirror with deletes, first press) the Trash
+    /// question.
+    pub fn sync(&mut self) -> Option<Action> {
+        let p = self.ready().filter(|p| has_work(p))?.clone();
+        if self.mode == Mode::Mirror && totals(&p).delete > 0 && !self.confirm {
+            self.confirm = true;
+            return None;
+        }
+        Some(Action::SyncFoldersRun {
+            src: self.src.clone(),
+            dst: self.dst.clone(),
+            mode: self.mode,
+            preview: p,
+        })
+    }
+}
+
+/// What the preview worker runs: `exclude` holds name patterns split on spaces or commas.
+pub fn preview(
+    src: &Path,
+    dst: &Path,
+    mode: Mode,
+    exclude: &str,
+    cancel: &AtomicBool,
+) -> Result<Preview, String> {
+    let exclude: Vec<String> = (exclude.split([' ', ',']))
+        .filter(|x| !x.is_empty())
+        .map(str::to_owned)
+        .collect();
+    folder_sync::preview_excluding(src, dst, mode, &exclude, cancel).map_err(|e| format!("{e:#}"))
+}
+
+/// What the job runs: the preview the user saw, mirror deletes to the Trash.
+pub fn run(
+    src: &Path,
+    dst: &Path,
+    mode: Mode,
+    preview: &Preview,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Applied> {
+    match mode {
+        Mode::Copy => folder_sync::apply(src, dst, preview, cancel),
+        Mode::Mirror => folder_sync::apply_with(src, dst, preview, cancel, &|p| {
+            keel_vfs::local::trash_local(p).map(|_| ())
+        }),
+        Mode::TwoWay => folder_sync::apply_two_way(src, dst, preview, cancel),
+    }
+}
+
+/// The job's toast (English: made on the job's thread, like the other job messages).
+pub fn summary(a: &Applied) -> String {
+    let mut text = format!(
+        "Synced: {} copied, {} updated, {} folders made, {} moved to the Trash ({} written)",
+        a.copied,
+        a.updated,
+        a.folders,
+        a.deleted,
+        format_size(a.bytes, DECIMAL)
+    );
+    if let Some(first) = a.failed.first() {
+        text.push_str(&format!(
+            "; {} failed, first: {}: {}",
+            a.failed.len(),
+            first.rel.display(),
+            first.error
+        ));
+    }
+    text
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Totals {
+    pub copy: usize,
+    pub update: usize,
+    pub delete: usize,
+    pub back: usize,
+    pub skip: usize,
+}
+
+pub fn totals(p: &Preview) -> Totals {
+    let mut t = Totals::default();
+    for s in &p.steps {
+        match s {
+            Step::Copy { .. } => t.copy += 1,
+            Step::Update { .. } => t.update += 1,
+            Step::Delete { .. } => t.delete += 1,
+            Step::CopyBack { .. } | Step::UpdateBack { .. } => t.back += 1,
+            Step::KeepNewer { .. } | Step::Skip { .. } => t.skip += 1,
+            Step::MakeFolder { .. } | Step::MakeFolderBack { .. } => {}
+        }
+    }
+    t
+}
+
+fn has_work(p: &Preview) -> bool {
+    (p.steps.iter()).any(|s| !matches!(s, Step::KeepNewer { .. } | Step::Skip { .. }))
+}
+
+/// The rows the list shows and how many more there are.
+pub fn rows(p: &Preview) -> (&[Step], usize) {
+    let n = p.steps.len().min(MAX_ROWS);
+    (&p.steps[..n], p.steps.len() - n)
+}
+
+fn kind(s: &Step) -> &'static str {
+    tr(match s {
+        Step::Copy { .. } => "folder_sync.step_copy",
+        Step::Update { .. } => "folder_sync.step_update",
+        Step::MakeFolder { .. } => "folder_sync.step_mkdir",
+        Step::Delete { .. } => "folder_sync.step_trash",
+        Step::KeepNewer { .. } => "folder_sync.step_keep_newer",
+        Step::Skip { .. } => "folder_sync.step_skip",
+        Step::CopyBack { .. } => "folder_sync.step_copy_back",
+        Step::UpdateBack { .. } => "folder_sync.step_update_back",
+        Step::MakeFolderBack { .. } => "folder_sync.step_mkdir_back",
+    })
+}
+
+pub fn ui(ui: &mut egui::Ui, d: &mut SyncDialog, cancel: &mut bool) -> Option<Action> {
+    ui.strong(tr("folder_sync.title"));
+    egui::Grid::new("keel-sync-paths")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label(tr("folder_sync.from"));
+            ui.label(d.src.display().to_string());
+            ui.end_row();
+            ui.label(tr("folder_sync.to"));
+            ui.label(d.dst.display().to_string());
+            ui.end_row();
+        });
+    if ui.button(tr("folder_sync.swap")).clicked() {
+        d.swap();
+    }
+    ui.add_space(4.0);
+    for (mode, key) in [
+        (Mode::Copy, "folder_sync.mode_copy"),
+        (Mode::Mirror, "folder_sync.mode_mirror"),
+        (Mode::TwoWay, "folder_sync.mode_two_way"),
+    ] {
+        if ui.radio(d.mode == mode, tr(key)).clicked() {
+            d.set_mode(mode);
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(tr("folder_sync.exclude"));
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut d.exclude).hint_text(tr("folder_sync.exclude_hint")),
+        );
+        if r.changed() {
+            d.clear();
+        }
+    });
+    ui.add_space(6.0);
+    if d.running.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tr("folder_sync.previewing"));
+            if ui.button(tr("folder_sync.cancel")).clicked() {
+                d.clear();
+            }
+        });
+    } else if let Some(Err(e)) = &d.preview {
+        ui.colored_label(ui.visuals().error_fg_color, e.as_str());
+    } else if let Some(p) = d.ready() {
+        let t = totals(p);
+        let text = tr("folder_sync.totals")
+            .replace("{copy}", &t.copy.to_string())
+            .replace("{bytes}", &format_size(p.copy_bytes, DECIMAL))
+            .replace("{update}", &t.update.to_string())
+            .replace("{delete}", &t.delete.to_string())
+            .replace("{back}", &t.back.to_string())
+            .replace("{skip}", &t.skip.to_string());
+        ui.label(text);
+        let (shown, more) = rows(p);
+        let height = ui.text_style_height(&egui::TextStyle::Body);
+        egui::ScrollArea::vertical()
+            .max_height(240.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, height, shown.len(), |ui, range| {
+                for s in &shown[range] {
+                    ui.label(format!("{}  {}", kind(s), s.rel().display()));
+                }
+            });
+        if more > 0 {
+            ui.weak(tr("folder_sync.more").replace("{n}", &more.to_string()));
+        }
+        if d.confirm {
+            let n = t.delete.to_string();
+            ui.strong(tr("folder_sync.confirm_trash").replace("{n}", &n));
+        }
+    }
+    ui.add_space(8.0);
+    let mut out = None;
+    ui.horizontal(|ui| {
+        let idle = d.running.is_none();
+        let go = ui.add_enabled(idle, egui::Button::new(tr("folder_sync.preview")));
+        crate::a11y::first_focus(&go);
+        if go.clicked() {
+            d.start_preview();
+        }
+        let ready = idle && d.ready().is_some_and(|p| has_work(p));
+        let label = tr(if d.confirm {
+            "folder_sync.move_to_trash"
+        } else {
+            "folder_sync.sync"
+        });
+        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+            out = d.sync();
+        }
+        *cancel |= ui.button(tr("folder_sync.close")).clicked();
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::Jobs;
+    use std::time::Duration;
+
+    fn dialog(src: &Path, dst: &Path) -> SyncDialog {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        SyncDialog::new(src.into(), dst.into(), tx, egui::Context::default())
+    }
+
+    fn copy_step(rel: &str) -> Step {
+        Step::Copy {
+            rel: rel.into(),
+            bytes: 1,
+        }
+    }
+
+    #[test]
+    fn sync_folders_needs_two_local_panes() {
+        use crate::state::AppState;
+        let dir = tempfile::tempdir().unwrap();
+        let router = Arc::new(keel_vfs::Router::new());
+        let here = keel_vfs::VPath::local(dir.path());
+        let mut state = AppState::new(egui::Context::default(), router, here);
+        state.dual = false;
+        state.run(0, Action::SyncFolders);
+        assert!(state.dialog.is_none());
+        assert_eq!(state.toasts.list.len(), 1);
+        assert_eq!(state.toasts.list[0].text, tr("folder_sync.two_local_panes"));
+    }
+
+    #[test]
+    fn changing_the_mode_clears_the_preview() {
+        let mut d = dialog(Path::new("/a"), Path::new("/b"));
+        d.preview = Some(Ok(Arc::new(Preview {
+            steps: vec![copy_step("x")],
+            ..Preview::default()
+        })));
+        d.set_mode(Mode::Mirror);
+        assert!(d.preview.is_none());
+        assert!(d.sync().is_none(), "no stale plan runs");
+        // An answer for the old request is dropped.
+        let old = d.req - 1;
+        d.answered(old, Ok(Preview::default()));
+        assert!(d.preview.is_none());
+        d.preview = Some(Ok(Arc::new(Preview::default())));
+        d.swap();
+        assert!(d.preview.is_none());
+    }
+
+    #[test]
+    fn a_copy_sync_runs_as_a_job_and_copies_the_new_file() {
+        let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(src.path().join("new.txt"), "hello").unwrap();
+        std::fs::write(src.path().join("skip.tmp"), "no").unwrap();
+        let no = AtomicBool::new(false);
+        let p = preview(src.path(), dst.path(), Mode::Copy, "*.tmp, x", &no).unwrap();
+        let mut d = dialog(src.path(), dst.path());
+        d.preview = Some(Ok(Arc::new(p)));
+        let Some(Action::SyncFoldersRun {
+            src: s,
+            dst: t,
+            mode,
+            preview,
+        }) = d.sync()
+        else {
+            panic!("a copy with work syncs without asking");
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut jobs = Jobs::new(egui::Context::default());
+        let id = jobs.folder_sync(s, t, mode, preview, tx);
+        let mut note = None;
+        loop {
+            match rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("job answers")
+            {
+                Msg::Note(text) => note = Some(text),
+                Msg::JobDone { id: got, result } => {
+                    assert_eq!(got, id);
+                    result.expect("sync ok");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(std::fs::read(dst.path().join("new.txt")).unwrap(), b"hello");
+        assert!(!dst.path().join("skip.tmp").exists(), "excluded");
+        assert!(note.unwrap().contains("1 copied"));
+    }
+
+    #[test]
+    fn step_list_is_capped_at_1000_rows() {
+        let p = Preview {
+            steps: (0..1500).map(|i| copy_step(&format!("f{i}"))).collect(),
+            ..Preview::default()
+        };
+        let (shown, more) = rows(&p);
+        assert_eq!((shown.len(), more), (1000, 500));
+        let small = Preview {
+            steps: vec![copy_step("x")],
+            ..Preview::default()
+        };
+        assert_eq!(rows(&small).1, 0);
+    }
+
+    #[test]
+    fn mirror_sync_asks_before_trashing() {
+        let mut d = dialog(Path::new("/a"), Path::new("/b"));
+        d.set_mode(Mode::Mirror);
+        d.preview = Some(Ok(Arc::new(Preview {
+            steps: vec![Step::Delete {
+                rel: "old".into(),
+                folder: false,
+            }],
+            ..Preview::default()
+        })));
+        assert!(d.sync().is_none(), "asks first");
+        assert!(d.confirm);
+        assert!(matches!(
+            d.sync(),
+            Some(Action::SyncFoldersRun {
+                mode: Mode::Mirror,
+                ..
+            })
+        ));
+        // A preview with nothing to do never syncs.
+        d.preview = Some(Ok(Arc::new(Preview {
+            steps: vec![Step::KeepNewer { rel: "x".into() }],
+            ..Preview::default()
+        })));
+        assert!(d.sync().is_none());
+    }
+}

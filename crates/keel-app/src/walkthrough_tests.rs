@@ -4255,6 +4255,32 @@ fn split_pdf_opens_its_dialog() {
     assert_eq!(names.len(), 3, "nothing written");
 }
 
+/// Sync folders… from the palette: the dialog previews pane A against pane B and the
+/// preview lists the new file; closing it writes nothing.
+#[test]
+fn walkthrough_opens_sync_folders_from_the_palette() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("fresh.txt"), "x").unwrap();
+    let mut h = app(&a, &b);
+    sm(&mut h).dual = true;
+    assert!(wait(&mut h, 10, &listed));
+    key(&mut h, CMD_SHIFT, Key::P);
+    type_text(&mut h, "Sync folders");
+    click_last(&mut h, "Sync folders…");
+    assert!(matches!(
+        s(&h).dialog,
+        Some(crate::dialogs::Dialog::FolderSync(_))
+    ));
+    click_last(&mut h, "Preview");
+    assert!(shows(&mut h, 10, "copy  fresh.txt"), "the preview lists it");
+    click_last(&mut h, "Close");
+    assert!(s(&h).dialog.is_none());
+    assert!(!b.join("fresh.txt").exists(), "nothing synced");
+}
+
 /// Rotate pages… and Remove pages… show beside Split PDF… for one PDF and open the pages
 /// dialog; nothing is written.
 #[test]
