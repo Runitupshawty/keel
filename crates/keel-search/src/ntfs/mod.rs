@@ -518,9 +518,18 @@ impl NtfsSearcher {
 
 impl Searcher for NtfsSearcher {
     fn query(&self, query: &Query) -> anyhow::Result<Vec<Hit>> {
-        // A pane's folder no index holds (a share, a volume not indexed yet): walk it.
-        if let Some(dir) = crate::pane_folder(query).filter(|d| !self.covers(d)) {
-            return crate::try_walk(dir, query);
+        // A typed `in:` or pane's folder no index holds (a share, a volume not indexed yet):
+        // walk it.
+        if let (Some(dir), text) = crate::scope(query) {
+            if !self.covers(&dir) {
+                return crate::try_walk(
+                    &dir,
+                    &Query {
+                        text,
+                        ..query.clone()
+                    },
+                );
+            }
         }
         let matcher = pattern::compile(query)?;
         let max = query.max as usize;

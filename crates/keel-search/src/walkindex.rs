@@ -1541,9 +1541,11 @@ pub(crate) fn normalize_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
 
 impl Searcher for WalkIndexSearcher {
     fn query(&self, q: &Query) -> anyhow::Result<Vec<Hit>> {
-        // A pane's folder outside the roots (another drive, a share): walk it.
-        if let Some(dir) = crate::pane_folder(q).filter(|d| !self.covers(d)) {
-            return crate::try_walk(dir, q);
+        // A typed `in:` or pane's folder outside the roots (another drive, a share): walk it.
+        if let (Some(dir), text) = crate::scope(q) {
+            if !self.covers(&dir) {
+                return crate::try_walk(&dir, &Query { text, ..q.clone() });
+            }
         }
         anyhow::ensure!(
             self.shared.ready.load(Relaxed),

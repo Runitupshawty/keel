@@ -978,6 +978,21 @@ fn typed_in_resolves_links_in_full_query() {
 }
 
 #[test]
+fn a_typed_in_outside_the_roots_is_walked() {
+    let d = Dirs::new();
+    d.file("inside.txt", b"x");
+    let other = d.root.parent().unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("a.txt"), b"x").unwrap();
+    std::fs::write(other.join("b.pdf"), b"x").unwrap();
+    let s = d.open();
+    for text in ["ext:txt", "a"] {
+        let query = q(&format!("in:\"{}\" {text}", other.display()));
+        assert_eq!(names(&s, &query), ["a.txt"], "{text}");
+    }
+}
+
+#[test]
 fn date_created_queries_use_created_time() {
     let d = Dirs::sample();
     let s = d.open();

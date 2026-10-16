@@ -442,6 +442,10 @@ pub fn walk(root: &Path, query: &Query) -> Vec<Hit> {
 /// [`walk`], with a query keel-query cannot read (or a set function over too many entries)
 /// returned as the error.
 pub fn try_walk(root: &Path, query: &Query) -> anyhow::Result<Vec<Hit>> {
+    use anyhow::Context as _;
+    // Only the root's own error is reported; unreadable entries below it are skipped.
+    let md = std::fs::metadata(root).with_context(|| format!("cannot read {}", root.display()))?;
+    anyhow::ensure!(md.is_dir(), "{} is not a folder", root.display());
     if walkindex::needs_query(query) {
         return walk_query::walk_query(root, query);
     }
