@@ -71,6 +71,34 @@ pub fn settings_page(ui: &mut Ui, s: &mut DuSettings) {
         ui.add(egui::TextEdit::singleline(&mut s.min_size).hint_text("1MB"))
             .on_hover_text(tr("settings.disk_usage_page.min_size_tip"));
     });
+    ui.label(tr("settings.disk_usage_page.exclude_paths"));
+    ui.add(
+        egui::TextEdit::multiline(&mut s.exclude_paths)
+            .hint_text("~/Library; /Volumes/Backup")
+            .desired_rows(2),
+    )
+    .on_hover_text(tr("settings.disk_usage_page.exclude_paths_tip"));
+    ui.horizontal(|ui| {
+        ui.label(tr("settings.disk_usage_page.path_regex"));
+        ui.add(egui::TextEdit::singleline(&mut s.exclude_path_regex).hint_text("\\.cache/"))
+            .on_hover_text(tr("settings.disk_usage_page.path_regex_tip"));
+    });
+    for (key, days) in [
+        (
+            "settings.disk_usage_page.older_than",
+            &mut s.older_than_days,
+        ),
+        (
+            "settings.disk_usage_page.newer_than",
+            &mut s.newer_than_days,
+        ),
+    ] {
+        ui.horizontal(|ui| {
+            ui.label(tr(key));
+            ui.add(egui::TextEdit::singleline(days).desired_width(60.0))
+                .on_hover_text(tr("settings.disk_usage_page.age_tip"));
+        });
+    }
     ui.checkbox(
         &mut s.exclude_hidden,
         tr("settings.disk_usage_page.exclude_hidden"),
@@ -233,6 +261,78 @@ mod tests {
         du.start(vec![super::super::Root::Path(std::env::temp_dir())]);
         assert!(du.scanning().is_none());
         assert_eq!(du.error.as_deref(), Some(&*e));
+    }
+
+    #[test]
+    fn scan_filters_carry_paths_regex_and_ages() {
+        crate::i18n::set("en");
+        let s = DuSettings {
+            exclude_paths: "/a; ~/b\n/c".into(),
+            exclude_path_regex: "\\.tmp$".into(),
+            older_than_days: "30".into(),
+            newer_than_days: "1.5".into(),
+            ..DuSettings::default()
+        };
+        let f = s.scan_filters().unwrap();
+        let home = directories::BaseDirs::new().unwrap().home_dir().to_owned();
+        let abs = |p: &str| std::path::PathBuf::from(p);
+        assert_eq!(f.exclude_paths, [abs("/a"), home.join("b"), abs("/c")]);
+        assert_eq!(f.exclude_path_regex.as_deref(), Some("\\.tmp$"));
+        assert_eq!(f.exclude_older_than, Some(2_592_000));
+        assert_eq!(f.exclude_newer_than, Some(129_600));
+        assert_eq!(s.scan_options().filters, f);
+    }
+
+    #[test]
+    fn scan_filters_refuse_relative_folders_bad_days_and_an_empty_age_range() {
+        crate::i18n::set("es");
+        let err = |s: DuSettings| s.scan_filters().unwrap_err();
+        let e = err(DuSettings {
+            exclude_paths: "/ok; rel/dir".into(),
+            ..DuSettings::default()
+        });
+        assert!(e.contains("rel/dir") && e.contains("ruta completa"), "{e}");
+        for bad in ["abc", "-1", "inf"] {
+            let e = err(DuSettings {
+                older_than_days: bad.into(),
+                ..DuSettings::default()
+            });
+            assert!(e.contains(bad) && e.contains("días"), "{e}");
+        }
+        let e = err(DuSettings {
+            older_than_days: "1".into(),
+            newer_than_days: "2".into(),
+            ..DuSettings::default()
+        });
+        assert_eq!(e, tr("settings.disk_usage_page.bad_age_range"));
+        assert!(e.contains("nada que analizar"), "{e}");
+        crate::i18n::set("en");
+    }
+
+    #[test]
+    fn new_filter_rows_render_in_spanish() {
+        crate::i18n::set("es");
+        let h = harness(DuSettings::default());
+        for l in [
+            "Dejar fuera las carpetas",
+            "Dejar fuera las rutas que coinciden con",
+            "Dejar fuera los archivos de más de (días)",
+            "Dejar fuera los archivos de menos de (días)",
+        ] {
+            assert!(h.query_by_label(l).is_some(), "{l}");
+        }
+        crate::i18n::set("en");
+    }
+
+    #[test]
+    fn old_config_without_the_new_filters_loads() {
+        let c: DuSettings = toml::from_str("grid = true\nmin_size = \"1MB\"\n").unwrap();
+        assert!(c.grid && c.min_size == "1MB");
+        assert!(c.exclude_paths.is_empty() && c.exclude_path_regex.is_empty());
+        assert!(c.older_than_days.is_empty() && c.newer_than_days.is_empty());
+        let f = c.scan_filters().unwrap();
+        assert!(f.exclude_paths.is_empty() && f.exclude_path_regex.is_none());
+        assert!(f.exclude_older_than.is_none() && f.exclude_newer_than.is_none());
     }
 
     #[test]
