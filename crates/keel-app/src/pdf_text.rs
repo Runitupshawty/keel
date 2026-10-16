@@ -42,12 +42,8 @@ pub fn ui(ui: &mut egui::Ui, d: &mut TextDialog, cancel: &mut bool) -> Option<Ac
         crate::a11y::first_focus(&go);
         if go.clicked() {
             let pages = d.pages.trim();
-            // The list's form is checked here; pages past the end by the child (parse_ranges).
-            match (!pages.is_empty())
-                .then(|| keel_preview::parse_ranges(pages, u32::from(u16::MAX)))
-                .transpose()
-            {
-                Ok(_) => {
+            match check_form(pages) {
+                Ok(()) => {
                     out = Some(Action::PdfToTextRun {
                         src: d.src.clone(),
                         pages: (!pages.is_empty()).then(|| pages.to_owned()),
@@ -61,29 +57,76 @@ pub fn ui(ui: &mut egui::Ui, d: &mut TextDialog, cancel: &mut bool) -> Option<Ac
     out
 }
 
-/// `stem` cut on a char boundary so the longest temp name, `.keel-partial-.<stem> NNNNN.txt
-/// .keel-partial` (38 bytes besides the stem), fits a 255-byte file name.
+/// Checks only the form of a page list (empty: every page). Pages past the end are reported
+/// by the child, which knows the real page count.
+fn check_form(pages: &str) -> Result<(), String> {
+    if !pages.is_empty() {
+        keel_preview::parse_ranges(pages, u32::MAX)?;
+    }
+    Ok(())
+}
+
+/// `stem` cut on a char boundary so the longest temp name, the child's
+/// `.keel-partial-.<stem>.<pid> <n>.txt.keel-partial` (54 bytes besides the stem, with a pid
+/// and a counter of up to 10 digits each), fits a 255-byte file name.
 fn cut_stem(stem: &str) -> String {
-    let mut end = stem.len().min(255 - 38);
+    let mut end = stem.len().min(255 - 54);
     while !stem.is_char_boundary(end) {
         end -= 1;
     }
     stem[..end].to_owned()
 }
 
-/// Creates the first free `<stem>.txt`, `<stem> 2.txt`… in `dir` with `create_new`, so no
-/// existing file is ever chosen; the empty file is ours to replace.
-fn reserve(dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
-    for number in 1.. {
-        let p = match number {
+/// A hidden `.<stem>.<pid>.txt.keel-partial` in `dir` for the child to create, numbered until
+/// neither it nor the child's own `.keel-partial-` file for it exists. Nothing is created.
+fn partial_name(dir: &Path, stem: &str) -> PathBuf {
+    let pid = std::process::id();
+    for number in 1u32.. {
+        let name = match number {
+            1 => format!(".{stem}.{pid}.txt.keel-partial"),
+            n => format!(".{stem}.{pid} {n}.txt.keel-partial"),
+        };
+        // The child's rule (keel_preview's partial_of); the name is short enough to be uncut.
+        let inner = dir.join(format!(".keel-partial-{name}"));
+        let partial = dir.join(name);
+        if !partial.exists() && !inner.exists() {
+            return partial;
+        }
+    }
+    unreachable!("unbounded names")
+}
+
+/// Gives the finished `partial` the first free name of `<stem>.txt`, `<stem> 2.txt`… in `dir`,
+/// never replacing a file: a hard link fails on a taken name, and where links are not
+/// supported (FAT, exFAT, some SMB shares) `create_new` claims the name before the rename.
+fn publish(partial: &Path, dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind::AlreadyExists;
+    for number in 1u64.. {
+        let candidate = match number {
             1 => dir.join(format!("{stem}.txt")),
             n => dir.join(format!("{stem} {n}.txt")),
         };
-        match std::fs::File::create_new(&p) {
-            Ok(_) => return Ok(p),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        match std::fs::hard_link(partial, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(partial);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == AlreadyExists => continue,
+            Err(_) => {}
+        }
+        match std::fs::File::create_new(&candidate) {
+            Ok(_) => {}
+            Err(e) if e.kind() == AlreadyExists => continue,
             Err(e) => return Err(e),
         }
+        // Replaces only the empty file just created.
+        return match std::fs::rename(partial, &candidate) {
+            Ok(()) => Ok(candidate),
+            Err(e) => {
+                let _ = std::fs::remove_file(&candidate);
+                Err(e)
+            }
+        };
     }
     unreachable!("unbounded names")
 }
@@ -107,25 +150,24 @@ pub fn run(
         &src.file_stem()
             .map_or("document".into(), |s| s.to_string_lossy()),
     );
-    let out = reserve(dir, &stem)
-        .with_context(|| format!("Could not create a text file in {}", dir.display()))?;
-    let file = out.file_name().unwrap_or_default().to_string_lossy();
+    let partial = partial_name(dir, &stem);
     report(Progress {
         total_items: 1,
-        current: format!("Writing {file}"),
+        current: format!("Writing {stem}.txt"),
         ..Progress::default()
     });
-    let partial = dir.join(format!(".{file}.keel-partial"));
     let result = keel_preview::pdf_to_text_cancellable(src, pages, &partial, cancel)
         .map_err(anyhow::Error::msg)
         .and_then(|count| {
             // Cancelled after the text was written: still leave nothing behind.
             anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-            std::fs::rename(&partial, &out)?;
-            Ok(count)
+            let out = publish(&partial, dir, &stem)
+                .with_context(|| format!("Could not save the text in {}", dir.display()))?;
+            Ok((out, count))
         });
     match result {
-        Ok(count) => {
+        Ok((out, count)) => {
+            let file = out.file_name().unwrap_or_default().to_string_lossy();
             report(Progress {
                 total_items: 1,
                 done_items: 1,
@@ -135,9 +177,9 @@ pub fn run(
             Ok((out, count))
         }
         Err(e) => {
+            // Only the partial is ours; a published name is never removed.
             let _ = std::fs::remove_file(&partial);
-            let _ = std::fs::remove_file(&out);
-            Err(e.context(format!("Could not write {file}")))
+            Err(e.context(format!("Could not write {stem}.txt")))
         }
     }
 }
@@ -208,18 +250,69 @@ mod tests {
     fn a_taken_name_gets_a_number() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("x.txt"), b"mine").unwrap();
-        assert_eq!(
-            reserve(dir.path(), "x").unwrap(),
-            dir.path().join("x 2.txt")
-        );
-        assert_eq!(
-            reserve(dir.path(), "x").unwrap(),
-            dir.path().join("x 3.txt")
-        );
+        for (n, want) in [(2, "x 2.txt"), (3, "x 3.txt")] {
+            let partial = partial_name(dir.path(), "x");
+            std::fs::write(&partial, format!("text {n}")).unwrap();
+            assert_eq!(
+                publish(&partial, dir.path(), "x").unwrap(),
+                dir.path().join(want)
+            );
+            assert!(!partial.exists(), "partial gone");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(want)).unwrap(),
+                format!("text {n}")
+            );
+        }
         assert_eq!(std::fs::read(dir.path().join("x.txt")).unwrap(), b"mine");
+        assert_eq!(names(dir.path()), ["x 2.txt", "x 3.txt", "x.txt"]);
         let long = "é".repeat(200);
         let cut = cut_stem(&long);
-        assert!(cut.len() <= 217 && long.starts_with(&cut));
+        assert!(cut.len() <= 201 && long.starts_with(&cut));
+        let pid = u32::MAX;
+        let inner = format!(".keel-partial-.{cut}.{pid} {}.txt.keel-partial", u32::MAX);
+        assert!(inner.len() <= 255, "{}", inner.len());
+    }
+
+    #[test]
+    fn a_stale_partial_is_stepped_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = partial_name(dir.path(), "x");
+        std::fs::write(&first, b"stale").unwrap();
+        let second = partial_name(dir.path(), "x");
+        assert_ne!(first, second);
+        let inner = dir.path().join(format!(
+            ".keel-partial-{}",
+            second.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&inner, b"stale").unwrap();
+        let third = partial_name(dir.path(), "x");
+        assert!(third != first && third != second);
+    }
+
+    #[test]
+    fn nothing_visible_until_the_text_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("x.pdf");
+        std::fs::copy(sample(), &pdf).unwrap();
+        assert!(run(&pdf, None, &quiet, &AtomicBool::new(true)).is_err());
+        assert_eq!(names(dir.path()), ["x.pdf"]);
+        assert!(run(&pdf, Some("0"), &quiet, &AtomicBool::new(false)).is_err());
+        assert_eq!(names(dir.path()), ["x.pdf"]);
+        // A report of the name being written while the child runs, before anything exists.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let report = |_: Progress| seen.borrow_mut().push(names(dir.path()));
+        let _ = run(&pdf, Some("0"), &report, &AtomicBool::new(false));
+        assert_eq!(seen.borrow()[0], ["x.pdf"], "no x.txt before the child");
+    }
+
+    #[test]
+    fn the_dialog_checks_only_the_form() {
+        for ok in ["", "70000", "1-3,5", "7-"] {
+            assert_eq!(check_form(ok), Ok(()), "{ok}");
+        }
+        for bad in ["0", "a", "3-1"] {
+            assert!(check_form(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
