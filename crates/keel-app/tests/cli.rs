@@ -1654,3 +1654,47 @@ fn keel_pdf_extract_writes_the_pages() {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("past the end"));
     assert!(!bad.exists());
 }
+
+#[test]
+fn keel_pdf_insert_runs_in_the_child() {
+    let exe = Path::new(env!("CARGO_BIN_EXE_keel"));
+    let lib = ["libpdfium.dylib", "libpdfium.so", "pdfium.dll"];
+    if !lib.iter().any(|l| exe.with_file_name(l).exists()) {
+        return eprintln!("skipped: no pdfium next to keel (run scripts/fetch-deps)");
+    }
+    let env = env();
+    let sample =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../keel-preview/tests/fixtures/sample.pdf");
+    let out = env.files.path().join("three.pdf");
+    let text = env.ok(&[
+        "pdf",
+        "insert",
+        &s(&sample),
+        "--from",
+        &s(&sample),
+        "--at",
+        "1",
+        "--pages",
+        "1,1",
+        "-o",
+        &s(&out),
+    ]);
+    assert_eq!(text.trim(), format!("{} (3 pages)", out.display()));
+    assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
+    // A position past the end fails and writes nothing.
+    let bad = env.files.path().join("bad.pdf");
+    let failed = env.run(&[
+        "pdf",
+        "insert",
+        &s(&sample),
+        "--from",
+        &s(&sample),
+        "--at",
+        "2",
+        "-o",
+        &s(&bad),
+    ]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("past the end"));
+    assert!(!bad.exists());
+}
