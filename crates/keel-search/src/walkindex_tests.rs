@@ -873,3 +873,74 @@ fn bench_synthetic_tree() {
     s.rescan();
     println!("rescan queued in {:?}", start.elapsed());
 }
+
+#[test]
+fn walk_index_reads_size_and_extension_functions() {
+    let d = Dirs::new();
+    d.file("big.jpg", &[0; 2000]);
+    d.file("big.png", &[0; 2000]);
+    d.file("big.txt", &[0; 2000]);
+    d.file("small.jpg", b"x");
+    let s = d.open();
+    assert_eq!(
+        names(&s, &q("size:>1kb ext:jpg;png")),
+        ["big.jpg", "big.png"]
+    );
+    assert_eq!(names(&s, &q("ext:jpg size:<1kb")), ["small.jpg"]);
+}
+
+#[test]
+fn walk_index_reads_or_and_not() {
+    let d = Dirs::sample();
+    let s = d.open();
+    assert_eq!(
+        names(&s, &q("main | notes")),
+        ["report notes.txt", "main.rs"]
+    );
+    assert_eq!(names(&s, &q("report !pdf !secret")), ["report notes.txt"]);
+    assert_eq!(names(&s, &q("<main | notes> !txt")), ["main.rs"]);
+}
+
+#[test]
+fn walk_index_keeps_the_pane_folder_with_the_full_language() {
+    let d = Dirs::sample();
+    let s = d.open();
+    let scoped = |dir: PathBuf, text: &str| Query {
+        within: Some(dir),
+        ..q(text)
+    };
+    let docs = d.root.join("docs");
+    assert_eq!(
+        names(&s, &scoped(docs.clone(), "ext:pdf")),
+        ["report.pdf", "Report.PDF"]
+    );
+    assert_eq!(
+        names(&s, &scoped(docs.join("oldies"), "ext:pdf")),
+        ["report.pdf"]
+    );
+    let folders = Query {
+        folders_only: true,
+        ..scoped(docs, "!x")
+    };
+    assert_eq!(names(&s, &folders), ["oldies"]);
+}
+
+#[test]
+fn walk_index_reports_a_bad_query() {
+    let d = Dirs::sample();
+    let s = d.open();
+    assert!(s.query(&q("dm:soon")).is_err());
+}
+
+#[test]
+fn plain_queries_still_rank_exact_names_first() {
+    let d = Dirs::new();
+    d.file("a/my notes.txt", b"x");
+    d.file("b/notes.txt.bak", b"x");
+    d.file("c/notes.txt", b"x");
+    let s = d.open();
+    assert_eq!(
+        names(&s, &q("notes.txt")),
+        ["notes.txt", "notes.txt.bak", "my notes.txt"]
+    );
+}

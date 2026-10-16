@@ -1359,6 +1359,122 @@ impl Drop for WalkIndexSearcher {
     }
 }
 
+/// True when the query uses Everything's language beyond what [`compile`] reads (plain
+/// words, wildcards, quoted phrases, `folder:`, `in:`, `regex:`): functions, `|`, `!`, `< >`.
+fn needs_query(q: &Query) -> bool {
+    !q.regex
+        && split_terms(&q.text).iter().any(|t| {
+            t.contains(['|', '!', '<', '>', '"'])
+                || t.split_once(':').is_some_and(|(key, _)| {
+                    // One letter is a drive (`C:\\x`), not a function.
+                    key.len() > 1
+                        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                        && ["folder:", "in:", "regex:"]
+                            .iter()
+                            .all(|p| strip_ci(t, p).is_none())
+                })
+        })
+}
+
+/// An index entry as keel-query sees it; the path is built only when asked for.
+struct IndexRow<'a> {
+    table: &'a Table,
+    slot: u32,
+    path: std::cell::OnceCell<String>,
+}
+
+impl IndexRow<'_> {
+    fn meta(&self) -> Meta {
+        self.table.entries[self.slot as usize].meta
+    }
+}
+
+impl keel_query::Props for IndexRow<'_> {
+    fn name(&self) -> &str {
+        self.table.name_of(&self.table.entries[self.slot as usize])
+    }
+    fn path(&self) -> &str {
+        self.path.get_or_init(|| {
+            (self.table.path_of(self.slot))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+    }
+    fn is_dir(&self) -> bool {
+        self.meta().is_dir
+    }
+    fn size(&self) -> Option<u64> {
+        let m = self.meta();
+        (!m.is_dir).then_some(m.size)
+    }
+    fn allocated(&self) -> Option<u64> {
+        None
+    }
+    fn date(&self, which: keel_query::DateProp) -> Option<keel_query::Timestamp> {
+        let m = self.meta();
+        (which == keel_query::DateProp::Modified && m.mtime != NO_TIME).then_some(m.mtime)
+    }
+    fn attributes(&self) -> Option<u32> {
+        Some(self.meta().attrs)
+    }
+}
+
+/// Evaluates `q` with keel-query over every live entry of `table`, ranked by path (a query
+/// that needs keel-query is never one plain literal, so exact/prefix ranking never applies).
+// shortcut: single-threaded and walks every entry, parallelise with Table::par if large
+// indexes are slow.
+fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
+    use keel_query::Props as _;
+    let opts = keel_query::Options {
+        match_case: q.match_case,
+        match_diacritics: q.match_diacritics,
+        match_whole_words: q.whole_word,
+        match_path: q.match_path,
+        regex: q.regex,
+        whole_filename_wildcards: q.whole_filename_wildcards,
+        ..keel_query::Options::default()
+    };
+    let parsed = keel_query::parse(&q.text, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let max = q.max as usize;
+    if max == 0 {
+        return Ok(Vec::new());
+    }
+    let within = q.within.as_deref().map(within_prefix);
+    let rows: Vec<IndexRow> = (table.entries.iter().enumerate())
+        .filter(|(_, e)| e.live && e.parent != NONE && (!q.folders_only || e.meta.is_dir))
+        .map(|(slot, _)| IndexRow {
+            table,
+            slot: slot as u32,
+            path: std::cell::OnceCell::new(),
+        })
+        .filter(|r| {
+            (within.as_ref())
+                .is_none_or(|w| r.path().replace('\\', "/").to_lowercase().starts_with(w))
+        })
+        .collect();
+    let mut found: Vec<(String, usize)> = (parsed.select(&rows, None)?.into_iter())
+        .map(|i| (rows[i].path().to_ascii_lowercase(), i))
+        .collect();
+    if found.len() > max {
+        found.select_nth_unstable(max - 1);
+        found.truncate(max);
+    }
+    found.sort_unstable();
+    Ok(found
+        .into_iter()
+        .map(|(_, i)| {
+            let (r, m) = (&rows[i], rows[i].meta());
+            Hit {
+                path: keel_vfs::VPath::local(r.path()),
+                is_dir: m.is_dir,
+                size: m.size,
+                modified: time_of(m.mtime),
+                snippet: None,
+            }
+        })
+        .collect())
+}
+
 /// Absolute, resolved (macOS reports `/private/var/...` for `/var/...`), sorted, and
 /// without roots that sit inside another root.
 pub(crate) fn normalize_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -1403,6 +1519,9 @@ impl Searcher for WalkIndexSearcher {
             "{}",
             self.status().unwrap_or_else(|| "index not ready".into())
         );
+        if needs_query(q) {
+            return full_query(&self.shared.table.read(), q);
+        }
         let matcher = compile(q)?;
         let table = self.shared.table.read();
         Ok(table
