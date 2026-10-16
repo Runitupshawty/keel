@@ -35,6 +35,24 @@ impl Format {
     }
 }
 
+/// How to turn the picture: 90° clockwise, 90° counter-clockwise or 180°.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Turn {
+    #[default]
+    None,
+    Right,
+    Left,
+    Half,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Flip {
+    #[default]
+    None,
+    Horizontal,
+    Vertical,
+}
+
 pub fn supported(path: &VPath) -> bool {
     path.to_local_path().is_some_and(|p| {
         !keel_core::is_converted_photo(&p)
@@ -45,6 +63,8 @@ pub fn supported(path: &VPath) -> bool {
 pub struct ConvertDialog {
     src: Vec<PathBuf>,
     format: Format,
+    turn: Turn,
+    flip: Flip,
     max: String,
     error: Option<String>,
 }
@@ -54,6 +74,8 @@ impl ConvertDialog {
         Self {
             src,
             format: Format::Png,
+            turn: Turn::None,
+            flip: Flip::None,
             max: String::new(),
             error: None,
         }
@@ -72,6 +94,8 @@ impl ConvertDialog {
         Ok(Action::ConvertImages {
             src: self.src.clone(),
             format: self.format,
+            turn: self.turn,
+            flip: self.flip,
             max,
         })
     }
@@ -89,6 +113,26 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             ("WebP", Format::WebP),
         ] {
             ui.radio_value(&mut d.format, f, label);
+        }
+    });
+    ui.label(tr("image_convert.turn"));
+    ui.horizontal(|ui| {
+        for (key, t) in [
+            ("image_convert.turn_none", Turn::None),
+            ("image_convert.turn_right", Turn::Right),
+            ("image_convert.turn_left", Turn::Left),
+            ("image_convert.turn_half", Turn::Half),
+        ] {
+            ui.radio_value(&mut d.turn, t, tr(key));
+        }
+    });
+    ui.horizontal(|ui| {
+        for (key, f) in [
+            ("image_convert.flip_none", Flip::None),
+            ("image_convert.flip_horizontal", Flip::Horizontal),
+            ("image_convert.flip_vertical", Flip::Vertical),
+        ] {
+            ui.radio_value(&mut d.flip, f, tr(key));
         }
     });
     ui.label(tr("image_convert.max"));
@@ -116,6 +160,8 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
 pub fn run(
     src: &[PathBuf],
     format: Format,
+    turn: Turn,
+    flip: Flip,
     max: Option<u32>,
     report: &dyn Fn(Progress),
     cancel: &AtomicBool,
@@ -143,6 +189,17 @@ pub fn run(
         let mut decoded = keel_core::decode_image(path, u32::MAX)
             .with_context(|| format!("Could not decode {}", path.display()))?;
         check()?;
+        decoded = match turn {
+            Turn::None => decoded,
+            Turn::Right => decoded.rotate90(),
+            Turn::Left => decoded.rotate270(),
+            Turn::Half => decoded.rotate180(),
+        };
+        decoded = match flip {
+            Flip::None => decoded,
+            Flip::Horizontal => decoded.fliph(),
+            Flip::Vertical => decoded.flipv(),
+        };
         if let Some(max) = max {
             if decoded.width() > max || decoded.height() > max {
                 progress.current = format!("Resizing {}", path.display());
@@ -226,6 +283,8 @@ mod tests {
         run(
             &[src],
             Format::Png,
+            Turn::None,
+            Flip::None,
             Some(10),
             &|_| {},
             &AtomicBool::new(false),
@@ -233,6 +292,62 @@ mod tests {
         .unwrap();
         let output = image::open(dir.path().join("rotated.png")).unwrap();
         assert_eq!((output.width(), output.height()), (5, 10));
+    }
+
+    /// A `w`x`h` PNG whose left half is red and right half blue.
+    fn split_png(dir: &std::path::Path, w: u32, h: u32) -> PathBuf {
+        let src = dir.join("split.png");
+        image::RgbImage::from_fn(w, h, |x, _| {
+            image::Rgb(if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] })
+        })
+        .save(&src)
+        .unwrap();
+        src
+    }
+
+    fn convert(src: &std::path::Path, turn: Turn, flip: Flip, max: Option<u32>) -> image::RgbImage {
+        run(
+            &[src.to_path_buf()],
+            Format::Png,
+            turn,
+            flip,
+            max,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = src.with_file_name("split - converted 1.png");
+        image::open(out).unwrap().to_rgb8()
+    }
+
+    #[test]
+    fn turns_the_picture_before_resizing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = split_png(dir.path(), 40, 20);
+        let out = convert(&src, Turn::Right, Flip::None, Some(10));
+        // Turned first: 20x40 scaled to fit 10 is 5x10, the red left half now on top.
+        assert_eq!(out.dimensions(), (5, 10));
+        assert_eq!(out.get_pixel(2, 1).0, [255, 0, 0]);
+        assert_eq!(out.get_pixel(2, 8).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn flips_horizontally() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = split_png(dir.path(), 2, 1);
+        let out = convert(&src, Turn::None, Flip::Horizontal, None);
+        assert_eq!(out.get_pixel(0, 0).0, [0, 0, 255]);
+        assert_eq!(out.get_pixel(1, 0).0, [255, 0, 0]);
+    }
+
+    #[test]
+    fn no_turn_keeps_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = split_png(dir.path(), 4, 2);
+        let out = convert(&src, Turn::None, Flip::None, None);
+        assert_eq!(out.dimensions(), (4, 2));
+        assert_eq!(out.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(out.get_pixel(3, 0).0, [0, 0, 255]);
     }
 
     #[test]
@@ -264,6 +379,8 @@ mod tests {
             run(
                 std::slice::from_ref(&src),
                 format,
+                Turn::None,
+                Flip::None,
                 Some(8),
                 &|p| reports.borrow_mut().push(p),
                 &AtomicBool::new(false),
@@ -299,6 +416,8 @@ mod tests {
         let error = run(
             &[good, bad],
             Format::WebP,
+            Turn::None,
+            Flip::None,
             None,
             &|p| progress.borrow_mut().push(p),
             &AtomicBool::new(false),
@@ -320,6 +439,8 @@ mod tests {
             assert!(run(
                 std::slice::from_ref(&src),
                 Format::WebP,
+                Turn::None,
+                Flip::None,
                 max,
                 &|_| {},
                 &AtomicBool::new(cancelled)
@@ -345,6 +466,8 @@ mod tests {
         run(
             std::slice::from_ref(&src),
             Format::WebP,
+            Turn::None,
+            Flip::None,
             Some(20),
             &|_| {},
             &cancel,
@@ -356,6 +479,8 @@ mod tests {
         assert!(run(
             &[src],
             Format::WebP,
+            Turn::None,
+            Flip::None,
             None,
             &|p| {
                 if p.current.starts_with("Writing") {

@@ -546,13 +546,17 @@ impl Jobs {
         &mut self,
         src: Vec<PathBuf>,
         format: crate::image_convert::Format,
+        turn: crate::image_convert::Turn,
+        flip: crate::image_convert::Flip,
         max: Option<u32>,
         tx: Sender<Msg>,
     ) -> u64 {
         self.spawn(
             format!("Converting {}", items(src.len())),
             tx,
-            move |report, cancel| crate::image_convert::run(&src, format, max, report, cancel),
+            move |report, cancel| {
+                crate::image_convert::run(&src, format, turn, flip, max, report, cancel)
+            },
         )
     }
 
