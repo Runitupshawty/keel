@@ -152,21 +152,22 @@ pub fn run(
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     anyhow::ensure!(
         is_pdf(&VPath::local(base)),
-        "Not a local PDF: {}",
-        base.display()
+        "{}",
+        tr("tool_jobs.not_local_pdf").replace("{path}", &base.display().to_string())
     );
-    let dir = base.parent().context("The PDF has no folder")?;
+    let dir = base.parent().context(tr("tool_jobs.no_folder"))?;
     let stem = cut_stem(
         &base
             .file_stem()
             .map_or("document".into(), |s| s.to_string_lossy()),
     );
-    let out = reserve(dir, &stem, "pages inserted")
-        .with_context(|| format!("Could not create a PDF in {}", dir.display()))?;
+    let out = reserve(dir, &stem, "pages inserted").with_context(|| {
+        tr("tool_jobs.pdf_create_failed").replace("{dir}", &dir.display().to_string())
+    })?;
     let file = out.file_name().unwrap_or_default().to_string_lossy();
     report(Progress {
         total_items: 1,
-        current: format!("Writing {file}"),
+        current: tr("tool_jobs.writing").replace("{file}", &file),
         ..Progress::default()
     });
     let partial = dir.join(format!(".{file}.keel-partial"));
@@ -183,7 +184,7 @@ pub fn run(
             report(Progress {
                 total_items: 1,
                 done_items: 1,
-                current: format!("Wrote {file}"),
+                current: tr("tool_jobs.wrote").replace("{file}", &file),
                 ..Progress::default()
             });
             Ok((out, count))
@@ -191,7 +192,7 @@ pub fn run(
         Err(e) => {
             let _ = std::fs::remove_file(&partial);
             let _ = std::fs::remove_file(&out);
-            Err(e.context(format!("Could not write {file}")))
+            Err(e.context(tr("tool_jobs.write_failed").replace("{file}", &file)))
         }
     }
 }

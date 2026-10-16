@@ -5,7 +5,8 @@
 //!
 //! The current language is per thread: the UI thread sets it from Settings → Language
 //! every frame (`set`), so tests on their own threads never see each other's language.
-//! Text made on worker threads (job messages, toasts from workers) stays English.
+//! Jobs started by `Jobs::spawn` use the language of the thread that started them (`current`),
+//! so their progress lines and errors follow the window; other worker threads stay English.
 //!
 //! The command palette's entries are the command table's (`keymap::commands`): English
 //! there, other languages translate them by command id in their `[command]` table
@@ -68,6 +69,11 @@ thread_local! {
 pub fn set(code: &str) {
     let i = langs().iter().position(|l| l.code == code).unwrap_or(0);
     CURRENT.with(|c| c.set(i));
+}
+
+/// This thread's language code.
+pub fn current() -> &'static str {
+    langs()[CURRENT.with(Cell::get)].code
 }
 
 /// (code, the language's own name) for Settings → Language.

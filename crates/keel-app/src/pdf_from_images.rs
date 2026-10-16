@@ -73,25 +73,28 @@ pub fn run(
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    anyhow::ensure!(!src.is_empty(), "Select one or more images");
+    anyhow::ensure!(!src.is_empty(), "{}", tr("tool_jobs.images_need_one"));
     for path in src {
         anyhow::ensure!(
             crate::image_convert::supported(&VPath::local(path)) && !path.is_dir(),
-            "Not a local image: {}",
-            path.display()
+            "{}",
+            tr("tool_jobs.not_local_image").replace("{path}", &path.display().to_string())
         );
     }
     let name = output_name(out_name)?;
     let dir = src[0]
         .parent()
-        .context("The first image has no folder")?
+        .context(tr("tool_jobs.first_image_no_folder"))?
         .to_path_buf();
-    let out = reserve(&dir, &name)
-        .with_context(|| format!("Could not create {name} in {}", dir.display()))?;
+    let out = reserve(&dir, &name).with_context(|| {
+        tr("tool_jobs.could_not_create_in")
+            .replace("{name}", &name)
+            .replace("{dir}", &dir.display().to_string())
+    })?;
     let file = out.file_name().unwrap_or_default().to_string_lossy();
     report(Progress {
         total_items: 1,
-        current: format!("Making {file}"),
+        current: tr("tool_jobs.making").replace("{file}", &file),
         ..Progress::default()
     });
     let partial = dir.join(format!(".{file}.keel-partial"));
@@ -105,12 +108,12 @@ pub fn run(
     if let Err(e) = result {
         let _ = std::fs::remove_file(&partial);
         let _ = std::fs::remove_file(&out);
-        return Err(e.context(format!("Could not make {file}")));
+        return Err(e.context(tr("tool_jobs.make_failed").replace("{file}", &file)));
     }
     report(Progress {
         total_items: 1,
         done_items: 1,
-        current: format!("Made {file}"),
+        current: tr("tool_jobs.made").replace("{file}", &file),
         ..Progress::default()
     });
     Ok(out)
