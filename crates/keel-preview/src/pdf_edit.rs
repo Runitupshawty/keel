@@ -1060,10 +1060,14 @@ pub fn number_pages(
     let pdfium = pdfium()?;
     let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut doc, count) = open_for_edit(pdfium, input)?;
-    if start.checked_add(count - 1).is_none() {
+    let listed = listed_pages(pages, count)?;
+    // listed is never empty and sorted, so its last index numbers highest.
+    if start
+        .checked_add(u32::from(listed[listed.len() - 1]))
+        .is_none()
+    {
         return Err(format!("numbers from {start} would pass {}", u32::MAX));
     }
-    let listed = listed_pages(pages, count)?;
     let font = doc.fonts_mut().helvetica();
     let fail = |index: PdfPageIndex, error: PdfiumError| {
         format!("{}: page {}: {error}", input.display(), index + 1)
@@ -1073,10 +1077,43 @@ pub fn number_pages(
         let number = start + u32::from(index);
         let mut text = PdfPageTextObject::new(&doc, number, font, PdfPoints::new(10.0))
             .map_err(|e| fail(index, e))?;
-        let width = text.bounds().map_err(|e| fail(index, e))?.width();
-        // shortcut: a page turned by /Rotate 90 or 270 gets its number on the unrotated bottom
-        // edge (so it reads sideways); place it on the shown bottom when users ask.
-        text.translate((page.width() - width) / 2.0, PdfPoints::new(36.0))
+        let size = text.bounds().map_err(|e| fail(index, e))?;
+        let (w, h) = (size.width().value, size.height().value);
+        // pdfium's page bounding box is the CropBox clipped to the MediaBox: what a viewer shows.
+        let shown = page
+            .boundaries()
+            .bounding()
+            .map_err(|e| fail(index, e))?
+            .bounds;
+        let (left, bottom) = (shown.left().value, shown.bottom().value);
+        let (right, top) = (shown.right().value, shown.top().value);
+        let rotation = page.rotation().map_err(|e| fail(index, e))?;
+        let tall = match rotation {
+            PdfPageRenderRotation::Degrees90 | PdfPageRenderRotation::Degrees270 => right - left,
+            _ => top - bottom,
+        };
+        let m = 36f32.min((tall - h) / 2.0).max(0.0);
+        // /Rotate turns the page clockwise on screen, so the shown bottom is the unrotated
+        // bottom, right, top or left edge; the number is turned to read upright there.
+        let (x, y) = match rotation {
+            PdfPageRenderRotation::None => ((left + right - w) / 2.0, bottom + m),
+            PdfPageRenderRotation::Degrees90 => {
+                text.rotate_counter_clockwise_degrees(90.0)
+                    .map_err(|e| fail(index, e))?;
+                (right - m, (bottom + top - w) / 2.0)
+            }
+            PdfPageRenderRotation::Degrees180 => {
+                text.rotate_counter_clockwise_degrees(180.0)
+                    .map_err(|e| fail(index, e))?;
+                ((left + right + w) / 2.0, top - m)
+            }
+            PdfPageRenderRotation::Degrees270 => {
+                text.rotate_clockwise_degrees(90.0)
+                    .map_err(|e| fail(index, e))?;
+                (left + m, (bottom + top + w) / 2.0)
+            }
+        };
+        text.translate(PdfPoints::new(x), PdfPoints::new(y))
             .map_err(|e| fail(index, e))?;
         page.objects_mut()
             .add_text_object(text)
