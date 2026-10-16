@@ -54,20 +54,27 @@ fn unquoted(tok: &str) -> String {
 }
 
 /// Whether `text` uses Everything syntax the library parser does not read: a term outside
-/// quotes with `|`, one starting with `!` or `<`, or an unknown `key:` (not a drive letter).
+/// quotes with `|`, one starting with `!` or `<`, or a `key:` that is not the library's and
+/// that keel-query knows as a function or modifier (`Re: x` and `http://a` stay words).
 pub(crate) fn library_needs_query(text: &str) -> bool {
     tokens(text).iter().any(|tok| {
         let t = unquoted(tok);
-        if t.contains('|') || t.starts_with('!') || t.starts_with('<') {
+        if is_operator(&t) {
             return true;
         }
         let Some((key, _)) = t.split_once(':') else {
             return false;
         };
-        key.len() > 1
-            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            && !LIBRARY_KEYS.contains(&key.to_ascii_lowercase().as_str())
+        let key = key.to_ascii_lowercase();
+        !LIBRARY_KEYS.contains(&key.as_str())
+            && (keel_query::functions::lookup(&key).is_some()
+                || keel_query::modifiers::lookup(&key).is_some())
     })
+}
+
+/// A term (quoted parts taken out) with `|` or starting with `!` or `<`.
+fn is_operator(t: &str) -> bool {
+    t.contains('|') || t.starts_with('!') || t.starts_with('<')
 }
 
 /// `in:x` / `source:x`: a library source, not Everything's `in:`.
@@ -75,6 +82,23 @@ fn is_source_term(tok: &str) -> bool {
     tok.split_once(':').is_some_and(|(k, v)| {
         matches!(k.to_ascii_lowercase().as_str(), "in" | "source") && !v.is_empty()
     })
+}
+
+/// The key of `t` (quoted parts taken out) when it is a library filter keel-query does not
+/// implement (`tag:`, `camera:`, `modified:`, ...); `ext:`, `size:`, `dm:`, `file:` and the
+/// other keys keel-query reads stay keel-query's.
+fn library_only_key(t: &str) -> Option<String> {
+    let key = t.split_once(':')?.0.to_ascii_lowercase();
+    let implemented = !matches!(
+        keel_query::functions::lookup(&key),
+        None | Some(keel_query::FnKind::Unsupported(_))
+    ) || keel_query::modifiers::lookup(&key).is_some();
+    (LIBRARY_KEYS.contains(&key.as_str()) && !implemented).then_some(key)
+}
+
+/// Whether `tok` goes to [`LibraryQuery`] rather than keel-query.
+fn is_library_term(tok: &str) -> bool {
+    is_source_term(tok) || library_only_key(&unquoted(tok)).is_some()
 }
 
 /// A library record as keel-query sees it.
@@ -119,9 +143,10 @@ impl keel_query::Props for Row {
     }
 }
 
-fn rows_of(src: &Source, lq: &LibraryQuery) -> Result<Vec<Row>> {
+/// Calls `f` with each of `src`'s records that `lq` keeps, until it returns false.
+fn rows_of(src: &Source, lq: &LibraryQuery, mut f: impl FnMut(Row) -> bool) -> Result<()> {
     let Some((filters, args)) = lq.filters_in(src) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let c = src.store.get()?;
     let mut stmt = c.prepare_cached(&format!(
@@ -139,8 +164,22 @@ fn rows_of(src: &Source, lq: &LibraryQuery) -> Result<Vec<Row>> {
             ctime: r.get(5)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    for row in rows {
+        if !f(row?) {
+            break;
+        }
+    }
+    Ok(())
 }
+
+/// The first `max` of `rows` by lowercased path.
+fn keep_first(rows: &mut Vec<Row>, max: usize) {
+    rows.sort_by_cached_key(|r| r.path.to_lowercase());
+    rows.truncate(max);
+}
+
+/// The most library records a query with set functions (`dupe:`, ...) holds at once.
+const ROW_CAP: usize = 1_000_000;
 
 fn time_of(ns: i64) -> SystemTime {
     let d = Duration::from_nanos(ns.unsigned_abs());
@@ -154,13 +193,55 @@ fn time_of(ns: i64) -> SystemTime {
 impl Library {
     /// Evaluates `q` with Everything's full language over every wanted source's records
     /// (offline ones from their last generation), at most `q.max` hits by path. `in:` and
-    /// `source:` name a library source. A store that cannot be read is skipped (logged).
-    // shortcut: reads every record of each wanted source into memory and evaluates them all
-    // (like search_frozen), prefilter through the name FTS index when large libraries are slow.
+    /// `source:` name a library source; the library's own filters (`tag:`, `camera:`,
+    /// `modified:`, ...) narrow the records first. A store that cannot be read is skipped
+    /// (logged).
+    // shortcut: a full table scan of each wanted source per query (rows are evaluated as
+    // read, only the best q.max kept), prefilter through the name FTS index when large
+    // libraries are slow.
     pub fn search_everything(&self, q: &keel_search::Query) -> Result<Vec<keel_search::Hit>> {
-        let (lib, rest): (Vec<String>, Vec<String>) =
-            tokens(&q.text).into_iter().partition(|t| is_source_term(t));
+        self.search_everything_capped(q, ROW_CAP)
+    }
+
+    /// [`Self::search_everything`], holding at most `cap` records for set functions.
+    pub(crate) fn search_everything_capped(
+        &self,
+        q: &keel_search::Query,
+        cap: usize,
+    ) -> Result<Vec<keel_search::Hit>> {
+        let (mut lib, mut rest) = (Vec::new(), Vec::new());
+        for tok in tokens(&q.text) {
+            let t = unquoted(&tok);
+            if is_operator(&t) {
+                let pieces = t.split(|c: char| c == '|' || c.is_whitespace());
+                if let Some(k) = pieces
+                    .map(|p| p.trim_start_matches(['!', '<', '>']))
+                    .find_map(library_only_key)
+                {
+                    anyhow::bail!("library filters ({k}:) cannot be combined with | ! < >");
+                }
+            }
+            if !is_operator(&t) && is_library_term(&tok) {
+                lib.push(tok);
+            } else {
+                rest.push(tok);
+            }
+        }
         let mut lq = LibraryQuery::parse(&lib.join(" "), self.utc_offset())?;
+        // Words left over are filters the library could not read (`tag:`, `has:x`, ...).
+        if let Some(t) = lq.terms.first() {
+            anyhow::bail!("library filter {t} is not understood here");
+        }
+        // Plain words here match names and paths, never the text inside documents.
+        if lq.contents
+            && lib
+                .iter()
+                .any(|t| library_only_key(t).as_deref() == Some("contents"))
+        {
+            anyhow::bail!(
+                "contents:on cannot be used with Everything syntax (| ! < > or a function)"
+            );
+        }
         lq.within = q.within.clone();
         if q.folders_only {
             lq.kind = Some(KindFilter::Folder);
@@ -179,33 +260,50 @@ impl Library {
         if max == 0 {
             return Ok(Vec::new());
         }
-        let sources: Vec<Arc<Source>> = self.shared.sources.read().clone();
+        let set = parsed.has_set_functions();
+        // Set functions need every match; otherwise only the best `max` so far are held.
         let mut rows = Vec::new();
+        let mut over = false;
+        let sources: Vec<Arc<Source>> = self.shared.sources.read().clone();
         for src in sources.iter().filter(|s| lq.wants(s)) {
-            match rows_of(src, &lq) {
-                Ok(r) => rows.extend(r),
-                Err(e) => tracing::warn!("search in {}: {e:#}", src.def.label),
+            let read = rows_of(src, &lq, |row| {
+                if !parsed.matches(&row) {
+                    return true;
+                }
+                rows.push(row);
+                if set {
+                    over = rows.len() > cap;
+                } else if rows.len() >= max.saturating_mul(2) {
+                    keep_first(&mut rows, max);
+                }
+                !over
+            });
+            if let Err(e) = read {
+                tracing::warn!("search in {}: {e:#}", src.def.label);
+            }
+            if over {
+                anyhow::bail!(
+                    "this search would read more than {cap} library records; narrow it with in:, source: or a plain word"
+                );
             }
         }
-        let mut found: Vec<(String, usize)> = (parsed.select(&rows, None)?.into_iter())
-            .map(|i| (rows[i].path.to_lowercase(), i))
-            .collect();
-        if found.len() > max {
-            found.select_nth_unstable(max - 1);
-            found.truncate(max);
+        if set {
+            let mut keep = vec![false; rows.len()];
+            for i in parsed.select(&rows, None)? {
+                keep[i] = true;
+            }
+            let mut keep = keep.into_iter();
+            rows.retain(|_| keep.next().unwrap_or(false));
         }
-        found.sort_unstable();
-        Ok(found
+        keep_first(&mut rows, max);
+        Ok(rows
             .into_iter()
-            .map(|(_, i)| {
-                let r = &rows[i];
-                keel_search::Hit {
-                    path: r.vpath.clone(),
-                    is_dir: r.is_dir,
-                    size: r.size,
-                    modified: r.mtime.map(time_of),
-                    snippet: None,
-                }
+            .map(|r| keel_search::Hit {
+                path: r.vpath,
+                is_dir: r.is_dir,
+                size: r.size,
+                modified: r.mtime.map(time_of),
+                snippet: None,
             })
             .collect())
     }
