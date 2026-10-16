@@ -182,10 +182,33 @@ impl Turn {
     }
 }
 
+/// File size against picture quality for MP4 and WebM; GIF and audio formats ignore it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quality {
+    Smaller,
+    #[default]
+    Standard,
+    Better,
+}
+
+impl Quality {
+    pub const ALL: [Self; 3] = [Self::Smaller, Self::Standard, Self::Better];
+
+    /// The dialog's name for the quality, in the interface language.
+    pub fn label(self) -> &'static str {
+        tr(match self {
+            Self::Smaller => "video_convert.quality_smaller",
+            Self::Standard => "video_convert.quality_standard",
+            Self::Better => "video_convert.quality_better",
+        })
+    }
+}
+
 /// Edits to the picture and sound of MP4, WebM and GIF outputs; audio formats ignore them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
     pub turn: Turn,
+    pub quality: Quality,
     /// Leave the sound out (GIF never has any).
     pub mute: bool,
 }
@@ -235,6 +258,12 @@ pub fn args(
             scale.into()
         });
     }
+    // Encoder levels for libx264 -crf, mpeg4 -q:v and libvpx-vp9 -crf; lower is better.
+    let (x264, mpeg4, vp9) = match edit.quality {
+        Quality::Smaller => ("28", "6", "38"),
+        Quality::Standard => ("23", "3", "32"),
+        Quality::Better => ("18", "2", "24"),
+    };
     let rest: &[&str] = match format {
         Format::Mp4 if ffmpeg_has_x264 => &[
             "-map",
@@ -246,7 +275,7 @@ pub fn args(
             "-preset",
             "medium",
             "-crf",
-            "23",
+            x264,
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -264,7 +293,7 @@ pub fn args(
             "-c:v",
             "mpeg4",
             "-q:v",
-            "3",
+            mpeg4,
             "-c:a",
             "aac",
             "-b:a",
@@ -287,7 +316,7 @@ pub fn args(
             "-b:v",
             "0",
             "-crf",
-            "32",
+            vp9,
             "-row-mt",
             "1",
             "-c:a",
@@ -519,6 +548,17 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                     ui.selectable_value(&mut d.edit.turn, t, t.label());
                 }
             });
+        ui.add_enabled_ui(d.format != Format::Gif, |ui| {
+            egui::ComboBox::from_label(tr("video_convert.quality"))
+                .selected_text(d.edit.quality.label())
+                .show_ui(ui, |ui| {
+                    for q in Quality::ALL {
+                        ui.selectable_value(&mut d.edit.quality, q, q.label());
+                    }
+                })
+                .response
+                .on_hover_text(tr("video_convert.quality_hover"));
+        });
         if d.format != Format::Gif {
             ui.checkbox(&mut d.edit.mute, tr("video_convert.mute"));
         }
@@ -1399,7 +1439,10 @@ mod tests {
     fn turn_goes_before_scale_in_the_filter() {
         let (i, o) = (Path::new("in.mov"), Path::new("out"));
         let vf = |format, turn| {
-            let edit = Edit { turn, mute: false };
+            let edit = Edit {
+                turn,
+                ..Edit::default()
+            };
             let a = strings(args(true, format, None, Trim::default(), edit, i, o));
             a[a.iter().position(|s| s == "-vf").unwrap() + 1].clone()
         };
@@ -1438,6 +1481,7 @@ mod tests {
         let edit = Edit {
             turn: Turn::Right,
             mute: true,
+            ..Edit::default()
         };
         for format in [Format::M4a, Format::Mp3, Format::Flac, Format::Wav] {
             assert_eq!(
@@ -1460,6 +1504,7 @@ mod tests {
         let edit = Edit {
             turn: Turn::Right,
             mute: true,
+            ..Edit::default()
         };
         let src = dir.path().join("clip.mkv");
         std::fs::rename(&clip, &src).unwrap();
@@ -1702,6 +1747,100 @@ mod tests {
             o,
         ));
         assert_eq!(vf(&original), "scale=trunc(iw/2)*2:trunc(ih/2)*2");
+    }
+
+    #[test]
+    fn quality_sets_the_encoder_level() {
+        let level = |x264: bool, format: Format, quality: Quality, flag: &str| {
+            let edit = Edit {
+                quality,
+                ..Edit::default()
+            };
+            let (i, o) = (Path::new("in.mov"), Path::new("out"));
+            let a = strings(args(x264, format, None, Trim::default(), edit, i, o));
+            let at = a.iter().position(|s| s == flag).unwrap();
+            assert_eq!(a.iter().filter(|s| *s == flag).count(), 1, "{a:?}");
+            a[at + 1].clone()
+        };
+        for (x264, format, flag, levels) in [
+            (true, Format::Mp4, "-crf", ["28", "23", "18"]),
+            (false, Format::Mp4, "-q:v", ["6", "3", "2"]),
+            (false, Format::Webm, "-crf", ["38", "32", "24"]),
+        ] {
+            for (q, want) in Quality::ALL.into_iter().zip(levels) {
+                assert_eq!(level(x264, format, q, flag), want, "{format:?} {q:?}");
+            }
+        }
+        // Standard is today's output, flag for flag.
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        for (x264, format) in [
+            (true, Format::Mp4),
+            (false, Format::Mp4),
+            (true, Format::Webm),
+        ] {
+            let standard = Edit {
+                quality: Quality::Standard,
+                ..Edit::default()
+            };
+            assert_eq!(
+                args(x264, format, None, Trim::default(), standard, i, o),
+                args(x264, format, None, Trim::default(), Edit::default(), i, o)
+            );
+        }
+        crate::i18n::set("en");
+        assert_eq!(Quality::Better.label(), "Better picture");
+        crate::i18n::set("es");
+        assert_eq!(Quality::Smaller.label(), "Archivo más pequeño");
+        crate::i18n::set("en");
+    }
+
+    #[test]
+    fn quality_is_ignored_for_audio_and_gif() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        for format in [
+            Format::M4a,
+            Format::Mp3,
+            Format::Flac,
+            Format::Wav,
+            Format::Gif,
+        ] {
+            let standard = args(true, format, None, Trim::default(), Edit::default(), i, o);
+            for quality in Quality::ALL {
+                let edit = Edit {
+                    quality,
+                    ..Edit::default()
+                };
+                let a = args(true, format, None, Trim::default(), edit, i, o);
+                assert_eq!(a, standard, "{format:?} {quality:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn quality_choice_lands_in_the_action() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("en");
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui, (d, out): &mut (ConvertDialog, Option<Action>)| {
+                if let Some(a) = super::ui(ui, d, &mut false) {
+                    *out = Some(a);
+                }
+            },
+            (ConvertDialog::new(vec![PathBuf::from("a.mov")]), None),
+        );
+        h.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox))
+            .find(|n| n.label().as_deref() == Some("Quality"))
+            .expect("quality combo box")
+            .click();
+        h.run();
+        h.get_by_label("Better picture").click();
+        h.run();
+        h.get_by_label("Convert").click();
+        h.run();
+        let Some(Action::ConvertMedia { edit, .. }) = &h.state().1 else {
+            panic!("no convert action");
+        };
+        assert_eq!(edit.quality, Quality::Better);
     }
 
     #[test]
