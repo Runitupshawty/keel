@@ -564,18 +564,12 @@ pub struct SourceRow {
 
 /// Why a source is offline, for its tooltip and read errors.
 pub fn offline_text(last_seen: Option<i64>, reason: OfflineReason) -> String {
-    let seen = when(last_seen);
-    match reason {
-        OfflineReason::Unreachable => format!("offline (last seen {seen})"),
-        OfflineReason::RootMismatch => format!(
-            "offline (last seen {seen}): a different folder is at its root; \
-             right-click → Adopt new root to index it"
-        ),
-        OfflineReason::Empty => format!(
-            "offline (last seen {seen}): its root is empty (unmounted?); \
-             right-click → Adopt new root to index it anyway"
-        ),
-    }
+    let key = match reason {
+        OfflineReason::Unreachable => "library_text.offline",
+        OfflineReason::RootMismatch => "library_text.offline_mismatch",
+        OfflineReason::Empty => "library_text.offline_empty",
+    };
+    tr(key).replace("{seen}", &when(last_seen))
 }
 
 pub fn source_rows(sources: &[SourceSummary]) -> Vec<SourceRow> {
@@ -584,17 +578,21 @@ pub fn source_rows(sources: &[SourceSummary]) -> Vec<SourceRow> {
         .map(|s| {
             let (dot, detail) = match &s.status {
                 SourceStatus::Online { indexed_at: None } => {
-                    (Dot::Online, "not indexed yet".into())
+                    (Dot::Online, tr("library_text.not_indexed_yet").to_owned())
                 }
-                SourceStatus::Online { indexed_at } => {
-                    (Dot::Online, format!("indexed {}", when(*indexed_at)))
-                }
-                SourceStatus::Indexing { done, total: 0 } => {
-                    (Dot::Indexing, format!("indexing {}", count(*done)))
-                }
+                SourceStatus::Online { indexed_at } => (
+                    Dot::Online,
+                    tr("library_text.indexed").replace("{when}", &when(*indexed_at)),
+                ),
+                SourceStatus::Indexing { done, total: 0 } => (
+                    Dot::Indexing,
+                    tr("library_text.indexing").replace("{done}", &count(*done)),
+                ),
                 SourceStatus::Indexing { done, total } => (
                     Dot::Indexing,
-                    format!("indexing {} / {}", count(*done), count(*total)),
+                    (tr("library_text.indexing_of"))
+                        .replace("{done}", &count(*done))
+                        .replace("{total}", &count(*total)),
                 ),
                 SourceStatus::Offline { last_seen, reason } => {
                     (Dot::Offline, offline_text(*last_seen, *reason))
@@ -618,15 +616,11 @@ pub fn source_rows(sources: &[SourceSummary]) -> Vec<SourceRow> {
         .collect()
 }
 
-/// `1234567` -> `1,234,567`.
-/// "1 source", "1,234 sources": `count` with the noun in the singular for one.
-pub fn counted(n: u64, noun: &str) -> String {
-    match n {
-        1 => format!("1 {noun}"),
-        n => format!("{} {noun}s", count(n)),
-    }
-}
+/// "1 source", "1,234 sources": the `one` key's text for one, else the `many` key's with
+/// `{n}` filled.
+pub use crate::du_tabs::counted;
 
+/// `1234567` -> `1,234,567`.
 pub fn count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -647,7 +641,7 @@ pub fn when(t: Option<i64>) -> String {
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         })
-        .unwrap_or_else(|| "never".into())
+        .unwrap_or_else(|| tr("library_text.never").to_owned())
 }
 
 /// Unix seconds.
@@ -678,7 +672,11 @@ pub fn restore_offer(file: &std::path::Path) -> anyhow::Result<(String, String)>
         m.library,
         when(Some(m.created)),
         m.keel_version,
-        counted(m.sources.len() as u64, "source"),
+        counted(
+            m.sources.len() as u64,
+            "library_text.source_one",
+            "library_text.sources"
+        ),
     );
     Ok((about, name))
 }
@@ -708,7 +706,11 @@ fn restore(
     };
     Ok(format!(
         "Restored library {name} ({}): switch to it in Settings → Library",
-        counted(sources as u64, "source")
+        counted(
+            sources as u64,
+            "library_text.source_one",
+            "library_text.sources"
+        )
     ))
 }
 
@@ -778,68 +780,66 @@ pub fn record_of(lib: &Library, source: &SourceId, rel: &str) -> anyhow::Result<
 
 /// One line per warning, for the preview dialog.
 pub fn warning_text(w: &Warning, sources: &[SourceSummary]) -> String {
-    let files = |n: u64, one: &str, many: &str| {
-        if n == 1 {
-            format!("1 file {one}")
-        } else {
-            format!("{} files {many}", count(n))
-        }
-    };
+    let named = |text: String, path: &VPath| text.replace("{name}", path.name());
     match w {
-        Warning::LastCopy { path, files: n } => format!(
-            "{} ({})",
-            files(
+        Warning::LastCopy { path, files: n } => named(
+            counted(
                 *n,
-                "is the last copy of its content",
-                "are the last copies of their content"
+                "library_text.last_copy_one",
+                "library_text.last_copy_many",
             ),
-            path.name()
+            path,
         ),
-        Warning::OfflineSource { label, .. } => format!(
-            "Source offline: {label} (previewed from its last index; it must be online to run)"
-        ),
-        Warning::NotIndexed { path } => {
-            format!(
-                "{} is not indexed: previewed from the folder itself",
-                path.name()
-            )
+        Warning::OfflineSource { label, .. } => {
+            tr("library_text.offline_source").replace("{label}", label)
         }
-        Warning::Exists { path, on_conflict } => format!(
-            "{} already exists there: {}",
-            path.name(),
-            match on_conflict {
-                OnConflict::Skip => "skipped",
-                OnConflict::Overwrite => "overwritten",
-                OnConflict::RenameNew => "both kept",
-            }
+        Warning::NotIndexed { path } => named(tr("library_text.not_indexed").to_owned(), path),
+        Warning::Exists { path, on_conflict } => named(
+            tr("library_text.exists").replace(
+                "{what}",
+                tr(match on_conflict {
+                    OnConflict::Skip => "library_text.exists_skip",
+                    OnConflict::Overwrite => "library_text.exists_overwrite",
+                    OnConflict::RenameNew => "library_text.exists_rename",
+                }),
+            ),
+            path,
         ),
         Warning::Permanent { path } => {
             let place = source_of(sources, path)
                 .map(|(s, _)| s.label.clone())
                 .unwrap_or_else(|| path.authority.clone());
-            format!("Permanent delete on {place}: there is no trash there")
+            tr("library_text.permanent").replace("{place}", &place)
         }
-        Warning::ContentUnverified { path, files: n } => format!(
-            "{} not hashed yet, so other copies are unknown ({})",
-            files(*n, "is", "are"),
-            path.name()
+        Warning::ContentUnverified { path, files: n } => named(
+            counted(
+                *n,
+                "library_text.unverified_one",
+                "library_text.unverified_many",
+            ),
+            path,
         ),
         // --- Task 33 ---
-        Warning::SingleDomain { path, files: n } => format!(
-            "{} the only copy outside one failure domain: every copy left would be on one \
-             disk, account or host ({})",
-            files(*n, "is", "are"),
-            path.name()
+        Warning::SingleDomain { path, files: n } => named(
+            counted(
+                *n,
+                "library_text.single_domain_one",
+                "library_text.single_domain_many",
+            ),
+            path,
         ),
-        Warning::CopiesOffline { path, files: n } => format!(
-            "{} other copies only on offline or archived drives ({})",
-            files(*n, "has its", "have their"),
-            path.name()
+        Warning::CopiesOffline { path, files: n } => named(
+            counted(
+                *n,
+                "library_text.copies_offline_one",
+                "library_text.copies_offline_many",
+            ),
+            path,
         ),
-        Warning::RewritesArchive { path, bytes } => format!(
-            "Rewrites the {} archive {}: it is written again beside itself, then replaces itself",
-            crate::view_details::size_text_of(*bytes),
-            path.name()
+        Warning::RewritesArchive { path, bytes } => named(
+            tr("library_text.rewrites_archive")
+                .replace("{size}", &crate::view_details::size_text_of(*bytes)),
+            path,
         ),
     }
 }
@@ -854,22 +854,20 @@ pub fn plan_summary(plan: &Plan) -> String {
         .iter()
         .fold((0, 0), |(f, b), c| (f + c.files, b + c.bytes));
     let verb = match plan.op {
-        Op::Copy { .. } => "Copy",
-        Op::Move { .. } => "Move",
-        Op::Delete { .. } => "Delete",
-        Op::Rename { .. } => "Rename",
+        Op::Copy { .. } => "library_text.verb_copy",
+        Op::Move { .. } => "library_text.verb_move",
+        Op::Delete { .. } => "library_text.verb_delete",
+        Op::Rename { .. } => "library_text.verb_rename",
         // Worded by `headline`.
-        _ => "Change",
+        _ => "library_text.verb_change",
     };
-    let what = if files == 1 {
-        "1 file".to_owned()
-    } else {
-        format!("{} files", count(files))
-    };
-    format!(
-        "{verb} {what} ({})",
-        humansize::format_size(bytes, humansize::DECIMAL)
-    )
+    (tr("library_text.plan"))
+        .replace("{verb}", tr(verb))
+        .replace("{size}", &humansize::format_size(bytes, humansize::DECIMAL))
+        .replace(
+            "{files}",
+            &counted(files, "library_text.file_one", "library_text.files"),
+        )
 }
 
 /// The add-source wizard.
@@ -921,10 +919,10 @@ pub fn assign_labels(tags: &[(&str, usize)], shift: bool) -> (Vec<String>, Strin
         .collect();
     let more = match (tags.len() > ASSIGN_PAGE, second) {
         (false, _) => "",
-        (true, false) => "Shift+number for 10–18 · ",
-        (true, true) => "Release Shift for 1–9 · ",
+        (true, false) => tr("library_text.assign_shift"),
+        (true, true) => tr("library_text.assign_release"),
     };
-    (labels, format!("{more}0 or Esc leaves"))
+    (labels, format!("{more}{}", tr("library_text.assign_leave")))
 }
 
 pub struct DupFinder {
@@ -1243,9 +1241,11 @@ impl LibraryUi {
     pub(crate) fn spawn_try(
         &self,
         name: &str,
-        what: &'static str,
+        what: impl Into<String>,
         f: impl FnOnce(&LibraryBackend) -> anyhow::Result<Option<LibMsg>> + Send + 'static,
     ) {
+        // Callers pass text already translated on the UI thread (workers see English).
+        let what = what.into();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.spawn(name, move |lib| match f(lib) {
             Ok(msg) => msg,
@@ -2267,12 +2267,15 @@ impl AppState {
             return self.toasts.error(tr("library_msg.preview_open"));
         }
         self.library.undo_op = Some(op.clone());
-        self.library
-            .spawn_try("keel-library-plan", "Preview", move |b| {
+        self.library.spawn_try(
+            "keel-library-plan",
+            tr("library_text.job_preview"),
+            move |b| {
                 Ok(Some(LibMsg::Planned(
                     b.plan(op).map_err(|e| format!("{e:#}")),
                 )))
-            });
+            },
+        );
     }
 
     /// Library-aware handling of an action: None when handled here.
@@ -2518,31 +2521,40 @@ impl AppState {
             }
             LibCmd::RemoveConfirmed(id) => {
                 let watch = self.library.watchers.remove(&id);
-                self.library
-                    .spawn_try("keel-library-remove", "Remove source", move |b| {
+                self.library.spawn_try(
+                    "keel-library-remove",
+                    tr("library_text.job_remove_source"),
+                    move |b| {
                         drop(watch);
                         b.remove_source(&id)?;
                         Ok(Some(LibMsg::Sources(b.sources()?)))
-                    });
+                    },
+                );
             }
             LibCmd::LoadFreezes(id) => {
                 // Asked once; the answer (or a later freeze or delete) fills it.
                 self.library.freezes.insert(id.clone(), Vec::new());
-                self.library
-                    .spawn_try("keel-library-freezes", "Freezes", move |b| {
-                        Ok(Some(LibMsg::Freezes(id.clone(), b.freezes(&id)?)))
-                    });
+                self.library.spawn_try(
+                    "keel-library-freezes",
+                    tr("library_text.job_freezes"),
+                    move |b| Ok(Some(LibMsg::Freezes(id.clone(), b.freezes(&id)?))),
+                );
             }
             LibCmd::Freeze(id) => {
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
                 let label = label_of(&id.0).unwrap_or_default();
-                self.library
-                    .spawn_try("keel-library-freeze", "Freeze", move |b| {
+                let froze = tr("library_text.froze");
+                self.library.spawn_try(
+                    "keel-library-freeze",
+                    tr("library_text.job_freeze"),
+                    move |b| {
                         let f = b.freeze(&id)?;
-                        let note = format!("Froze {label}: {} files", count(f.files));
+                        let note =
+                            (froze.replace("{n}", &count(f.files))).replace("{label}", &label);
                         worker::send(&tx, &ctx, Msg::Library(LibMsg::Note(note)));
                         Ok(Some(LibMsg::Freezes(id.clone(), b.freezes(&id)?)))
-                    });
+                    },
+                );
             }
             LibCmd::DeleteFreeze(id, freeze) => {
                 let label = label_of(&id.0).unwrap_or_default();
@@ -2559,11 +2571,14 @@ impl AppState {
                 });
             }
             LibCmd::DeleteFreezeConfirmed(id, freeze) => {
-                self.library
-                    .spawn_try("keel-library-unfreeze", "Delete freeze", move |b| {
+                self.library.spawn_try(
+                    "keel-library-unfreeze",
+                    tr("library_text.job_delete_freeze"),
+                    move |b| {
                         b.delete_freeze(&id, freeze)?;
                         Ok(Some(LibMsg::Freezes(id.clone(), b.freezes(&id)?)))
-                    });
+                    },
+                );
             }
             LibCmd::PauseHashing(on) => {
                 self.library.hash_paused = on;
@@ -2653,11 +2668,14 @@ impl AppState {
             }
             LibCmd::SetComment { path, text } => {
                 let sources = self.library.sources.clone();
-                self.library
-                    .spawn_try("keel-library-comment", "Comment", move |b| {
+                self.library.spawn_try(
+                    "keel-library-comment",
+                    tr("library_text.job_comment"),
+                    move |b| {
                         b.set_comment(&sources, &path, &text)?;
                         Ok(None)
-                    });
+                    },
+                );
             }
             LibCmd::ToggleColor { .. } => unreachable!("handled above"),
             LibCmd::NewCollection { add } => {
@@ -2802,11 +2820,14 @@ impl AppState {
             LibCmd::TagPaths { paths, tag, on } => self.set_tag(paths, tag, on),
             LibCmd::FolderStyle { path, color, icon } => {
                 let sources = self.library.sources.clone();
-                self.library
-                    .spawn_try("keel-library-style", "Folder style", move |b| {
+                self.library.spawn_try(
+                    "keel-library-style",
+                    tr("library_text.job_folder_style"),
+                    move |b| {
                         b.set_folder_style(&sources, &path, color, icon)?;
                         Ok(None)
-                    });
+                    },
+                );
                 self.library.refresh_meta_soon();
             }
             LibCmd::TypeFolderIcon { path, dir } => {
@@ -2830,11 +2851,14 @@ impl AppState {
                 let paths = targets.clone().unwrap_or_default();
                 crate::tag_dots::write_through(&tx, &ctx, paths, name.clone(), finder, true);
                 let sources = self.library.sources.clone();
-                self.library
-                    .spawn_try("keel-library-tag", "New tag", move |b| {
+                self.library.spawn_try(
+                    "keel-library-tag",
+                    tr("library_text.job_new_tag"),
+                    move |b| {
                         b.create_tag(&sources, &name, &color, targets.as_deref())?;
                         Ok(None)
-                    });
+                    },
+                );
                 self.library.refresh_meta_soon();
             }
             LibCmd::FolderOp(kind) => {
@@ -2980,11 +3004,14 @@ impl AppState {
                         }
                     }
                 }
-                self.library
-                    .spawn_try("keel-library-contents", "Index file contents", move |b| {
+                self.library.spawn_try(
+                    "keel-library-contents",
+                    tr("library_text.job_contents"),
+                    move |b| {
                         b.set_contents(source.as_ref(), on)?;
                         Ok(Some(LibMsg::Stats(b.stats()?)))
-                    });
+                    },
+                );
             }
             LibCmd::CheckIntegrity => {
                 let pct = self.settings.library.integrity_pct;
@@ -3032,8 +3059,12 @@ impl AppState {
                     tr("library_msg.backup_title"),
                     tr("library_msg.backup_filter"),
                 );
-                self.library
-                    .spawn_try("keel-library-backup", "Back up library", move |b| {
+                let (backing_up, backed_up) =
+                    (tr("library_text.backing_up"), tr("library_text.backed_up"));
+                self.library.spawn_try(
+                    "keel-library-backup",
+                    tr("library_text.job_backup"),
+                    move |b| {
                         // The OS dialog blocks: on this worker, never the UI thread.
                         let Some(file) = crate::platform::file_dialog(title, |d| {
                             d.set_file_name(name)
@@ -3043,12 +3074,13 @@ impl AppState {
                             return Ok(None);
                         };
                         let note = |text: String| Msg::Library(LibMsg::Note(text));
-                        worker::send(&tx, &ctx, note("Backing up the library…".into()));
+                        worker::send(&tx, &ctx, note(backing_up.to_owned()));
                         b.backup(&file)?;
-                        let done = format!("Backed up to {}", file.display());
+                        let done = backed_up.replace("{file}", &file.display().to_string());
                         worker::send(&tx, &ctx, note(done));
                         Ok(Some(LibMsg::Stats(b.stats()?)))
-                    });
+                    },
+                );
             }
             LibCmd::Restore => {
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
@@ -3092,11 +3124,14 @@ impl AppState {
     }
 
     fn set_volume(&mut self, volume: String, change: VolumeChange) {
-        self.library
-            .spawn_try("keel-library-volume", "Volume", move |b| {
+        self.library.spawn_try(
+            "keel-library-volume",
+            tr("library_text.job_volume"),
+            move |b| {
                 b.set_volume(&volume, change)?;
                 Ok(None)
-            });
+            },
+        );
         self.library.protection_changed();
     }
 
@@ -3167,11 +3202,14 @@ impl AppState {
 
     fn edit_collection(&mut self, edit: CollectionEdit) {
         let sources = self.library.sources.clone();
-        self.library
-            .spawn_try("keel-library-collection", "Collection", move |b| {
+        self.library.spawn_try(
+            "keel-library-collection",
+            tr("library_text.job_collection"),
+            move |b| {
                 b.edit_collection(&sources, edit)?;
                 Ok(Some(LibMsg::CollectionChanged))
-            });
+            },
+        );
     }
 
     fn set_tag(&mut self, targets: Vec<VPath>, tag: TagId, on: bool) {
@@ -3184,10 +3222,11 @@ impl AppState {
             crate::tag_dots::write_through(&tx, &ctx, targets.clone(), name, color, on);
         }
         let (sources, tags) = (self.library.sources.clone(), self.library.tags.clone());
-        self.library.spawn_try("keel-library-tag", "Tag", move |b| {
-            b.set_tag(&sources, &tags, &targets, tag, on)?;
-            Ok(None)
-        });
+        self.library
+            .spawn_try("keel-library-tag", tr("library_text.job_tag"), move |b| {
+                b.set_tag(&sources, &tags, &targets, tag, on)?;
+                Ok(None)
+            });
         self.library.refresh_meta_soon();
     }
 
@@ -3242,10 +3281,11 @@ impl AppState {
                 crate::tag_dots::write_through(&tx, &ctx, real.clone(), name.clone(), color, true);
                 let sources = self.library.sources.clone();
                 let hex = color.hex().unwrap_or_default();
-                self.library.spawn_try("keel-library-tag", "Tag", move |b| {
-                    b.create_tag(&sources, &name, hex, Some(&real))?;
-                    Ok(None)
-                });
+                self.library
+                    .spawn_try("keel-library-tag", tr("library_text.job_tag"), move |b| {
+                        b.create_tag(&sources, &name, hex, Some(&real))?;
+                        Ok(None)
+                    });
                 self.library.refresh_meta_soon();
             }
         }
@@ -3548,23 +3588,23 @@ pub fn badge_of(r: &keel_api::types::Copies) -> Badge {
 }
 
 pub fn state_text(s: VolumeState) -> &'static str {
-    match s {
-        VolumeState::Online => "online",
-        VolumeState::Offline => "offline",
-        VolumeState::Archived => "archived",
-        VolumeState::Lost => "lost",
-        VolumeState::Retired => "retired",
-    }
+    tr(match s {
+        VolumeState::Online => "library_text.state_online",
+        VolumeState::Offline => "library_text.state_offline",
+        VolumeState::Archived => "library_text.state_archived",
+        VolumeState::Lost => "library_text.state_lost",
+        VolumeState::Retired => "library_text.state_retired",
+    })
 }
 
 pub fn kind_text(k: VolumeKind) -> &'static str {
-    match k {
-        VolumeKind::Fixed => "Disk",
-        VolumeKind::Removable => "Removable",
-        VolumeKind::Network => "Network",
-        VolumeKind::Cloud => "Cloud",
-        VolumeKind::Device => "Device",
-    }
+    tr(match k {
+        VolumeKind::Fixed => "library_text.kind_fixed",
+        VolumeKind::Removable => "library_text.kind_removable",
+        VolumeKind::Network => "library_text.kind_network",
+        VolumeKind::Cloud => "library_text.kind_cloud",
+        VolumeKind::Device => "library_text.kind_device",
+    })
 }
 
 /// One row of the Overview's volume table.
@@ -3636,7 +3676,8 @@ pub fn source_count_rows(per: &[keel_core::SourceStats]) -> Vec<SourceCountRow> 
             size: humansize::format_size(s.bytes, humansize::DECIMAL),
             hashed: match s.files {
                 0 => "—".into(),
-                n => format!("{} %", s.hashed_files.min(n) * 100 / n),
+                n => (tr("library_text.percent"))
+                    .replace("{n}", &(s.hashed_files.min(n) * 100 / n).to_string()),
             },
             last_walk: when(s.last_walk),
             offline: s.offline,
@@ -3662,65 +3703,54 @@ pub struct ProtectionLine {
 /// The protection card's lines, every number explained. While files are not hashed yet the
 /// copy counts cover the checked files only, and say so: an unknown is never a plain 0.
 pub fn protection_lines(p: &ProtectionSummary) -> Vec<ProtectionLine> {
-    let files = |n: u64| {
-        if n == 1 {
-            "1 file".to_owned()
+    let files = |key: &str, n: u64| {
+        let partial = if p.unchecked > 0 {
+            tr("library_text.partial")
         } else {
-            format!("{} files", count(n))
-        }
-    };
-    let partial = if p.unchecked > 0 {
-        " (of those checked)"
-    } else {
-        ""
+            ""
+        };
+        (tr(key).replace("{partial}", partial)).replace(
+            "{files}",
+            &counted(n, "library_text.file_one", "library_text.files"),
+        )
     };
     let line = |text: String, how: &'static str, warn: bool| ProtectionLine { text, how, warn };
     let mut lines = Vec::new();
     if p.unchecked > 0 {
         lines.push(line(
-            format!("{} not checked yet", files(p.unchecked)),
-            "Files without a content hash yet (hashing off, paused or still running; shares \
-             and cloud sources are hashed only when asked): whether they have other copies is \
-             unknown, so they are in none of the counts below.",
+            files("library_text.unchecked", p.unchecked),
+            tr("library_text.unchecked_how"),
             true,
         ));
     }
     lines.extend([
         line(
-            format!("{} with one copy only{partial}", files(p.single_copy)),
-            "Hashed contents held by a single file (hard links count once; copies on lost or \
-             retired volumes do not count). Files not hashed yet are not counted.",
+            files("library_text.single_copy", p.single_copy),
+            tr("library_text.single_copy_how"),
             p.single_copy > 0,
         ),
         line(
-            format!(
-                "{} with every copy on one disk{partial}",
-                files(p.single_domain)
-            ),
-            "Contents with two or more copies, all in one failure domain: one physical disk, \
-             cloud account or host. One failure loses them all.",
+            files("library_text.one_disk", p.single_domain),
+            tr("library_text.one_disk_how"),
             p.single_domain > 0,
         ),
         line(
-            format!("{} not backed up{partial}", files(p.unbacked)),
-            "Contents without a copy on a volume marked as backup in a second failure domain. \
-             Mark backup drives in the volume table below.",
+            files("library_text.unbacked", p.unbacked),
+            tr("library_text.unbacked_how"),
             false,
         ),
         line(
-            format!("{} changed since last check", files(p.drifted)),
-            "Integrity checks re-hash a sample of files; drift is a file whose bytes changed \
-             although its size and times did not (bit rot, or a tool restoring timestamps).",
+            files("library_text.drifted", p.drifted),
+            tr("library_text.drifted_how"),
             p.drifted > 0,
         ),
         line(
-            if p.offline_volumes == 1 {
-                "1 volume offline".to_owned()
-            } else {
-                format!("{} volumes offline", p.offline_volumes)
-            },
-            "Volumes none of whose sources can be reached now. Their copies still count; mark \
-             a drive Archived, Lost or Retired in the volume table.",
+            counted(
+                p.offline_volumes,
+                "library_text.volume_offline_one",
+                "library_text.volumes_offline",
+            ),
+            tr("library_text.volumes_offline_how"),
             p.offline_volumes > 0,
         ),
     ]);

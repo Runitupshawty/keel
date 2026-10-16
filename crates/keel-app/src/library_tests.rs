@@ -578,9 +578,11 @@ fn paths_map_between_library_and_real() {
     assert_eq!(locate(&srcs, &sibling), None, "whole components only");
     assert_eq!(count(1_234_567), "1,234,567");
     // QA walkthrough 2026-10-10: the Overview said "1 sources" and "1 groups".
-    assert_eq!(counted(1, "source"), "1 source");
-    assert_eq!(counted(0, "group"), "0 groups");
-    assert_eq!(counted(1_234, "group"), "1,234 groups");
+    let (source, sources) = ("library_text.source_one", "library_text.sources");
+    let (group, groups) = ("library_text.group_one", "library_text.groups");
+    assert_eq!(counted(1, source, sources), "1 source");
+    assert_eq!(counted(0, group, groups), "0 groups");
+    assert_eq!(counted(1_234, group, groups), "1,234 groups");
     assert_eq!(label_for(r"D:\Photos\"), "Photos");
 }
 
@@ -1526,4 +1528,113 @@ fn library_drop_on_a_list_tab_is_not_a_copy() {
     assert!(s.toasts.list.iter().all(|t| t.text != LOST));
     assert!(s.library.plan.is_none());
     assert!(!tmp.join("a.txt").exists() && !tmp.join("c.txt").exists());
+}
+
+/// Backlog 4: the source status lines, counts, warnings, plan summary, volume and
+/// protection texts follow the interface language.
+#[test]
+fn library_texts_in_spanish() {
+    use keel_core::{Action, Change};
+    let plan = Plan {
+        op: Op::Copy {
+            src: vec![VPath::local("/a/x.txt")],
+            dst_dir: VPath::local("/b"),
+            on_conflict: OnConflict::Skip,
+        },
+        changes: vec![Change {
+            action: Action::Copy,
+            from: VPath::local("/a/x.txt"),
+            to: Some(VPath::local("/b/x.txt")),
+            files: 3,
+            bytes: 20,
+        }],
+        warnings: vec![],
+    };
+    let protection = ProtectionSummary {
+        single_copy: 0,
+        single_domain: 0,
+        unbacked: 0,
+        drifted: 0,
+        unchecked: 5,
+        offline_volumes: 0,
+        capacity: Vec::new(),
+    };
+    let warning = Warning::SingleDomain {
+        path: VPath::local(std::env::temp_dir().join("x.jpg")),
+        files: 2,
+    };
+    let texts = || {
+        [
+            offline_text(None, OfflineReason::Unreachable),
+            when(None),
+            counted(1, "library_text.source_one", "library_text.sources"),
+            counted(3, "library_text.source_one", "library_text.sources"),
+            state_text(VolumeState::Archived).to_owned(),
+            kind_text(VolumeKind::Cloud).to_owned(),
+            protection_lines(&protection)[0].text.clone(),
+            plan_summary(&plan),
+            warning_text(&warning, &[]),
+        ]
+    };
+    let en = texts();
+    crate::i18n::set("es");
+    let es = texts();
+    crate::i18n::set("en");
+    assert_eq!(
+        en[..8],
+        [
+            "offline (last seen never)",
+            "never",
+            "1 source",
+            "3 sources",
+            "archived",
+            "Cloud",
+            "5 files not checked yet",
+            "Copy 3 files (20 B)",
+        ]
+    );
+    assert!(
+        en[8].starts_with("2 files are the only copy outside"),
+        "{}",
+        en[8]
+    );
+    assert_eq!(
+        es[..8],
+        [
+            "sin conexión (visto por última vez nunca)",
+            "nunca",
+            "1 fuente",
+            "3 fuentes",
+            "archivado",
+            "Nube",
+            "5 archivos aún sin comprobar",
+            "Copiar 3 archivos (20 B)",
+        ]
+    );
+    assert!(
+        es[8].starts_with("2 archivos son la única copia"),
+        "{}",
+        es[8]
+    );
+    assert!(es[8].ends_with("(x.jpg)"), "{}", es[8]);
+}
+
+/// Backlog 4: a library job's error toast names the job in the interface language, looked
+/// up on the UI thread before the worker runs.
+#[test]
+fn library_job_errors_name_the_job_in_spanish() {
+    let (tmp, lib, id) = fixture("job-es", false);
+    let mut s = state_with(&lib, &tmp);
+    crate::i18n::set("es");
+    s.library_cmd(0, LibCmd::DeleteFreezeConfirmed(id, 999));
+    crate::i18n::set("en");
+    let end = Instant::now() + Duration::from_secs(20);
+    let toast = loop {
+        assert!(Instant::now() < end, "timed out: the toast");
+        if let Ok(Msg::Toast(t)) = s.rx.recv_timeout(Duration::from_millis(30)) {
+            break t;
+        }
+    };
+    assert!(toast.starts_with("Eliminar congelación: "), "{toast}");
+    let _ = std::fs::remove_dir_all(&tmp);
 }

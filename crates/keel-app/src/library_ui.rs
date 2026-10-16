@@ -461,7 +461,11 @@ pub fn overview(ui: &mut egui::Ui, cx: &mut ViewCx, out: &mut Vec<Action>) {
                                     crate::i18n::tr("library_ui.groups_reclaimable")
                                         .replace(
                                             "{groups}",
-                                            &crate::library::counted(n as u64, "group"),
+                                            &crate::library::counted(
+                                                n as u64,
+                                                "library_text.group_one",
+                                                "library_text.groups",
+                                            ),
                                         )
                                         .replace("{size}", &format_size(bytes, DECIMAL)),
                                 );
@@ -485,7 +489,11 @@ pub fn overview(ui: &mut egui::Ui, cx: &mut ViewCx, out: &mut Vec<Action>) {
                             crate::i18n::tr("library_ui.sources_offline")
                                 .replace(
                                     "{sources}",
-                                    &crate::library::counted(st.sources as u64, "source"),
+                                    &crate::library::counted(
+                                        st.sources as u64,
+                                        "library_text.source_one",
+                                        "library_text.sources",
+                                    ),
                                 )
                                 .replace("{n}", &st.offline_sources.to_string()),
                         );
@@ -1200,7 +1208,11 @@ fn dup_finder(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
                     crate::i18n::tr("library_ui.groups_reclaimable")
                         .replace(
                             "{groups}",
-                            &crate::library::counted(groups.len() as u64, "group"),
+                            &crate::library::counted(
+                                groups.len() as u64,
+                                "library_text.group_one",
+                                "library_text.groups",
+                            ),
                         )
                         .replace("{size}", &format_size(reclaimable(groups), DECIMAL)),
                 );
@@ -1278,7 +1290,11 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, l: &m
                 .selected_text(lib_settings.name.as_str())
                 .show_ui(ui, |ui| {
                     for summary in &l.libraries {
-                        let sources = crate::library::counted(summary.sources as u64, "source");
+                        let sources = crate::library::counted(
+                            summary.sources as u64,
+                            "library_text.source_one",
+                            "library_text.sources",
+                        );
                         let label = format!("{} ({sources})", summary.name);
                         if ui
                             .selectable_label(summary.name == lib_settings.name, label)
