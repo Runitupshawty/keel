@@ -1,6 +1,7 @@
 //! Rotate or remove a PDF's pages from the file list: the result is a new PDF beside the
 //! source, so no existing file is ever replaced.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::pdf_merge::is_pdf;
 use anyhow::{Context, Result};
@@ -34,34 +35,38 @@ impl PagesDialog {
 
 pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<Action> {
     let remove = d.op == PageOp::Remove;
-    ui.strong(if remove {
-        "Remove pages"
+    ui.strong(tr(if remove {
+        "pdf_dialogs.remove_title"
     } else {
-        "Rotate pages"
-    });
+        "pdf_dialogs.rotate_title"
+    }));
     ui.label(d.src.file_name().unwrap_or_default().to_string_lossy());
     if !remove {
         ui.horizontal(|ui| {
-            ui.label("Turn clockwise:");
+            ui.label(tr("pdf_dialogs.turn"));
             for degrees in [90, 180, 270] {
                 ui.radio_value(&mut d.op, PageOp::Rotate(degrees), format!("{degrees}°"));
             }
         });
     }
     ui.horizontal(|ui| {
-        ui.label("Pages:");
+        ui.label(tr("pdf_dialogs.pages"));
         let hint = if remove {
             "1-3,5,7-"
         } else {
-            "1-3,5,7- (empty: every page)"
+            tr("pdf_dialogs.rotate_hint")
         };
         ui.add(egui::TextEdit::singleline(&mut d.pages).hint_text(hint));
     });
-    ui.weak("The result is a new PDF beside this one.");
+    ui.weak(tr("pdf_dialogs.pages_note"));
     let pages = d.pages.trim();
     let mut out = None;
     ui.horizontal(|ui| {
-        let label = if remove { "Remove" } else { "Rotate" };
+        let label = tr(if remove {
+            "pdf_dialogs.remove"
+        } else {
+            "pdf_dialogs.rotate"
+        });
         // The page list itself is checked by the child (parse_ranges).
         let go = ui.add_enabled(!remove || !pages.is_empty(), egui::Button::new(label));
         crate::a11y::first_focus(&go);
@@ -72,7 +77,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
                 pages: (!pages.is_empty()).then(|| pages.to_owned()),
             });
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("pdf_dialogs.cancel")).clicked();
     });
     out
 }
@@ -177,6 +182,58 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_dialogs_speak_spanish() {
+        use egui_kittest::kittest::Queryable;
+        fn found<S>(h: &egui_kittest::Harness<'_, S>) -> [bool; 9] {
+            [
+                "Dividir PDF",
+                "Girar páginas",
+                "Quitar páginas",
+                "Páginas:",
+                "Cancelar",
+                "Split PDF",
+                "Rotate pages",
+                "Remove pages",
+                "Cancel",
+            ]
+            .map(|label| h.query_by_label(label).is_some())
+        }
+        let shows = |lang: &str, op: Option<PageOp>| {
+            crate::i18n::set(lang);
+            let src = PathBuf::from("x.pdf");
+            match op {
+                Some(op) => found(&egui_kittest::Harness::new_ui_state(
+                    |ui, d: &mut PagesDialog| {
+                        super::ui(ui, d, &mut false);
+                    },
+                    PagesDialog::new(src, op),
+                )),
+                None => found(&egui_kittest::Harness::new_ui_state(
+                    |ui, d: &mut crate::pdf_split::SplitDialog| {
+                        crate::pdf_split::ui(ui, d, &mut false);
+                    },
+                    crate::pdf_split::SplitDialog::new(src),
+                )),
+            }
+        };
+        let (t, f) = (true, false);
+        assert_eq!(shows("es", None), [t, f, f, t, t, f, f, f, f]);
+        assert_eq!(
+            shows("es", Some(PageOp::Rotate(90))),
+            [f, t, f, t, t, f, f, f, f]
+        );
+        assert_eq!(
+            shows("es", Some(PageOp::Remove)),
+            [f, f, t, t, t, f, f, f, f]
+        );
+        assert_eq!(shows("en", None), [f, f, f, f, f, t, f, f, t]);
+        assert_eq!(
+            shows("en", Some(PageOp::Rotate(90))),
+            [f, f, f, f, f, f, t, f, t]
+        );
+    }
 
     fn quiet(_: Progress) {}
 
