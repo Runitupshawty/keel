@@ -1,9 +1,10 @@
-//! Joins several video or audio clips into one file with ffmpeg's concat demuxer and stream
-//! copy: no re-encoding, and never replacing an existing path.
+//! Joins several video or audio clips into one file, never replacing an existing path:
+//! matching clips with ffmpeg's concat demuxer and stream copy, others by re-encoding them
+//! through the concat filter.
 
 use anyhow::{Context, Result};
 use keel_vfs::Progress;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,8 +51,94 @@ fn streams(v: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// How many video and audio tracks `streams()` lists.
+fn counts(streams: &[String]) -> (usize, usize) {
+    let n = |kind: &str| streams.iter().filter(|s| s.starts_with(kind)).count();
+    (n("video "), n("audio "))
+}
+
+/// The first picture's size rounded down to even numbers (x264 and yuv420p need that) and
+/// its frame rate; 30 fps when ffprobe gives no usable rate.
+fn picture(v: &serde_json::Value) -> Option<(u64, u64, String)> {
+    let s = v["streams"].as_array()?.iter().find(|s| {
+        s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64() != Some(1)
+    })?;
+    let even = |key: &str| s[key].as_u64().map(|n| (n & !1).max(2));
+    let rate = s["r_frame_rate"]
+        .as_str()
+        .filter(|r| {
+            let fps = r
+                .split_once('/')
+                .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?));
+            fps.is_some_and(|f| f > 0.0 && f <= 240.0)
+        })
+        .unwrap_or("30");
+    Some((even("width")?, even("height")?, rate.to_string()))
+}
+
+/// The `-filter_complex` that scales and pads every clip's picture to `video` (width,
+/// height, rate), resamples its sound to 48 kHz stereo, and concatenates the `n` clips.
+fn re_encode_filter(n: usize, video: Option<(u64, u64, &str)>, audio: bool) -> String {
+    let mut f = String::new();
+    let mut pads = String::new();
+    for i in 0..n {
+        if let Some((w, h, r)) = video {
+            f += &format!(
+                "[{i}:V:0]scale={w}:{h}:force_original_aspect_ratio=decrease,\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={r},format=yuv420p[v{i}];"
+            );
+            pads += &format!("[v{i}]");
+        }
+        if audio {
+            f += &format!(
+                "[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];"
+            );
+            pads += &format!("[a{i}]");
+        }
+    }
+    let (v, a) = (u8::from(video.is_some()), u8::from(audio));
+    let outs = format!(
+        "{}{}",
+        if v == 1 { "[v]" } else { "" },
+        if a == 1 { "[a]" } else { "" }
+    );
+    f + &pads + &format!("concat=n={n}:v={v}:a={a}{outs}")
+}
+
+/// ffmpeg's arguments to re-encode `src` through `filter` into `output`; `x264` picks libx264
+/// over the always-built mpeg4.
+fn re_encode_args(
+    src: &[PathBuf],
+    filter: String,
+    video: bool,
+    audio: bool,
+    x264: bool,
+    output: &Path,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-y"].map(Into::into).into();
+    for path in src {
+        args.extend(["-i".into(), path.clone().into()]);
+    }
+    args.extend(["-filter_complex".into(), filter.into()]);
+    let mut rest: Vec<&str> = Vec::new();
+    if video {
+        rest.extend(["-map", "[v]"]);
+        rest.extend(match x264 {
+            true => &["-c:v", "libx264", "-crf", "23", "-preset", "medium"][..],
+            false => &["-c:v", "mpeg4", "-q:v", "5"],
+        });
+    }
+    if audio {
+        rest.extend(["-map", "[a]", "-c:a", "aac", "-b:a", "160k"]);
+    }
+    rest.extend(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]);
+    args.extend(rest.into_iter().map(OsString::from));
+    args.push(output.into());
+    args
+}
+
 /// Creates the first free `<stem> - joined[ N].<ext>` beside `first` with `create_new`.
-fn reserve_output(first: &Path) -> std::io::Result<PathBuf> {
+fn reserve_output(first: &Path, ext: Option<&OsStr>) -> std::io::Result<PathBuf> {
     let stem = first
         .file_stem()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "file has no name"))?;
@@ -61,7 +148,7 @@ fn reserve_output(first: &Path) -> std::io::Result<PathBuf> {
         if number > 1 {
             name.push(format!(" {number}"));
         }
-        if let Some(ext) = first.extension() {
+        if let Some(ext) = ext {
             name.push(".");
             name.push(ext);
         }
@@ -140,7 +227,8 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
         total_items: 1,
         ..Progress::default()
     };
-    let mut first: Option<Vec<String>> = None;
+    let mut clips: Vec<Vec<String>> = Vec::new();
+    let mut size = None;
     let mut total = 0.0;
     for path in src {
         let name = name_of(path);
@@ -155,56 +243,108 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
         let v = keel_core::ffprobe_json(path).with_context(|| format!("Could not read {name}"))?;
         total += keel_core::parse_probe(&v).duration_ms.unwrap_or(0) as f64 / 1000.0;
         let these = streams(&v);
-        anyhow::ensure!(!these.is_empty(), "{name} has no video or audio to join");
-        match &first {
-            None => first = Some(these),
-            Some(want) => anyhow::ensure!(
-                *want == these,
-                "{name} does not match {}: it has {}, not {}; join only clips with the same \
-                 codecs, picture size and sound format",
-                name_of(&src[0]),
-                these.join(", "),
-                want.join(", ")
-            ),
+        anyhow::ensure!(
+            counts(&these) != (0, 0),
+            "{name} has no video or audio to join"
+        );
+        if clips.is_empty() {
+            size = picture(&v);
         }
+        clips.push(these);
         anyhow::ensure!(!cancelled(), "operation cancelled");
     }
-    let output = reserve_output(&src[0])
+    let copy = clips.iter().all(|c| *c == clips[0]);
+    let first = name_of(&src[0]);
+    let (video, audio) = counts(&clips[0]);
+    let (video, audio) = (video > 0, audio > 0);
+    if !copy {
+        for (path, c) in src.iter().zip(&clips) {
+            let name = name_of(path);
+            let (v, a) = counts(c);
+            anyhow::ensure!(
+                v <= 1 && a <= 1,
+                "{name} does not match {first} and has {v} video and {a} sound tracks; only \
+                 clips with at most one of each can be joined by re-encoding"
+            );
+            anyhow::ensure!(
+                (v > 0) == video,
+                "{name} has {} and {first} has{}; join clips that all have a picture or all \
+                 have none",
+                if v > 0 { "a picture" } else { "no picture" },
+                if video { "" } else { " none" }
+            );
+            anyhow::ensure!(
+                (a > 0) == audio,
+                "{name} has {} and {first} has{}; join clips that all have sound or all have \
+                 none",
+                if a > 0 { "sound" } else { "no sound" },
+                if audio { "" } else { " none" }
+            );
+        }
+    }
+    let ext = match (copy, video) {
+        (true, _) => src[0].extension(),
+        (false, true) => Some(OsStr::new("mp4")),
+        (false, false) => Some(OsStr::new("m4a")),
+    };
+    let output = reserve_output(&src[0], ext)
         .with_context(|| format!("Could not create the output for {}", src[0].display()))?;
     let out_name = name_of(&output);
-    let result = (|| -> Result<()> {
-        let list_path = write_list(&list).context("Could not write the list of files to join")?;
+    let result = if copy {
+        (|| -> Result<()> {
+            let list_path =
+                write_list(&list).context("Could not write the list of files to join")?;
+            let n = src.len();
+            progress.current = format!("Joining {n} files");
+            report(progress.clone());
+            let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-y", "-f", "concat"]
+                .into_iter()
+                .chain(["-safe", "0", "-i"])
+                .map(OsString::from)
+                .collect();
+            args.push(list_path.clone().into());
+            // `V` is video that is not cover art; data tracks such as timecode are not mapped.
+            let maps = ["-map", "0:V?", "-map", "0:a?", "-map", "0:s?"];
+            let rest = [
+                "-c",
+                "copy",
+                "-ignore_unknown",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+            ];
+            args.extend(maps.into_iter().chain(rest).map(OsString::from));
+            args.push(output.clone().into());
+            let joined = crate::video_convert::convert(&ffmpeg, &args, cancel, |us| {
+                if total > 0.0 {
+                    let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
+                    progress.current = format!("Joining {n} files ({percent:.0}%)");
+                    report(progress.clone());
+                }
+            });
+            let _ = std::fs::remove_file(&list_path);
+            joined
+        })()
+    } else {
         let n = src.len();
-        progress.current = format!("Joining {n} files");
+        progress.current = format!("Re-encoding {n} files");
         report(progress.clone());
-        let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-y", "-f", "concat"]
-            .into_iter()
-            .chain(["-safe", "0", "-i"])
-            .map(OsString::from)
-            .collect();
-        args.push(list_path.clone().into());
-        // `V` is video that is not cover art; data tracks such as timecode are not mapped.
-        let maps = ["-map", "0:V?", "-map", "0:a?", "-map", "0:s?"];
-        let rest = [
-            "-c",
-            "copy",
-            "-ignore_unknown",
-            "-progress",
-            "pipe:1",
-            "-nostats",
-        ];
-        args.extend(maps.into_iter().chain(rest).map(OsString::from));
-        args.push(output.clone().into());
-        let joined = crate::video_convert::convert(&ffmpeg, &args, cancel, |us| {
+        let picture = size.as_ref().map(|(w, h, r)| (*w, *h, r.as_str()));
+        anyhow::ensure!(
+            !video || picture.is_some(),
+            "Could not read the picture size of {first}"
+        );
+        let filter = re_encode_filter(n, picture, audio);
+        let x264 = crate::video_convert::has_encoder(&ffmpeg, "libx264");
+        let args = re_encode_args(src, filter, video, audio, x264, &output);
+        crate::video_convert::convert(&ffmpeg, &args, cancel, |us| {
             if total > 0.0 {
                 let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
-                progress.current = format!("Joining {n} files ({percent:.0}%)");
+                progress.current = format!("Re-encoding {n} files ({percent:.0}%)");
                 report(progress.clone());
             }
-        });
-        let _ = std::fs::remove_file(&list_path);
-        joined
-    })();
+        })
+    };
     if let Err(e) = result {
         let _ = std::fs::remove_file(&output);
         return Err(e).with_context(|| format!("Could not join into {out_name}"));
@@ -272,19 +412,139 @@ mod tests {
         assert_eq!(names(dir.path()), ["a - joined.mp4", "a.mp4", "b.mp4"]);
     }
 
+    /// The output's picture size and duration in ms.
+    fn size_and_ms(path: &Path) -> (String, u64) {
+        let v = keel_core::ffprobe_json(path).unwrap();
+        let (w, h, _) = picture(&v).unwrap();
+        (
+            format!("{w}x{h}"),
+            keel_core::parse_probe(&v).duration_ms.unwrap(),
+        )
+    }
+
     #[test]
-    fn join_refuses_clips_that_do_not_match() {
+    fn joins_clips_of_different_sizes_by_re_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(a) = clip(dir.path(), "a.mov", "320x240") else {
+            return;
+        };
+        let b = clip(dir.path(), "b.mp4", "160x120").unwrap();
+        let name = run(&[a, b], &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(name, "a - joined.mp4");
+        let out = dir.path().join(&name);
+        let (size, ms) = size_and_ms(&out);
+        assert_eq!(size, "320x240");
+        assert!((1700..=2400).contains(&ms), "{ms} ms");
+        let v = keel_core::ffprobe_json(&out).unwrap();
+        let kinds: Vec<_> = streams(&v).iter().map(|s| s[..5].to_string()).collect();
+        assert_eq!(kinds, ["video", "audio"]);
+        assert_eq!(names(dir.path()), ["a - joined.mp4", "a.mov", "b.mp4"]);
+    }
+
+    #[test]
+    fn joins_audio_files_of_different_formats_by_re_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let tone = ["-f", "lavfi", "-i", "sine=frequency=440:duration=1"];
+        let Some(mp3) = make(
+            dir.path(),
+            "a.mp3",
+            &[&tone[..], &["-c:a", "libmp3lame"]].concat(),
+        ) else {
+            return;
+        };
+        let wav = make(dir.path(), "b.wav", &[&tone[..], &["-ac", "1"]].concat()).unwrap();
+        let name = run(&[mp3, wav], &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(name, "a - joined.m4a");
+        let v = keel_core::ffprobe_json(&dir.path().join(&name)).unwrap();
+        let ms = keel_core::parse_probe(&v).duration_ms.unwrap();
+        assert!((1700..=2400).contains(&ms), "{ms} ms");
+        assert_eq!(streams(&v), ["audio aac 48000 Hz 2 channels"]);
+    }
+
+    #[test]
+    fn refuses_a_mix_of_clips_with_and_without_sound() {
         let dir = tempfile::tempdir().unwrap();
         let Some(a) = clip(dir.path(), "a.mp4", "64x48") else {
             return;
         };
-        let b = clip(dir.path(), "b.mp4", "32x24").unwrap();
+        let b = make(
+            dir.path(),
+            "b.mp4",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x48:rate=25",
+                "-c:v",
+                "mpeg4",
+            ],
+        )
+        .unwrap();
         let err = run(&[a, b], &|_| {}, &AtomicBool::new(false)).unwrap_err();
         assert!(
-            format!("{err:#}").contains("b.mp4 does not match a.mp4"),
+            format!("{err:#}").contains(
+                "b.mp4 has no sound and a.mp4 has; join clips that all have sound or all have none"
+            ),
             "{err:#}"
         );
         assert_eq!(names(dir.path()), ["a.mp4", "b.mp4"]);
+    }
+
+    #[test]
+    fn re_encode_filter_scales_pads_and_concats_every_clip() {
+        let both = re_encode_filter(2, Some((320, 240, "25/1")), true);
+        let v = |i: usize| {
+            format!(
+                "[{i}:V:0]scale=320:240:force_original_aspect_ratio=decrease,\
+                 pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=25/1,format=yuv420p[v{i}];"
+            )
+        };
+        let a = |i: usize| {
+            format!(
+                "[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];"
+            )
+        };
+        assert_eq!(
+            both,
+            format!(
+                "{}{}{}{}[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]",
+                v(0),
+                a(0),
+                v(1),
+                a(1)
+            )
+        );
+        assert_eq!(
+            re_encode_filter(2, None, true),
+            format!("{}{}[a0][a1]concat=n=2:v=0:a=1[a]", a(0), a(1))
+        );
+        assert!(re_encode_filter(3, Some((2, 2, "30")), false)
+            .ends_with("[v0][v1][v2]concat=n=3:v=1:a=0[v]"));
+        let args = re_encode_args(
+            &[PathBuf::from("a.mp4"), PathBuf::from("b.mp4")],
+            "F".into(),
+            true,
+            true,
+            false,
+            Path::new("o.mp4"),
+        );
+        let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args.join(" "),
+            "-hide_banner -nostdin -y -i a.mp4 -i b.mp4 -filter_complex F -map [v] -c:v mpeg4 \
+             -q:v 5 -map [a] -c:a aac -b:a 160k -movflags +faststart -progress pipe:1 -nostats \
+             o.mp4"
+        );
+    }
+
+    #[test]
+    fn picture_rounds_to_even_and_falls_back_to_30_fps() {
+        let v = serde_json::json!({"streams": [
+            {"codec_type": "video", "width": 300, "height": 300, "r_frame_rate": "25/1",
+             "disposition": {"attached_pic": 1}},
+            {"codec_type": "video", "width": 641, "height": 361, "r_frame_rate": "0/0"},
+        ]});
+        assert_eq!(picture(&v), Some((640, 360, "30".to_string())));
     }
 
     #[test]
