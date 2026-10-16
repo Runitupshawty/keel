@@ -1,7 +1,8 @@
 //! **Largest files**: the top N files of the scan, in a size range.
 
-use super::{changed, error_line, file_table, size_text, Outcome, SizeFields};
+use super::{changed, counted, error_line, file_table, size_text, Outcome, SizeFields};
 use crate::a11y::Named;
+use crate::i18n::tr;
 use keel_vfs::du::analysis::FileRow;
 use keel_vfs::du::{largest::largest, Tree};
 use std::sync::Arc;
@@ -48,9 +49,9 @@ impl State {
 pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outcome> {
     let mut apply = changed(&mut state.seen, tree);
     ui.horizontal_wrapped(|ui| {
-        ui.label("Top");
+        ui.label(tr("du_tabs.top"));
         let r = ui.add(egui::DragValue::new(&mut state.top).range(1..=100_000));
-        apply |= r.named("Number of files").changed();
+        apply |= r.named(tr("du_tabs.number_of_files")).changed();
         let (edited, _) = state.size.ui(ui);
         apply |= edited;
     });
@@ -61,7 +62,7 @@ pub fn ui(ui: &mut egui::Ui, tree: &Arc<Tree>, state: &mut State) -> Option<Outc
     let total: u64 = state.rows.iter().map(|r| r.bytes).sum();
     ui.label(format!(
         "{}, {}",
-        crate::library::counted(state.rows.len() as u64, "file"),
+        counted(state.rows.len() as u64, "du_tabs.file_one", "du_tabs.files"),
         size_text(total)
     ));
     file_table(ui, "du-largest", &state.rows, None).map(Outcome::Select)
