@@ -406,6 +406,13 @@ pub fn commands() -> Vec<Command> {
         )
         .ctx(),
         cmd("file.merge_pdfs", "Merge PDFs…", MergePdfs, &[]).ctx(),
+        cmd(
+            "file.images_to_pdf",
+            "Make PDF from images…",
+            ImagesToPdf,
+            &[],
+        )
+        .ctx(),
         cmd("file.split_pdf", "Split PDF…", SplitPdf, &[]).ctx(),
         cmd(
             "file.rotate_pdf_pages",

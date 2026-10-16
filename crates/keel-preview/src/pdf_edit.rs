@@ -326,6 +326,36 @@ pub fn pdf_to_images_cancellable(
     }
 }
 
+/// `images_to_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it
+/// and pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+pub fn images_to_pdf_cancellable(
+    inputs: &[PathBuf],
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => from_images_in_child(&program, inputs, out, cancel),
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => crate::images_to_pdf(inputs, out),
+    }
+}
+
+/// Runs `program --pdf-from-images-child out inputs...` until it exits or `cancel` is set.
+fn from_images_in_child(
+    program: &Path,
+    inputs: &[PathBuf],
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let mut args = vec![crate::pdf::FROM_IMAGES_ARG.as_ref(), out.as_os_str()];
+    args.extend(inputs.iter().map(|p| p.as_os_str()));
+    count_in_child(program, &args, out, "the PDF maker", cancel)
+}
+
 /// Runs `program --pdf-images-child input out_dir dpi [ranges]` until it exits or `cancel`
 /// is set.
 fn images_in_child(
@@ -874,6 +904,29 @@ mod tests {
         assert_eq!(lines, expect);
         let lines = super::images_in_child(&child, &input, None, &out, 72, &cancel).unwrap();
         assert_eq!(lines.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_images_child_args_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        // The child prints how many arguments it got, as the page count.
+        let child = fake_child(dir.path(), r#"echo $#"#);
+        let out = dir.path().join("out.pdf");
+        let inputs = [dir.path().join("a.png"), dir.path().join("b.png")];
+        let cancel = Default::default();
+        let pages = super::from_images_in_child(&child, &inputs, &out, &cancel).unwrap();
+        assert_eq!(pages, 4, "flag, out and both inputs");
+        let echo = fake_child(dir.path(), r#"printf '%s|' "$@"; exit 2"#);
+        let error = super::from_images_in_child(&echo, &inputs, &out, &cancel).unwrap_err();
+        let expect = format!(
+            "{}|{}|{}|{}|",
+            crate::pdf::FROM_IMAGES_ARG,
+            out.display(),
+            inputs[0].display(),
+            inputs[1].display()
+        );
+        assert_eq!(error, expect);
     }
 
     #[test]

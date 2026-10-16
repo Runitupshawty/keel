@@ -71,7 +71,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut MergeDialog, cancel: &mut bool) -> Option<A
 }
 
 /// `name` as a file name ending in `.pdf`; empty names and paths are refused.
-fn output_name(name: &str) -> Result<String> {
+pub(crate) fn output_name(name: &str) -> Result<String> {
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "Enter a name for the merged PDF");
     anyhow::ensure!(
@@ -95,7 +95,7 @@ fn output_name(name: &str) -> Result<String> {
 
 /// Creates the first free `name`, `stem 2.pdf`, `stem 3.pdf`… in `dir` with `create_new`,
 /// so no existing file is ever chosen; the empty file is ours to replace.
-fn reserve(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn reserve(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     let stem = &name[..name.len() - ".pdf".len()];
     for number in 1.. {
         let p = match number {
