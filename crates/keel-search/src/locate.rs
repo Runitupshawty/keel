@@ -24,6 +24,15 @@ impl Locate {
 
 impl Searcher for Locate {
     fn query(&self, query: &Query) -> anyhow::Result<Vec<Hit>> {
+        // locate cannot read Everything's language: walk the folder, or evaluate it over
+        // the paths holding its lead word (always `-i`; keel-query decides case).
+        if crate::walkindex::needs_query(query) {
+            return crate::walk_query::query_candidates("locate", query, |word| {
+                let mut command = Command::new(self.0);
+                command.args(["-i", "--", word]);
+                command
+            });
+        }
         let mut command = Command::new(self.0);
         if !query.match_case {
             command.arg("-i");

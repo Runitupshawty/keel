@@ -2,7 +2,7 @@
 //! that needs it (functions, `|`, `!`, `< >`) with keel-query against each walked entry.
 
 use std::cell::OnceCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::walkindex::{meta_of, query_options, time_of, Meta, NO_TIME};
 use crate::{Hit, Query};
@@ -14,36 +14,43 @@ const MAX_SET_ROWS: usize = 250_000;
 #[cfg(test)]
 const MAX_SET_ROWS: usize = 20;
 
-/// A walked entry as keel-query sees it; the path and the metadata are read only when
-/// the evaluator asks for them.
+/// Spotlight and locate read at most this many candidate paths for one lead word.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_CANDIDATES: usize = 200_000;
+
+/// A walked or listed entry as keel-query sees it; the path string and the metadata are
+/// read only when the evaluator asks for them.
 struct FsRow {
-    entry: ignore::DirEntry,
+    path: PathBuf,
     name: String,
-    path: OnceCell<String>,
+    path_str: OnceCell<String>,
     meta: OnceCell<Option<Meta>>,
 }
 
 impl FsRow {
-    fn new(entry: ignore::DirEntry) -> Self {
+    fn new(path: PathBuf) -> Self {
         Self {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            entry,
-            path: OnceCell::new(),
+            name: (path.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path,
+            path_str: OnceCell::new(),
             meta: OnceCell::new(),
         }
     }
 
     fn meta(&self) -> Option<Meta> {
         *self.meta.get_or_init(|| {
-            let md = self.entry.metadata().ok()?;
-            Some(meta_of(&md, self.entry.path()))
+            // Not following links, like ignore's `DirEntry::metadata`; `meta_of` follows.
+            let md = std::fs::symlink_metadata(&self.path).ok()?;
+            Some(meta_of(&md, &self.path))
         })
     }
 
     fn hit(&self) -> Option<Hit> {
         let m = self.meta()?;
         Some(Hit {
-            path: keel_vfs::VPath::local(self.entry.path()),
+            path: keel_vfs::VPath::local(&self.path),
             is_dir: m.is_dir,
             size: m.size,
             modified: time_of(m.mtime),
@@ -57,15 +64,12 @@ impl keel_query::Props for FsRow {
         &self.name
     }
     fn path(&self) -> &str {
-        self.path
-            .get_or_init(|| self.entry.path().to_string_lossy().into_owned())
+        self.path_str
+            .get_or_init(|| self.path.to_string_lossy().into_owned())
     }
     fn is_dir(&self) -> bool {
-        match self.entry.file_type() {
-            // A link counts as what it points at.
-            Some(t) if !t.is_symlink() => t.is_dir(),
-            _ => self.meta().is_some_and(|m| m.is_dir),
-        }
+        // A link counts as what it points at.
+        self.meta().is_some_and(|m| m.is_dir)
     }
     fn size(&self) -> Option<u64> {
         self.meta().filter(|m| !m.is_dir).map(|m| m.size)
@@ -97,20 +101,42 @@ impl keel_query::Props for FsRow {
     }
 }
 
+fn parse(query: &Query) -> anyhow::Result<keel_query::Query> {
+    keel_query::parse(&query.text, &query_options(query)).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// Walks `root` (skipping hidden and git-ignored entries, like [`crate::walk`]) and keeps
 /// the entries `query` matches with keel-query, in walk order, up to `query.max`.
 pub(crate) fn walk_query(root: &Path, query: &Query) -> anyhow::Result<Vec<Hit>> {
+    let parsed = parse(query)?;
+    let rows = (ignore::WalkBuilder::new(root).build().flatten())
+        .filter(|e| e.depth() > 0)
+        .map(|e| FsRow::new(e.into_path()));
+    eval_rows(rows, &parsed, query)
+}
+
+/// Keeps the `paths` that `query` matches with keel-query, in the order given, up to
+/// `query.max`; a path that cannot be read (a stale index entry) is skipped.
+pub(crate) fn eval_paths(
+    paths: impl Iterator<Item = PathBuf>,
+    query: &Query,
+) -> anyhow::Result<Vec<Hit>> {
+    let parsed = parse(query)?;
+    let rows = paths.map(FsRow::new).filter(|r| r.meta().is_some());
+    eval_rows(rows, &parsed, query)
+}
+
+fn eval_rows(
+    rows: impl Iterator<Item = FsRow>,
+    parsed: &keel_query::Query,
+    query: &Query,
+) -> anyhow::Result<Vec<Hit>> {
     use keel_query::Props as _;
-    let parsed = keel_query::parse(&query.text, &query_options(query))
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let max = query.max as usize;
     if max == 0 {
         return Ok(Vec::new());
     }
-    let rows = (ignore::WalkBuilder::new(root).build().flatten())
-        .filter(|e| e.depth() > 0)
-        .map(FsRow::new)
-        .filter(|r| !query.folders_only || r.is_dir());
+    let rows = rows.filter(|r| !query.folders_only || r.is_dir());
     if let Some(mut pass) = parsed.set_pass() {
         let mut all = Vec::new();
         for r in rows.filter(|r| parsed.matches(r)) {
@@ -135,6 +161,64 @@ pub(crate) fn walk_query(root: &Path, query: &Query) -> anyhow::Result<Vec<Hit>>
         .filter_map(|r| r.hit())
         .take(max)
         .collect())
+}
+
+/// The longest wildcard-free run (two characters or more) of a plain name word every match
+/// must contain: only terms ANDed at the top level count, never ones under `|` or `!`.
+pub(crate) fn lead_word(parsed: &keel_query::Query) -> Option<String> {
+    fn runs(e: &keel_query::Expr, out: &mut Vec<String>) {
+        match e {
+            keel_query::Expr::And(v) => v.iter().for_each(|e| runs(e, out)),
+            keel_query::Expr::Term(t)
+                if t.function.is_none()
+                    && t.modifiers.is_empty()
+                    && t.items.len() == 1
+                    && t.items[0].op.is_none()
+                    && !t.items[0].text.contains(['/', '\\']) =>
+            {
+                let text = &t.items[0].text;
+                if let Some(run) = (text.split(['*', '?'])).max_by_key(|r| r.chars().count()) {
+                    out.push(run.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    runs(&parsed.ast().expr, &mut out);
+    (out.into_iter())
+        .filter(|r| r.chars().count() >= 2)
+        .max_by_key(|r| r.chars().count())
+}
+
+/// Spotlight's and locate's search for a query in Everything's language: a walk of the
+/// folder in scope (a typed `in:` or the pane's), else the backend's paths for a lead word
+/// (from `command`) evaluated with keel-query.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn query_candidates(
+    backend: &str,
+    query: &Query,
+    command: impl FnOnce(&str) -> std::process::Command,
+) -> anyhow::Result<Vec<Hit>> {
+    let (within, text) = crate::scope(query);
+    let query = Query {
+        text,
+        ..query.clone()
+    };
+    if let Some(dir) = within {
+        return crate::try_walk(&dir, &query);
+    }
+    // shortcut: mdfind -name and locate match the word as typed, so with Match Diacritics
+    // off a lead word `cafe` misses `café`; upgrade by asking both spellings.
+    let word = lead_word(&parse(&query)?).ok_or_else(|| {
+        anyhow::anyhow!("{backend} needs a plain name word or a folder (in:) for this search")
+    })?;
+    let paths = crate::command_paths(command(&word), MAX_CANDIDATES)?;
+    anyhow::ensure!(
+        paths.len() <= MAX_CANDIDATES,
+        "too many files match `{word}`; add a longer word or a folder"
+    );
+    eval_paths(paths.into_iter(), &query)
 }
 
 #[cfg(test)]
@@ -246,6 +330,43 @@ mod tests {
             assert!(err.contains("cannot read"), "{text}: {err}");
             assert!(walk(&root, &q).is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn lead_word_takes_a_required_plain_word() {
+        let lead = |text: &str| {
+            let parsed = super::parse(&Query {
+                text: text.into(),
+                ..Query::default()
+            })
+            .unwrap();
+            super::lead_word(&parsed)
+        };
+        assert_eq!(lead("report ext:pdf").as_deref(), Some("report"));
+        assert_eq!(lead("*.pdf size:>1mb").as_deref(), Some(".pdf"));
+        for text in [
+            "a|b ext:pdf",
+            "!draft ext:pdf",
+            "<foo bar>|baz ext:x",
+            "dir/file ext:x",
+            "ext:pdf",
+        ] {
+            assert_eq!(lead(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn eval_paths_matches_functions_over_given_paths() {
+        let root = tree("eval");
+        let paths = ["a.txt", "b.txt", "c.pdf", "gone.txt"].map(|n| root.join(n));
+        let q = Query {
+            text: "ext:txt size:>1kb".into(),
+            ..Query::default()
+        };
+        let hits = super::eval_paths(paths.into_iter(), &q).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.display().ends_with("b.txt"));
     }
 
     #[test]

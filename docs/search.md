@@ -29,8 +29,14 @@ everything Everything supports keeps working there.
 > own filters (`tag:`, `camera:`, `taken:`, `has:gps`, `w:`, `h:`, `duration:`, `modified:`,
 > `content:`) narrow the records first but cannot sit inside `|`, `!` or `< >`. A word with an
 > unknown `key:` (`Re: invoice`, `http://a`) stays a plain library word. Other library
-> queries keep the syntax described in [Library](library.md). The other backends (the NTFS index,
-> folder indexes, Spotlight, locate, ETP) do not use it yet; they move over in a following change.
+> queries keep the syntax described in [Library](library.md). Spotlight (macOS) and locate
+> (Linux) evaluate it too: with a folder in scope (a typed `in:` or the pane's folder) they walk
+> that folder; otherwise they ask `mdfind -name` or `locate -i` for the longest plain name word
+> every match must contain (`report` in `report ext:pdf`, `.pdf` in `*.pdf size:>1mb`) and keep the
+> paths that match the whole query. A query with no such word (`ext:pdf`, `a|b ext:pdf`) and no
+> folder says so, and a word matching more than 200,000 paths asks for a longer word or a folder.
+> Plain Spotlight and locate queries keep each tool's own matching. The other backends (the NTFS
+> index, folder indexes, ETP) do not use it yet; they move over in a following change.
 
 ## Terms and operators
 
