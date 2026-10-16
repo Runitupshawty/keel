@@ -681,8 +681,8 @@ pub fn pdf_to_text(input: &Path, pages: Option<&str>, out: &Path) -> Result<u32,
         for &index in &listed {
             let failed = |error: PdfiumError| format!("page {}: {error}", u32::from(index) + 1);
             let page = doc.pages().get(index).map_err(failed)?;
-            let mut text = page.text().map_err(failed)?.all().replace("\r\n", "\n");
-            text = text.replace('\r', "\n");
+            let mut text = page_text(&doc, &page, MAX_TEXT_BYTES - total)
+                .map_err(|error| format!("page {}: {error}", u32::from(index) + 1))?;
             text.push('\x0c');
             total += text.len() as u64;
             if total > MAX_TEXT_BYTES {
@@ -695,6 +695,53 @@ pub fn pdf_to_text(input: &Path, pages: Option<&str>, out: &Path) -> Result<u32,
         writer.flush().map_err(|error| error.to_string())
     })?;
     Ok(listed.len() as u32)
+}
+
+/// Every character of `page` as text, line ends as `\n`; refused, before anything is read,
+/// when it could pass `budget` bytes. Not `text().all()`: that clips to the rotated page box
+/// and drops the whole page on one bad UTF-16 unit.
+fn page_text(doc: &PdfDocument, page: &PdfPage, budget: u64) -> Result<String, String> {
+    struct Closed<'a>(&'a dyn PdfiumLibraryBindings, FPDF_TEXTPAGE);
+    impl Drop for Closed<'_> {
+        fn drop(&mut self) {
+            self.0.FPDFText_ClosePage(self.1);
+        }
+    }
+    let b = doc.bindings();
+    let tp = b.FPDFText_LoadPage(b.get_handle_from_page(page));
+    if tp.is_null() {
+        return Err("cannot read its text".into());
+    }
+    let tp = Closed(b, tp);
+    let n = b.FPDFText_CountChars(tp.1);
+    let Ok(count) = u64::try_from(n) else {
+        return Err("cannot count its characters".into());
+    };
+    // A UTF-16 unit is at most 3 UTF-8 bytes.
+    if count * 3 > budget {
+        return Err("the text is over 256 MiB".into());
+    }
+    let mut buf = vec![0u16; count as usize + 1];
+    b.FPDFText_GetText(tp.1, 0, n, buf.as_mut_ptr());
+    drop(tp);
+    // The last unit stays 0, so there is always a NUL to cut at.
+    let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+    Ok(unix_lines(&String::from_utf16_lossy(&buf[..end])))
+}
+
+/// `s` with `\r\n` and a lone `\r` as `\n`, in one pass.
+fn unix_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            chars.next_if_eq(&'\n');
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Writes page `page` (1-based) of `doc` to the new PNG `out` at `dpi`, scaled down so no
@@ -1382,6 +1429,71 @@ mod tests {
         }
         assert!(pdf_to_text(&corrupt(), None, &out).is_err());
         assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn text_of_a_rotated_page_is_whole() {
+        use pdfium_render::prelude::*;
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let rotated = dir.path().join("rotated.pdf");
+        {
+            let _pdfium = crate::pdf::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut doc = super::pdfium().unwrap().create_new_pdf().unwrap();
+            let font = doc.fonts_mut().helvetica();
+            let mut page = doc
+                .pages_mut()
+                .create_page_at_end(PdfPagePaperSize::Custom(
+                    PdfPoints::new(612.0),
+                    PdfPoints::new(792.0),
+                ))
+                .unwrap();
+            for (y, text) in [(750.0, "TopLine"), (50.0, "BottomLine")] {
+                page.objects_mut()
+                    .create_text_object(
+                        PdfPoints::new(72.0),
+                        PdfPoints::new(y),
+                        text,
+                        font,
+                        PdfPoints::new(12.0),
+                    )
+                    .unwrap();
+            }
+            page.set_rotation(PdfPageRenderRotation::Degrees90);
+            doc.save_to_file(&rotated).unwrap();
+        }
+        let out = dir.path().join("rotated.txt");
+        assert_eq!(pdf_to_text(&rotated, None, &out), Ok(1));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("TopLine"), "{text:?}");
+        assert!(text.contains("BottomLine"), "{text:?}");
+    }
+
+    #[test]
+    fn text_cap_is_checked_before_reading() {
+        if !ready() {
+            return;
+        }
+        let _pdfium = crate::pdf::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = super::pdfium()
+            .unwrap()
+            .load_pdf_from_file(&sample(), None)
+            .unwrap();
+        let page = doc.pages().get(0).unwrap();
+        assert!(super::page_text(&doc, &page, u64::MAX)
+            .unwrap()
+            .contains("Keel"));
+        let error = super::page_text(&doc, &page, 1).unwrap_err();
+        assert!(error.contains("256 MiB"), "{error}");
+    }
+
+    #[test]
+    fn page_text_keeps_crlf_as_one_line_end() {
+        assert_eq!(super::unix_lines("a\r\nb\rc"), "a\nb\nc");
+        assert_eq!(super::unix_lines("\r\r\n\n\r"), "\n\n\n\n");
+        assert_eq!(super::unix_lines("no breaks"), "no breaks");
     }
 
     #[test]
