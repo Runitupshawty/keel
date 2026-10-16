@@ -2284,6 +2284,18 @@ impl AppState {
         if !self.library.is_open() {
             return Some(action);
         }
+        // A drop on a file list tab only adds rows (never LOST, never a copy): library paths
+        // go as their real paths; one with none stays and is refused as not local.
+        if let Action::Drop { paths, from, dst } = &action {
+            if self.tab(p).filelist.is_some() {
+                let sources = &self.library.sources;
+                let paths = (paths.iter())
+                    .map(|x| real_of(sources, x).unwrap_or_else(|| x.clone()))
+                    .collect();
+                let (from, dst) = (from.clone(), dst.clone());
+                return Some(Action::Drop { paths, from, dst });
+            }
+        }
         let in_library = self.tab(p).dir.scheme == vlib::SCHEME;
         let targets: Vec<VPath> = (self.tab(p).targets().iter())
             .map(|e| e.path.clone())

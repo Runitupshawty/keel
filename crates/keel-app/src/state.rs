@@ -2586,11 +2586,15 @@ impl AppState {
                 from_clipboard,
             } => self.start_transfer(op, conflict, from_clipboard),
             Action::Drop { paths, from, dst } => {
-                if paths.is_empty() || from.as_ref().is_some_and(|(_, dir)| *dir == dst) {
+                if paths.is_empty() {
                     return;
                 }
                 if self.tab(p).filelist.is_some() {
-                    // A drop on a file list adds rows; it never copies or moves files.
+                    // A drop on a file list adds rows; it never copies or moves files. A drag
+                    // from a pane browsing the list's folder still adds; only its own rows don't.
+                    if from.as_ref().is_some_and(|(pane, _)| *pane == p) {
+                        return;
+                    }
                     let local: Vec<_> = paths.iter().filter_map(VPath::to_local_path).collect();
                     if local.len() < paths.len() {
                         self.toasts.error(tr("menu.add_local_only"));
@@ -2598,6 +2602,9 @@ impl AppState {
                     if !local.is_empty() {
                         self.add_paths(p, local);
                     }
+                    return;
+                }
+                if from.as_ref().is_some_and(|(_, dir)| *dir == dst) {
                     return;
                 }
                 if self.tab(p).is_search() && self.tab(p).dir == dst {
@@ -2811,6 +2818,10 @@ impl AppState {
             | Action::ExtractTo
             | Action::ExtractToOther => self.extract_targets(p, action),
             Action::Extract { src, dst } => {
+                // A file list tab only adds rows; archive entries are not local files.
+                if self.tab(p).filelist.is_some() {
+                    return self.toasts.error(tr("menu.add_local_only"));
+                }
                 // A drag that ends where it started (inside the archive): nothing to do.
                 if dst.split_archive().is_some() {
                     return;
