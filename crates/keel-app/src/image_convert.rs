@@ -4,6 +4,7 @@ use crate::a11y::Named as _;
 use crate::i18n::tr;
 use crate::keys::Action;
 use anyhow::{Context, Result};
+use image::metadata::Orientation;
 use keel_vfs::{Progress, VPath};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
@@ -51,6 +52,28 @@ pub enum Flip {
     None,
     Horizontal,
     Vertical,
+}
+
+/// Turn first, then flip, as one orientation `apply_orientation` can do in place
+/// (or with one copy for a quarter turn).
+fn orientation(turn: Turn, flip: Flip) -> Orientation {
+    match (turn, flip) {
+        (Turn::None, Flip::None) => Orientation::NoTransforms,
+        (Turn::None, Flip::Horizontal) | (Turn::Half, Flip::Vertical) => {
+            Orientation::FlipHorizontal
+        }
+        (Turn::None, Flip::Vertical) | (Turn::Half, Flip::Horizontal) => Orientation::FlipVertical,
+        (Turn::Right, Flip::None) => Orientation::Rotate90,
+        (Turn::Left, Flip::None) => Orientation::Rotate270,
+        (Turn::Half, Flip::None) => Orientation::Rotate180,
+        // A vertical flip is a horizontal one plus a half turn.
+        (Turn::Right, Flip::Horizontal) | (Turn::Left, Flip::Vertical) => {
+            Orientation::Rotate90FlipH
+        }
+        (Turn::Left, Flip::Horizontal) | (Turn::Right, Flip::Vertical) => {
+            Orientation::Rotate270FlipH
+        }
+    }
 }
 
 pub fn supported(path: &VPath) -> bool {
@@ -189,17 +212,7 @@ pub fn run(
         let mut decoded = keel_core::decode_image(path, u32::MAX)
             .with_context(|| format!("Could not decode {}", path.display()))?;
         check()?;
-        decoded = match turn {
-            Turn::None => decoded,
-            Turn::Right => decoded.rotate90(),
-            Turn::Left => decoded.rotate270(),
-            Turn::Half => decoded.rotate180(),
-        };
-        decoded = match flip {
-            Flip::None => decoded,
-            Flip::Horizontal => decoded.fliph(),
-            Flip::Vertical => decoded.flipv(),
-        };
+        decoded.apply_orientation(orientation(turn, flip));
         if let Some(max) = max {
             if decoded.width() > max || decoded.height() > max {
                 progress.current = format!("Resizing {}", path.display());
@@ -207,15 +220,33 @@ pub fn run(
                 decoded = decoded.resize(max, max, image::imageops::FilterType::Lanczos3);
             }
         }
-        if format == Format::Jpeg {
-            decoded = image::DynamicImage::ImageRgb8(decoded.to_rgb8());
+        match (format, decoded.color()) {
+            // JPEG has no transparency: lay see-through pixels on white, not their stored colour.
+            (Format::Jpeg, color) if color.has_alpha() => {
+                let rgba = decoded.to_rgba8();
+                decoded = image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+                    let [r, g, b, a] = rgba.get_pixel(x, y).0;
+                    let a = u32::from(a);
+                    image::Rgb(
+                        [r, g, b].map(|c| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8),
+                    )
+                })
+                .into();
+            }
+            (Format::Jpeg, _) => decoded = decoded.to_rgb8().into(),
+            // The PNG encoder refuses float pixels (HDR, EXR).
+            (Format::Png, image::ColorType::Rgba32F) => decoded = decoded.to_rgba16().into(),
+            (Format::Png, image::ColorType::Rgb32F) => decoded = decoded.to_rgb16().into(),
+            _ => {}
         }
         check()?;
         let stem = path
             .file_stem()
             .ok_or_else(|| anyhow::anyhow!("image has no name"))?;
         let mut number = 0;
-        let (output, file) = loop {
+        // Reserve the final name (never an existing file), but encode into a hidden sibling
+        // so a quit mid-write cannot leave a truncated picture under a valid name.
+        let output = loop {
             let mut name = stem.to_os_string();
             if number > 0 {
                 name.push(format!(" - converted {number}"));
@@ -227,9 +258,31 @@ pub fn run(
                 .create_new(true)
                 .open(&output)
             {
-                Ok(file) => break (output, file),
+                Ok(_) => break output,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
                 Err(e) => return Err(e.into()),
+            }
+        };
+        let mut partial_name = std::ffi::OsString::from(".");
+        partial_name.push(output.file_name().unwrap_or_default());
+        partial_name.push(".keel-partial");
+        let partial = output.with_file_name(partial_name);
+        let file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                let e = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    anyhow::anyhow!(
+                        "{} already exists (left from an earlier run?)",
+                        partial.display()
+                    )
+                } else {
+                    anyhow::Error::new(e).context(format!("Could not create {}", partial.display()))
+                };
+                return Err(discard(&[&output], e));
             }
         };
         progress.current = format!("Writing {}", output.display());
@@ -238,21 +291,30 @@ pub fn run(
             let mut writer = BufWriter::new(file);
             decoded.write_to(&mut writer, format.encoding())?;
             writer.flush()?;
-            check()
+            check()?;
+            std::fs::rename(&partial, &output)?;
+            Ok(())
         })();
         if let Err(e) = result {
-            std::fs::remove_file(&output).with_context(|| {
-                format!(
-                    "Could not remove unfinished {} after {e:#}",
-                    output.display()
-                )
-            })?;
-            return Err(e);
+            return Err(discard(&[&partial, &output], e));
         }
         progress.done_items += 1;
         report(progress.clone());
     }
     Ok(())
+}
+
+/// Removes the unfinished files of a failed conversion, reporting `e` (or the removal failure).
+fn discard(paths: &[&std::path::Path], e: anyhow::Error) -> anyhow::Error {
+    for path in paths {
+        if let Err(r) = std::fs::remove_file(path) {
+            return anyhow::Error::new(r).context(format!(
+                "Could not remove unfinished {} after {e:#}",
+                path.display()
+            ));
+        }
+    }
+    e
 }
 
 #[cfg(test)]
@@ -491,5 +553,143 @@ mod tests {
         )
         .is_err());
         assert!(!dir.path().join("small.webp").exists());
+    }
+
+    #[test]
+    fn float_images_convert_to_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgb =
+            image::Rgb32FImage::from_fn(3, 2, |x, y| image::Rgb([x as f32 / 3.0, y as f32, 0.5]));
+        let rgba =
+            image::Rgba32FImage::from_fn(3, 2, |x, _| image::Rgba([0.2, x as f32 / 3.0, 1.5, 0.5]));
+        let sources = [
+            (
+                dir.path().join("rgb.hdr"),
+                image::DynamicImage::from(rgb.clone()),
+            ),
+            (dir.path().join("rgb.exr"), image::DynamicImage::from(rgb)),
+            (dir.path().join("rgba.exr"), image::DynamicImage::from(rgba)),
+        ];
+        for (src, img) in &sources {
+            img.save(src).unwrap();
+            run(
+                std::slice::from_ref(src),
+                Format::Png,
+                Turn::None,
+                Flip::None,
+                None,
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap_or_else(|e| panic!("{}: {e:#}", src.display()));
+            let out = image::open(src.with_extension("png")).unwrap();
+            assert_eq!((out.width(), out.height()), (3, 2), "{}", src.display());
+            std::fs::remove_file(src.with_extension("png")).unwrap();
+        }
+    }
+
+    #[test]
+    fn transparent_pixels_become_white_in_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clear.png");
+        image::RgbaImage::from_fn(4, 4, |x, y| match (x, y) {
+            (0, _) => image::Rgba([0, 0, 0, 0]),
+            (1, _) => image::Rgba([255, 0, 0, 0]),
+            _ => image::Rgba([255, 0, 0, 255]),
+        })
+        .save(&src)
+        .unwrap();
+        run(
+            std::slice::from_ref(&src),
+            Format::Jpeg,
+            Turn::None,
+            Flip::None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = image::open(dir.path().join("clear.jpg")).unwrap().to_rgb8();
+        for y in 0..4 {
+            assert!(
+                out.get_pixel(0, y).0.iter().all(|c| *c >= 245),
+                "{:?}",
+                out.get_pixel(0, y)
+            );
+        }
+        // JPEG blurs colour across the block, so check the far opaque column only loosely.
+        let red = out.get_pixel(3, 2).0;
+        assert!(red[0] >= 200 && red[1] <= 80 && red[2] <= 80, "{red:?}");
+    }
+
+    #[test]
+    fn conversion_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pic.png");
+        image::RgbImage::new(3, 2).save(&src).unwrap();
+        run(
+            std::slice::from_ref(&src),
+            Format::WebP,
+            Turn::None,
+            Flip::None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["pic.png", "pic.webp"]);
+        assert!(image::open(dir.path().join("pic.webp")).is_ok());
+    }
+
+    #[test]
+    fn leftover_partial_file_fails_without_touching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pic.png");
+        image::RgbImage::new(3, 2).save(&src).unwrap();
+        let partial = dir.path().join(".pic.webp.keel-partial");
+        std::fs::write(&partial, b"old").unwrap();
+        let error = run(
+            std::slice::from_ref(&src),
+            Format::WebP,
+            Turn::None,
+            Flip::None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("earlier run"), "{error:#}");
+        assert_eq!(std::fs::read(&partial).unwrap(), b"old");
+        assert!(!dir.path().join("pic.webp").exists());
+    }
+
+    #[test]
+    fn orientation_matches_turn_then_flip() {
+        let img = image::DynamicImage::from(image::RgbImage::from_fn(3, 2, |x, y| {
+            image::Rgb([x as u8, y as u8, (y * 3 + x) as u8])
+        }));
+        for turn in [Turn::None, Turn::Right, Turn::Left, Turn::Half] {
+            for flip in [Flip::None, Flip::Horizontal, Flip::Vertical] {
+                let turned = match turn {
+                    Turn::None => img.clone(),
+                    Turn::Right => img.rotate90(),
+                    Turn::Left => img.rotate270(),
+                    Turn::Half => img.rotate180(),
+                };
+                let expected = match flip {
+                    Flip::None => turned,
+                    Flip::Horizontal => turned.fliph(),
+                    Flip::Vertical => turned.flipv(),
+                };
+                let mut actual = img.clone();
+                actual.apply_orientation(orientation(turn, flip));
+                assert_eq!(actual, expected, "{turn:?} then {flip:?}");
+            }
+        }
     }
 }
