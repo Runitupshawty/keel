@@ -220,6 +220,8 @@ To keep only part of each file, fill in **Start** and **End** (seconds such as `
 
 **Split PDF…** (right-click one PDF in a local folder) writes its pages to new PDFs in a new folder beside it, named after the PDF: `report pages`, or `report pages 2`, `report pages 3` and so on when that name is taken, so nothing existing is touched. **Pages** takes ranges like `1-3,5,7-` (1-based; `7-` runs to the last page) and writes one file per range; left empty, it writes one file per page. The parts are named `report - pages 1-3.pdf` and `report - page 5.pdf`; a very long PDF name is shortened for the folder and the parts so they fit the 255-byte file name limit. The split runs as a job in a separate process and a note names the folder when it is done; **Cancel** or a failed split removes the parts written so far and the new folder.
 
+**Rotate pages…** and **Remove pages…** (right-click one PDF in a local folder) write a copy of the PDF beside it: `report - rotated.pdf` or `report - pages removed.pdf`, or `report - rotated 2.pdf` and so on when that name is taken, so nothing existing is touched, the PDF included. Rotate turns the listed pages clockwise by 90, 180 or 270 degrees on top of their current rotation; its **Pages** field takes the same ranges as split, and left empty it turns every page. Remove needs **Pages** filled in and refuses to remove every page. Each runs as a job in a separate process and a note names the new file when it is done; **Cancel**, a bad page range or any other failure leaves nothing behind.
+
 Merge and split also work from the command line, with the pdfium that PDF previews use:
 
 ```sh

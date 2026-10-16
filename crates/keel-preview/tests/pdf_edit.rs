@@ -333,3 +333,36 @@ fn edits_never_overwrite_an_existing_file() {
     // Nothing else was written, not even a partial file.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+#[test]
+fn rotate_and_remove_cancellable_run_in_process_without_a_child() {
+    use keel_preview::{remove_pages_cancellable, rotate_pdf_cancellable};
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Kilo", 3);
+    let (turned, cut) = (dir.path().join("turned.pdf"), dir.path().join("cut.pdf"));
+    // Already cancelled: refused before anything is written.
+    let cancelled = AtomicBool::new(true);
+    let refused = Err("operation cancelled".to_owned());
+    assert_eq!(
+        rotate_pdf_cancellable(&input, None, 90, &turned, &cancelled),
+        refused
+    );
+    assert_eq!(
+        remove_pages_cancellable(&input, "1", &cut, &cancelled),
+        refused
+    );
+    assert!(!turned.exists() && !cut.exists());
+    if !ready() {
+        return;
+    }
+    let go = AtomicBool::new(false);
+    assert_eq!(
+        rotate_pdf_cancellable(&input, Some("2-"), 90, &turned, &go),
+        Ok(2)
+    );
+    assert_eq!(rotations(&turned), [0, 90, 90]);
+    assert_eq!(remove_pages_cancellable(&input, "1", &cut, &go), Ok(2));
+    assert_eq!(page_count(&cut), 2);
+}

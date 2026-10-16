@@ -579,6 +579,37 @@ impl Jobs {
         })
     }
 
+    /// Rotate or remove a PDF's pages: a toast names the new file and its folder is refreshed.
+    pub fn pdf_pages(
+        &mut self,
+        src: PathBuf,
+        op: crate::pdf_pages::PageOp,
+        pages: Option<String>,
+        tx: Sender<Msg>,
+    ) -> u64 {
+        use crate::pdf_pages::PageOp;
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let name = src.file_name().unwrap_or_default().to_string_lossy();
+        let title = match op {
+            PageOp::Rotate(_) => format!("Rotating pages of {name}"),
+            PageOp::Remove => format!("Removing pages from {name}"),
+        };
+        self.spawn(title, tx, move |report, cancel| {
+            let (out, count) = crate::pdf_pages::run(&src, op, pages.as_deref(), report, cancel)?;
+            let name = out.file_name().unwrap_or_default().to_string_lossy();
+            let note = match op {
+                PageOp::Rotate(_) => format!("Rotated {count} pages into {name}"),
+                PageOp::Remove => format!("Removed pages; {name} has {count} pages"),
+            };
+            send(&ntx, &ctx, Msg::Note(note));
+            if let Some(dir) = out.parent() {
+                let dir = VPath::local(dir);
+                send(&ntx, &ctx, Msg::Changed { dir });
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn spawn(
         &mut self,
         title: String,

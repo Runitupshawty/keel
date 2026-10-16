@@ -1,0 +1,330 @@
+//! Rotate or remove a PDF's pages from the file list: the result is a new PDF beside the
+//! source, so no existing file is ever replaced.
+
+use crate::keys::Action;
+use crate::pdf_merge::is_pdf;
+use anyhow::{Context, Result};
+use keel_vfs::{Progress, VPath};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// What the dialog does to the listed pages: turn them clockwise by 90, 180 or 270 degrees,
+/// or leave them out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PageOp {
+    Rotate(u32),
+    Remove,
+}
+
+pub struct PagesDialog {
+    src: PathBuf,
+    op: PageOp,
+    pages: String,
+}
+
+impl PagesDialog {
+    pub fn new(src: PathBuf, op: PageOp) -> Self {
+        Self {
+            src,
+            op,
+            pages: String::new(),
+        }
+    }
+}
+
+pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<Action> {
+    let remove = d.op == PageOp::Remove;
+    ui.strong(if remove {
+        "Remove pages"
+    } else {
+        "Rotate pages"
+    });
+    ui.label(d.src.file_name().unwrap_or_default().to_string_lossy());
+    if !remove {
+        ui.horizontal(|ui| {
+            ui.label("Turn clockwise:");
+            for degrees in [90, 180, 270] {
+                ui.radio_value(&mut d.op, PageOp::Rotate(degrees), format!("{degrees}°"));
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.label("Pages:");
+        let hint = if remove {
+            "1-3,5,7-"
+        } else {
+            "1-3,5,7- (empty: every page)"
+        };
+        ui.add(egui::TextEdit::singleline(&mut d.pages).hint_text(hint));
+    });
+    ui.weak("The result is a new PDF beside this one.");
+    let pages = d.pages.trim();
+    let mut out = None;
+    ui.horizontal(|ui| {
+        let label = if remove { "Remove" } else { "Rotate" };
+        // The page list itself is checked by the child (parse_ranges).
+        let go = ui.add_enabled(!remove || !pages.is_empty(), egui::Button::new(label));
+        crate::a11y::first_focus(&go);
+        if go.clicked() {
+            out = Some(Action::PdfPagesInto {
+                src: d.src.clone(),
+                op: d.op,
+                pages: (!pages.is_empty()).then(|| pages.to_owned()),
+            });
+        }
+        *cancel |= ui.button("Cancel").clicked();
+    });
+    out
+}
+
+/// `stem` cut on a char boundary so the longest temp name, `.keel-partial-.<stem> - pages
+/// removed NN.pdf.keel-partial` (51 bytes besides the stem), fits a 255-byte file name.
+fn cut_stem(stem: &str) -> String {
+    let mut end = stem.len().min(255 - 51);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    stem[..end].to_owned()
+}
+
+/// Creates the first free `<stem> - <tag>.pdf`, `<stem> - <tag> 2.pdf`… in `dir` with
+/// `create_new`, so no existing file is ever chosen; the empty file is ours to replace.
+fn reserve(dir: &Path, stem: &str, tag: &str) -> std::io::Result<PathBuf> {
+    for number in 1.. {
+        let p = match number {
+            1 => dir.join(format!("{stem} - {tag}.pdf")),
+            n => dir.join(format!("{stem} - {tag} {n}.pdf")),
+        };
+        match std::fs::File::create_new(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("unbounded names")
+}
+
+/// Rotates or removes the `pages` (`"1-3,5,7-"`; `None`: every page, rotate only) of `src`
+/// into a new PDF beside it; the new file and the count (pages turned, or pages left).
+pub fn run(
+    src: &Path,
+    op: PageOp,
+    pages: Option<&str>,
+    report: &dyn Fn(Progress),
+    cancel: &AtomicBool,
+) -> Result<(PathBuf, u32)> {
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    anyhow::ensure!(
+        is_pdf(&VPath::local(src)),
+        "Not a local PDF: {}",
+        src.display()
+    );
+    anyhow::ensure!(
+        op != PageOp::Remove || pages.is_some(),
+        "List the pages to remove"
+    );
+    let dir = src.parent().context("The PDF has no folder")?;
+    let stem = cut_stem(
+        &src.file_stem()
+            .map_or("document".into(), |s| s.to_string_lossy()),
+    );
+    let tag = match op {
+        PageOp::Rotate(_) => "rotated",
+        PageOp::Remove => "pages removed",
+    };
+    let out = reserve(dir, &stem, tag)
+        .with_context(|| format!("Could not create a PDF in {}", dir.display()))?;
+    let file = out.file_name().unwrap_or_default().to_string_lossy();
+    report(Progress {
+        total_items: 1,
+        current: format!("Writing {file}"),
+        ..Progress::default()
+    });
+    let partial = dir.join(format!(".{file}.keel-partial"));
+    let result = match op {
+        PageOp::Rotate(degrees) => {
+            keel_preview::rotate_pdf_cancellable(src, pages, degrees, &partial, cancel)
+        }
+        PageOp::Remove => {
+            keel_preview::remove_pages_cancellable(src, pages.unwrap_or_default(), &partial, cancel)
+        }
+    }
+    .map_err(anyhow::Error::msg)
+    .and_then(|count| {
+        // Cancelled after the work finished: still leave nothing behind.
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        std::fs::rename(&partial, &out)?;
+        Ok(count)
+    });
+    match result {
+        Ok(count) => {
+            report(Progress {
+                total_items: 1,
+                done_items: 1,
+                current: format!("Wrote {file}"),
+                ..Progress::default()
+            });
+            Ok((out, count))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            let _ = std::fs::remove_file(&out);
+            Err(e.context(format!("Could not write {file}")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quiet(_: Progress) {}
+
+    fn sample() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../keel-preview/tests/fixtures/sample.pdf")
+    }
+
+    /// Page count of `pdf`, by merging it alone into a scratch file.
+    fn pages(pdf: &Path) -> Result<u32, String> {
+        let scratch = tempfile::tempdir().unwrap();
+        keel_preview::merge_pdfs(&[pdf.to_path_buf()], &scratch.path().join("count.pdf"))
+    }
+
+    /// pdfium bound from `target/deps` (scripts/fetch-deps), or false: the test is skipped.
+    fn pdfium() -> bool {
+        keel_preview::init_pdfium(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/deps"));
+        match pages(&sample()) {
+            Err(e) if e.contains("need pdfium") => {
+                eprintln!("skipped: {e}");
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The sample PDF twice over as `x.pdf` in a new folder, and its page count.
+    fn copy() -> (tempfile::TempDir, PathBuf, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("x.pdf");
+        let n = keel_preview::merge_pdfs(&[sample(), sample()], &pdf).unwrap();
+        (dir, pdf, n)
+    }
+
+    #[test]
+    fn refuses_non_pdfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("x.txt");
+        std::fs::write(&txt, b"x").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(run(&txt, PageOp::Rotate(90), None, &quiet, &cancel).is_err());
+        assert!(run(&txt, PageOp::Remove, Some("1"), &quiet, &cancel).is_err());
+        assert!(run(dir.path(), PageOp::Rotate(90), None, &quiet, &cancel).is_err());
+        assert_eq!(names(dir.path()), ["x.txt"], "nothing made");
+    }
+
+    #[test]
+    fn rotate_makes_a_new_file_and_never_overwrites() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, n) = copy();
+        let before = std::fs::read(&pdf).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (first, count) = run(&pdf, PageOp::Rotate(90), None, &quiet, &cancel).unwrap();
+        assert_eq!((first, count), (dir.path().join("x - rotated.pdf"), n));
+        let (second, count) = run(&pdf, PageOp::Rotate(180), Some("1"), &quiet, &cancel).unwrap();
+        assert_eq!(
+            (second.clone(), count),
+            (dir.path().join("x - rotated 2.pdf"), 1)
+        );
+        assert_eq!(pages(&second), Ok(n));
+        assert_eq!(std::fs::read(&pdf).unwrap(), before, "source unchanged");
+        assert_eq!(
+            names(dir.path()),
+            ["x - rotated 2.pdf", "x - rotated.pdf", "x.pdf"]
+        );
+    }
+
+    #[test]
+    fn remove_pages_leaves_the_rest() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, n) = copy();
+        let cancel = AtomicBool::new(false);
+        let (out, left) = run(&pdf, PageOp::Remove, Some("1"), &quiet, &cancel).unwrap();
+        assert_eq!(out, dir.path().join("x - pages removed.pdf"));
+        assert_eq!(left, n - 1);
+        assert_eq!(pages(&out), Ok(n - 1));
+        assert_eq!(pages(&pdf), Ok(n), "source unchanged");
+    }
+
+    #[test]
+    fn removing_every_page_fails_and_leaves_nothing() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, _) = copy();
+        let error = run(
+            &pdf,
+            PageOp::Remove,
+            Some("1-"),
+            &quiet,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("every page"), "{error:#}");
+        assert_eq!(names(dir.path()), ["x.pdf"]);
+    }
+
+    #[test]
+    fn a_bad_page_range_fails_and_leaves_nothing() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, _) = copy();
+        let cancel = AtomicBool::new(false);
+        for op in [PageOp::Rotate(90), PageOp::Remove] {
+            assert!(run(&pdf, op, Some("0"), &quiet, &cancel).is_err());
+            assert!(run(&pdf, op, Some("99999"), &quiet, &cancel).is_err());
+        }
+        assert!(run(&pdf, PageOp::Remove, None, &quiet, &cancel).is_err());
+        assert_eq!(names(dir.path()), ["x.pdf"]);
+    }
+
+    #[test]
+    fn cancel_after_the_work_leaves_nothing() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, _) = copy();
+        let cancel = AtomicBool::new(false);
+        let report = |p: Progress| {
+            if p.current.starts_with("Writing") {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        // In process (no child here): the edit runs, then the cancel is seen after it.
+        let error = run(&pdf, PageOp::Rotate(90), None, &report, &cancel).unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        assert_eq!(names(dir.path()), ["x.pdf"]);
+    }
+
+    #[test]
+    fn a_pdf_with_a_very_long_name_is_cut_to_fit() {
+        let stem = "é".repeat(200);
+        let cut = cut_stem(&stem);
+        assert!(cut.len() <= 204 && stem.starts_with(&cut));
+        let longest = format!(".keel-partial-.{cut} - pages removed 99.pdf.keel-partial");
+        assert!(longest.len() <= 255, "{}", longest.len());
+    }
+}

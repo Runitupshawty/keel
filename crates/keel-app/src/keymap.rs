@@ -408,6 +408,20 @@ pub fn commands() -> Vec<Command> {
         cmd("file.merge_pdfs", "Merge PDFs…", MergePdfs, &[]).ctx(),
         cmd("file.split_pdf", "Split PDF…", SplitPdf, &[]).ctx(),
         cmd(
+            "file.rotate_pdf_pages",
+            "Rotate PDF pages…",
+            RotatePdfPages,
+            &[],
+        )
+        .ctx(),
+        cmd(
+            "file.remove_pdf_pages",
+            "Remove PDF pages…",
+            RemovePdfPages,
+            &[],
+        )
+        .ctx(),
+        cmd(
             "library.tag",
             "Tag…",
             Library(LibCmd::TagPicker),

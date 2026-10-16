@@ -162,16 +162,85 @@ fn merge_in_child(
 ) -> Result<u32, String> {
     let mut args = vec![crate::pdf::MERGE_ARG.as_ref(), out.as_os_str()];
     args.extend(inputs.iter().map(|p| p.as_os_str()));
+    count_in_child(program, &args, out, "the PDF merger", cancel)
+}
+
+/// Runs a child that writes `out` and prints a count; a cancelled child's half-written
+/// `.keel-partial-` file is removed.
+fn count_in_child(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    out: &Path,
+    what: &str,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
     let on_cancel = || {
         // The killed child may have left its half-written `.keel-partial-` file.
         if let Ok(partial) = partial_of(out) {
             let _ = std::fs::remove_file(partial);
         }
     };
-    run_child(program, &args, "the PDF merger", cancel, on_cancel)?
+    run_child(program, args, what, cancel, on_cancel)?
         .trim()
         .parse()
-        .map_err(|_| "the PDF merger crashed".into())
+        .map_err(|_| format!("{what} crashed"))
+}
+
+/// `rotate_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+pub fn rotate_pdf_cancellable(
+    input: &Path,
+    pages: Option<&str>,
+    degrees: u32,
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => {
+            let degrees = degrees.to_string();
+            let mut args = vec![
+                crate::pdf::ROTATE_ARG.as_ref(),
+                input.as_os_str(),
+                out.as_os_str(),
+                degrees.as_ref(),
+            ];
+            args.extend(pages.map(std::ffi::OsStr::new));
+            count_in_child(&program, &args, out, "the PDF rotator", cancel)
+        }
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => rotate_pdf(input, pages, degrees, out),
+    }
+}
+
+/// `remove_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+pub fn remove_pages_cancellable(
+    input: &Path,
+    pages: &str,
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => {
+            let args = [
+                crate::pdf::REMOVE_ARG.as_ref(),
+                input.as_os_str(),
+                out.as_os_str(),
+                pages.as_ref(),
+            ];
+            count_in_child(&program, &args, out, "the PDF page remover", cancel)
+        }
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => remove_pages(input, pages, out),
+    }
 }
 
 /// `split_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
