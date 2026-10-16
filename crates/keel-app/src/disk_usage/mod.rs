@@ -156,6 +156,15 @@ pub struct DuSettings {
     /// Each drive's free space and unknown space as tiles of the chart.
     pub chart_free: bool,
     pub chart_unknown: bool,
+    /// How the window's next scan walks (see [`DuSettings::scan_options`]); `keel du`
+    /// keeps its own flags.
+    pub count_hard_links_once: bool,
+    pub follow_symlinks: bool,
+    /// Windows only.
+    pub follow_junctions: bool,
+    pub follow_mount_points: bool,
+    /// Leave links out of the tree (`ScanOptions::exclude_reparse_points`).
+    pub exclude_links: bool,
 }
 
 impl Default for DuSettings {
@@ -176,11 +185,28 @@ impl Default for DuSettings {
             chart_options: Default::default(),
             chart_free: true,
             chart_unknown: true,
+            count_hard_links_once: true,
+            follow_symlinks: false,
+            follow_junctions: false,
+            follow_mount_points: false,
+            exclude_links: false,
         }
     }
 }
 
 impl DuSettings {
+    /// The scan options the window scans with: these settings, the rest default.
+    pub fn scan_options(&self) -> ScanOptions {
+        ScanOptions {
+            count_hard_links_once: self.count_hard_links_once,
+            follow_symlinks: self.follow_symlinks,
+            follow_junctions: self.follow_junctions,
+            follow_mount_points: self.follow_mount_points,
+            exclude_reparse_points: self.exclude_links,
+            ..ScanOptions::default()
+        }
+    }
+
     /// The columns to draw: Name first, each once, in the order chosen.
     pub fn shown_columns(&self) -> Vec<Column> {
         let mut out = vec![Column::Name];
@@ -339,6 +365,8 @@ pub struct DiskUsage {
     exporting: Option<(String, Receiver<anyhow::Result<()>>)>,
     /// The last export's outcome ("Saved disk-usage.csv"), in the status line.
     pub message: Option<String>,
+    /// How the next scan walks: Settings → Disk usage, taken in by [`poll`](Self::poll).
+    options: ScanOptions,
 }
 
 impl DiskUsage {
@@ -373,9 +401,9 @@ impl DiskUsage {
         self.error = None;
         let handle = ScanHandle::new();
         let (tx, rx) = channel();
-        let (h, r) = (handle.clone(), roots.clone());
+        let (h, r, o) = (handle.clone(), roots.clone(), self.options.clone());
         crate::worker::spawn("keel-du-scan", move || {
-            let result = du::scan(&r, &ScanOptions::default(), &h).map(|tree| {
+            let result = du::scan(&r, &o, &h).map(|tree| {
                 let descriptions = os::descriptions(tree.exts().iter().map(|e| &**e));
                 Scanned { tree, descriptions }
             });
@@ -437,9 +465,10 @@ impl DiskUsage {
         self.exporting.is_some()
     }
 
-    /// Takes in a finished scan and finished metadata reads. Called every frame the
-    /// window is open; repaints while a scan runs.
+    /// Takes in the scan options, a finished scan and finished metadata reads. Called
+    /// every frame; repaints while a scan runs.
     pub fn poll(&mut self, ctx: &egui::Context, settings: &DuSettings) {
+        self.options = settings.scan_options();
         if let Some(s) = &self.scan {
             match s.rx.try_recv() {
                 Ok(result) => {

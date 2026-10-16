@@ -773,3 +773,68 @@ fn the_window_follows_size_options_set_elsewhere() {
     let m = du.model.as_ref().unwrap();
     assert!(m.physical && m.relative);
 }
+
+#[test]
+fn scan_options_follow_the_settings() {
+    let d = DuSettings::default().scan_options();
+    assert_eq!(d, ScanOptions::default());
+    let s = DuSettings {
+        count_hard_links_once: false,
+        follow_symlinks: true,
+        follow_junctions: true,
+        follow_mount_points: true,
+        exclude_links: true,
+        ..DuSettings::default()
+    };
+    let o = s.scan_options();
+    assert!(!o.count_hard_links_once);
+    assert!(o.follow_symlinks && o.follow_junctions && o.follow_mount_points);
+    assert!(o.exclude_reparse_points);
+    assert_eq!(o.filters, d.filters);
+    assert_eq!(
+        (o.threads, o.free_and_unknown),
+        (d.threads, d.free_and_unknown)
+    );
+}
+
+#[test]
+fn older_settings_without_scan_options_keep_the_defaults() {
+    let s: DuSettings = toml::from_str("layout = \"lists_only\"\ngrid = true\n").unwrap();
+    assert!(s.grid);
+    assert!(s.count_hard_links_once);
+    assert!(!(s.follow_symlinks || s.follow_junctions || s.follow_mount_points));
+    assert!(!s.exclude_links);
+}
+
+/// The window scans with Settings → Disk usage's options, taken in by `poll`.
+#[cfg(unix)]
+#[test]
+fn window_scan_follows_links_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(dir.path().join("elsewhere")).unwrap();
+    std::fs::write(dir.path().join("elsewhere/big.bin"), vec![0; 5000]).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("elsewhere"), root.join("link")).unwrap();
+    let size = |follow: bool| {
+        let settings = DuSettings {
+            follow_symlinks: follow,
+            ..DuSettings::default()
+        };
+        let ctx = egui::Context::default();
+        let mut du = DiskUsage::default();
+        du.poll(&ctx, &settings);
+        du.start(vec![Root::Path(root.clone())]);
+        for _ in 0..500 {
+            du.poll(&ctx, &settings);
+            if du.model.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let model = du.model.as_ref().expect("scan finished");
+        model.tree.node(model.tree.roots()[0].node).size
+    };
+    assert!(size(true) >= 5000);
+    assert!(size(false) < 5000);
+}

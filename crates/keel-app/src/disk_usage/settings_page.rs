@@ -33,6 +33,35 @@ pub fn settings_page(ui: &mut Ui, s: &mut DuSettings) {
     ui.checkbox(&mut s.chart_unknown, tr("disk_usage.show_unknown"))
         .on_hover_text(tr("disk_usage.show_unknown_tip"));
     ui.separator();
+    ui.strong(tr("settings.disk_usage_page.scanning"));
+    ui.checkbox(
+        &mut s.count_hard_links_once,
+        tr("settings.disk_usage_page.hard_links_once"),
+    )
+    .on_hover_text(tr("settings.disk_usage_page.hard_links_once_tip"));
+    ui.checkbox(
+        &mut s.follow_symlinks,
+        tr("settings.disk_usage_page.follow_symlinks"),
+    )
+    .on_hover_text(tr("settings.disk_usage_page.follow_symlinks_tip"));
+    if cfg!(windows) {
+        ui.checkbox(
+            &mut s.follow_junctions,
+            tr("settings.disk_usage_page.follow_junctions"),
+        )
+        .on_hover_text(tr("settings.disk_usage_page.follow_junctions_tip"));
+    }
+    ui.checkbox(
+        &mut s.follow_mount_points,
+        tr("settings.disk_usage_page.follow_mount_points"),
+    )
+    .on_hover_text(tr("settings.disk_usage_page.follow_mount_points_tip"));
+    ui.checkbox(
+        &mut s.exclude_links,
+        tr("settings.disk_usage_page.exclude_links"),
+    )
+    .on_hover_text(tr("settings.disk_usage_page.exclude_links_tip"));
+    ui.separator();
     ui.strong(tr("disk_usage.columns"));
     ui.horizontal_wrapped(|ui| {
         for c in Column::ALL {
@@ -84,6 +113,16 @@ mod tests {
     }
 
     #[test]
+    fn settings_page_toggles_follow_symbolic_links() {
+        crate::i18n::set("en");
+        let mut h = harness(DuSettings::default());
+        h.get_by_label("Follow symbolic links").click();
+        h.run();
+        assert!(h.state().follow_symlinks);
+        assert!(h.state().scan_options().follow_symlinks);
+    }
+
+    #[test]
     fn disk_usage_page_reset_keeps_splitters() {
         crate::i18n::set("en");
         let mut s = DuSettings {
@@ -92,6 +131,8 @@ mod tests {
             stripes: false,
             physical: true,
             chart_free: false,
+            follow_symlinks: true,
+            count_hard_links_once: false,
             types_width: 111.0,
             treemap_size: 222.0,
             tree_height: 333.0,
