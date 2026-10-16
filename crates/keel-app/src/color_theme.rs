@@ -5,6 +5,7 @@
 //! levels inside the package); nothing runs and nothing is fetched beyond the package.
 //! Downloads, the license dialog and the size caps are the icon themes' (`icon_theme`).
 
+use crate::i18n::tr;
 use crate::icon_theme::{self, split_id};
 use crate::theme::{ratio, rgb, Theme};
 use crate::toast::Toasts;
@@ -453,7 +454,7 @@ impl ColorThemes {
                     self.busy = false;
                     match result {
                         Ok((id, names)) => {
-                            toasts.info(format!("Color theme {id} installed"));
+                            toasts.info(tr("color_theme.installed").replace("{id}", &id));
                             if let Some(first) = names.first() {
                                 settings.theme = first.clone();
                             }
@@ -470,7 +471,7 @@ impl ColorThemes {
                             if settings.theme.starts_with(&format!("{id}~")) {
                                 settings.theme = "dark".into();
                             }
-                            toasts.info(format!("Color theme {id} removed"));
+                            toasts.info(tr("color_theme.removed").replace("{id}", &id));
                         }
                         Err(e) => toasts.error(e),
                     }
@@ -484,7 +485,7 @@ impl ColorThemes {
 
     /// The install row and the installed packages (Settings → General).
     pub fn settings_rows(&mut self, ui: &mut egui::Ui, current: &str) {
-        ui.label("Color themes");
+        ui.label(tr("color_theme.title"));
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.add(
@@ -498,8 +499,8 @@ impl ColorThemes {
                     && self.license.is_none()
                     && !self.busy;
                 if ui
-                    .add_enabled(ok, egui::Button::new("Install from VS Code Marketplace…"))
-                    .on_hover_text("A color theme extension id: publisher.name")
+                    .add_enabled(ok, egui::Button::new(tr("color_theme.install")))
+                    .on_hover_text(tr("color_theme.install_tip"))
                     .clicked()
                 {
                     self.start_download(id);
@@ -515,11 +516,14 @@ impl ColorThemes {
                     ui.label(label).on_hover_text(id);
                     let in_use = current.starts_with(&format!("{id}~"));
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new("Remove").small())
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(tr("color_theme.remove")).small(),
+                        )
                         .on_hover_text(if in_use {
-                            "In use: Keel switches to dark"
+                            tr("color_theme.in_use")
                         } else {
-                            "Delete its theme files"
+                            tr("color_theme.delete_files")
                         })
                         .clicked()
                     {

@@ -285,3 +285,22 @@ fn marketplace_live_inspect() {
     assert!(!v.themes.is_empty());
     assert!(!v.license.is_empty());
 }
+
+#[test]
+fn color_themes_in_spanish() {
+    crate::i18n::set("es");
+    let got = [
+        tr("color_theme.title").to_owned(),
+        tr("color_theme.in_use").to_owned(),
+        tr("color_theme.installed").replace("{id}", "a.b"),
+    ];
+    crate::i18n::set("en");
+    assert_eq!(
+        got,
+        [
+            "Temas de color",
+            "En uso: Keel cambia a oscuro",
+            "Tema de color a.b instalado"
+        ]
+    );
+}

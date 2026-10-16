@@ -3,6 +3,7 @@
 //! here (the video player's sound path), stopped when the selection moves or the panel
 //! closes.
 
+use crate::i18n::tr;
 use crate::video_player::{clock_text, Cmd, Transport, VideoPlayer};
 use crate::view_details::{date_text, size_text};
 use crate::worker::PreviewJob;
@@ -304,7 +305,7 @@ impl PreviewPanel {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, muted: Color32) {
         let Some(entry) = self.entry.clone() else {
-            centered(ui, "Select a file to preview", muted);
+            centered(ui, tr("preview_panel.select"), muted);
             return;
         };
         ui.add(egui::Label::new(RichText::new(entry.path.name()).strong()).truncate());
@@ -318,16 +319,18 @@ impl PreviewPanel {
             truncated,
         }) = &self.current
         {
-            meta.push(format!(
-                "{language} · {}{} lines",
-                if *truncated { "first " } else { "" },
-                lines.len()
-            ));
+            let key = if *truncated {
+                "preview_panel.first_lines"
+            } else {
+                "preview_panel.lines"
+            };
+            let n = tr(key).replace("{n}", &lines.len().to_string());
+            meta.push(format!("{language} · {n}"));
         }
         ui.weak(meta.join("  ·  "));
         ui.separator();
         if entry.kind == Kind::Dir {
-            centered(ui, "Folder", muted);
+            centered(ui, tr("preview_panel.folder"), muted);
             return;
         }
         let Some(current) = &self.current else {
@@ -430,15 +433,15 @@ impl PreviewPanel {
             Preview::Hex { head, size } => hex(ui, head, *size),
             Preview::TooLarge(n) => centered(
                 ui,
-                &format!(
-                    "Too large to preview ({})",
-                    humansize::format_size(*n, humansize::DECIMAL)
-                ),
+                &tr("preview_panel.too_large")
+                    .replace("{size}", &humansize::format_size(*n, humansize::DECIMAL)),
                 muted,
             ),
-            Preview::Unsupported => centered(ui, "No preview for this file", muted),
+            Preview::Unsupported => centered(ui, tr("preview_panel.unsupported"), muted),
             Preview::Missing(why) => centered(ui, why, muted),
-            Preview::Error(e) => centered(ui, &format!("Preview failed: {e}"), muted),
+            Preview::Error(e) => {
+                centered(ui, &tr("preview_panel.failed").replace("{error}", e), muted)
+            }
         }
     }
 }
@@ -467,9 +470,15 @@ fn audio_controls(
     let mut cmd = None;
     ui.horizontal(|ui| {
         let (label, tip) = if playing {
-            ("Pause", "Pause")
+            (
+                tr("preview_panel.pause").to_owned(),
+                tr("preview_panel.pause"),
+            )
         } else {
-            ("▶ Play", "Play")
+            (
+                format!("▶ {}", tr("preview_panel.play")),
+                tr("preview_panel.play"),
+            )
         };
         if ui.button(label).on_hover_text(tip).clicked() {
             cmd = Some(Cmd::Toggle);
@@ -480,7 +489,7 @@ fn audio_controls(
     let h = wave.map_or(10.0, |t| (t.size_vec2().y / ppp).clamp(24.0, 96.0));
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
-    let resp = resp.on_hover_text("Click to play from there");
+    let resp = resp.on_hover_text(tr("preview_panel.seek_tip"));
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     match wave {
@@ -509,7 +518,7 @@ fn audio_controls(
             ui.weak(text);
         }
         if let Some(e) = &p.error {
-            ui.weak(format!("Playback failed: {e}"));
+            ui.weak(tr("preview_panel.playback_failed").replace("{error}", e));
         }
     }
     let Some(cmd) = cmd else {
@@ -634,15 +643,19 @@ fn table_shape(headers: &[String], rows: &[Vec<String>], truncated: bool) -> (us
     let cols = all.min(MAX_TABLE_COLS);
     let mut note = Vec::new();
     if truncated {
-        note.push(format!("the first {} rows", rows.len()));
+        note.push(tr("preview_panel.first_rows").replace("{n}", &rows.len().to_string()));
     }
     if all > cols {
-        note.push(format!("the first {cols} of {all} columns"));
+        note.push(
+            tr("preview_panel.first_columns")
+                .replace("{cols}", &cols.to_string())
+                .replace("{all}", &all.to_string()),
+        );
     }
     let note = if note.is_empty() {
         String::new()
     } else {
-        format!("Showing {}", note.join(" and "))
+        tr("preview_panel.showing").replace("{what}", &note.join(tr("preview_panel.and")))
     };
     (cols, note)
 }
@@ -653,7 +666,7 @@ fn table(ui: &mut egui::Ui, headers: &[String], rows: &[Vec<String>], truncated:
         ui.weak(note);
     }
     if cols == 0 {
-        ui.weak("Empty table");
+        ui.weak(tr("preview_panel.empty_table"));
         return;
     }
     let cell = |ui: &mut egui::Ui, text: &str| {
@@ -847,6 +860,7 @@ mod tests {
 
     #[test]
     fn tables_cap_columns_with_a_note() {
+        crate::i18n::set("en");
         let wide: Vec<String> = (0..100).map(|i| format!("c{i}")).collect();
         assert_eq!(
             table_shape(&wide, &[], false),
@@ -858,6 +872,28 @@ mod tests {
             (3, "Showing the first 1 rows".into())
         );
         assert_eq!(table_shape(&[], &[], false), (0, String::new()));
+    }
+
+    #[test]
+    fn preview_panel_texts_in_spanish() {
+        let wide: Vec<String> = (0..100).map(|i| format!("c{i}")).collect();
+        let row = vec![vec!["x".to_owned(); 100]];
+        crate::i18n::set("es");
+        let note = table_shape(&wide, &row, true).1;
+        let got = [tr("preview_panel.select"), tr("preview_panel.empty_table")];
+        crate::i18n::set("en");
+        assert_eq!(
+            note,
+            "Se muestran las primeras 1 filas y las primeras 64 de 100 columnas"
+        );
+        assert_eq!(
+            got,
+            ["Selecciona un archivo para previsualizarlo", "Tabla vacía"]
+        );
+        assert_eq!(
+            table_shape(&wide, &row, true).1,
+            "Showing the first 1 rows and the first 64 of 100 columns"
+        );
     }
 
     /// Polish backlog: a PDF widened past its width bucket renders again; other files

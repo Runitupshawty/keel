@@ -9,6 +9,7 @@
 //! and nothing is deleted. Nothing goes to the Recycle Bin or Trash and the undo journal
 //! says it cannot be undone.
 
+use crate::i18n::tr;
 use crate::jobs::items;
 use crate::keys::Action;
 use crate::system_cleanup::SysCmd;
@@ -43,7 +44,7 @@ impl Measured {
 /// folders only, never a drive or volume root.
 pub fn refusal(paths: &[VPath]) -> Option<String> {
     if paths.is_empty() {
-        return Some("Select the files or folders to delete permanently".into());
+        return Some(tr("permanent_delete.select").to_owned());
     }
     for p in paths {
         if p.split_archive().is_some() || p.to_local_path().is_none() {
@@ -289,19 +290,24 @@ impl Confirm {
 /// The dialog body (inside `dialogs::show`'s modal).
 pub fn ui(ui: &mut egui::Ui, c: &mut Confirm, cancel: &mut bool) -> Option<Action> {
     let mut out = None;
-    ui.strong("Delete permanently");
+    ui.strong(tr("permanent_delete.title"));
     ui.label(c.text());
     for p in c.measured.paths.iter().take(5) {
         ui.add(egui::Label::new(format!("  {}", p.display())).truncate());
     }
     if c.measured.paths.len() > 5 {
-        ui.weak(format!("  and {} more", c.measured.paths.len() - 5));
+        ui.weak(format!(
+            "  {}",
+            tr("permanent_delete.and_more")
+                .replace("{n}", &(c.measured.paths.len() - 5).to_string())
+        ));
     }
     ui.add_space(6.0);
     let phrase = c.phrase();
-    ui.label(format!("Type \"{phrase}\" to confirm:"));
+    // The phrase itself stays as is in every language: `matches` compares against it.
+    ui.label(tr("permanent_delete.type_phrase").replace("{phrase}", &phrase));
     let r = ui.add(egui::TextEdit::singleline(&mut c.typed).desired_width(f32::INFINITY));
-    let r = crate::a11y::Named::named(r, "Type the confirmation");
+    let r = crate::a11y::Named::named(r, tr("permanent_delete.type_a11y"));
     if std::mem::take(&mut c.focus) {
         r.request_focus();
     }
@@ -309,11 +315,11 @@ pub fn ui(ui: &mut egui::Ui, c: &mut Confirm, cancel: &mut bool) -> Option<Actio
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         let ok = c.matches();
-        let delete = ui.add_enabled(ok, egui::Button::new("Delete permanently"));
+        let delete = ui.add_enabled(ok, egui::Button::new(tr("permanent_delete.delete")));
         if delete.clicked() || (enter && ok) {
             out = c.answer();
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("permanent_delete.cancel")).clicked();
     });
     out
 }
@@ -331,6 +337,7 @@ pub fn run(
         anyhow::bail!(why);
     }
     let (now, walked) = scan(&confirmed.paths, cancel)?;
+    // English: the job runs on a worker thread (see i18n.rs).
     anyhow::ensure!(
         now.same_as(confirmed),
         "Nothing deleted: the items changed since you confirmed ({} now)",
@@ -438,6 +445,25 @@ mod tests {
             "{}",
             one.text()
         );
+    }
+
+    #[test]
+    fn permanent_delete_dialog_in_spanish() {
+        crate::i18n::set("es");
+        let why = refusal(&[]);
+        let got = [
+            tr("permanent_delete.title"),
+            tr("permanent_delete.type_a11y"),
+        ];
+        let prompt = tr("permanent_delete.type_phrase").replace("{phrase}", "delete 3");
+        crate::i18n::set("en");
+        assert_eq!(
+            why.as_deref(),
+            Some("Selecciona los archivos o carpetas que quieres eliminar permanentemente")
+        );
+        assert_eq!(got, ["Eliminar permanentemente", "Escribe la confirmación"]);
+        // The phrase to type is never translated.
+        assert_eq!(prompt, "Escribe \"delete 3\" para confirmar:");
     }
 
     #[test]
