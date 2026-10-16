@@ -3,7 +3,9 @@
 //! `C:\` gives Everything's own layout), and nothing outside the roots can be named, found
 //! or read. Every path a client names is resolved without the file system first (`..`
 //! never climbs above `/`), then canonicalized and checked to be inside its root's
-//! canonical folder (a link inside a root that points out of it is refused).
+//! canonical folder (a link inside a root that points out of it is refused). Found paths
+//! and folder listings are held to the same rule: a hit with `.`/`..` parts or reached
+//! through such a link is dropped, and a listing leaves those links out.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -152,9 +154,9 @@ impl Roots {
     }
 
     /// A found path (as the index names it) in the server's names: (its folder as `QUERY`
-    /// writes it, `Media\Music`; its name). None outside every root, or when a name could
-    /// not be sent (a line break) or named back (a `\` on a system whose names may hold
-    /// one).
+    /// writes it, `Media\Music`; its name). None outside every root (with `.`/`..` parts,
+    /// or canonically outside it through a link), or when a name could not be sent (a line
+    /// break) or named back (a `\` on a system whose names may hold one).
     pub fn locate(&self, real: &Path) -> Option<(String, String)> {
         let text = real.to_string_lossy();
         if text.contains(['\r', '\n', '\0']) {
@@ -175,6 +177,11 @@ impl Roots {
                 if !cfg!(windows) && rel.contains('\\') {
                     return None;
                 }
+                if rel.split('/').any(|p| p == "." || p == "..")
+                    || !canonical(real).is_ok_and(|c| under(&c, &root.canonical))
+                {
+                    return None;
+                }
                 let mut parts: Vec<&str> = std::iter::once(root.name.as_str())
                     .chain(rel.split('/').filter(|p| !p.is_empty()))
                     .collect();
@@ -184,6 +191,17 @@ impl Roots {
         }
         None
     }
+
+    /// Whether `p` exists and is canonically inside some root.
+    pub fn inside(&self, p: &Path) -> bool {
+        canonical(p).is_ok_and(|c| self.0.iter().any(|r| under(&c, &r.canonical)))
+    }
+}
+
+/// Whether canonical `p` is canonical `base` or below it.
+fn under(p: &Path, base: &Path) -> bool {
+    let (p, base) = (key(p), key(base));
+    p == base || p.starts_with(&format!("{}/", base.trim_end_matches('/')))
 }
 
 /// A path in the server's names: its parts below `/`.
@@ -254,12 +272,7 @@ impl Roots {
             path.push(part);
         }
         let real = canonical(&path).map_err(|_| anyhow::anyhow!("not found"))?;
-        anyhow::ensure!(
-            key(&real) == key(&root.canonical)
-                || key(&real)
-                    .starts_with(&format!("{}/", key(&root.canonical).trim_end_matches('/'))),
-            "not found"
-        );
+        anyhow::ensure!(under(&real, &root.canonical), "not found");
         Ok(Target::Real(real))
     }
 }
@@ -301,15 +314,25 @@ pub fn top(roots: &Roots) -> Vec<Entry> {
 }
 
 /// A folder's entries (names that cannot be sent, with a line break, left out), sorted.
-pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
+pub fn read_dir(roots: &Roots, path: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(path)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.contains(['\r', '\n']) || (!cfg!(windows) && name.contains('\\')) {
             continue;
         }
-        // Links followed for their kind and size, as a client opening them would see.
-        let Ok(meta) = std::fs::metadata(e.path()) else {
+        // Links followed for their kind and size, as a client opening them would see; links
+        // out of every root (or broken) left out, as CWD/SIZE/RETR refuse them.
+        let Ok(ft) = e.file_type() else { continue };
+        let meta = if ft.is_symlink() {
+            if !roots.inside(&e.path()) {
+                continue;
+            }
+            std::fs::metadata(e.path())
+        } else {
+            e.metadata()
+        };
+        let Ok(meta) = meta else {
             continue;
         };
         out.push(Entry::of(name, &meta));
@@ -437,6 +460,44 @@ mod tests {
         assert_eq!(roots.locate(&dir.path().join("secret/key.txt")), None);
         assert_eq!(roots.locate(&dir.path().join("media2/x")), None);
         assert_eq!(roots.locate(&dir.path().join("media/a\nb")), None);
+    }
+
+    #[test]
+    fn locate_refuses_dot_dot_and_links_out_of_the_root() {
+        let (dir, roots) = roots();
+        let media = dir.path().join("media");
+        assert!(roots.locate(&media.join("Music/a.mp3")).is_some());
+        assert_eq!(roots.locate(&media.join("../secret/key.txt")), None);
+        assert_eq!(
+            roots.locate(&media.join("Music/../../secret/key.txt")),
+            None
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../secret", media.join("out")).unwrap();
+            assert_eq!(roots.locate(&media.join("out/key.txt")), None);
+            std::os::unix::fs::symlink("Music", media.join("in")).unwrap();
+            assert_eq!(
+                roots.locate(&media.join("in/a.mp3")),
+                Some(("media\\in".to_owned(), "a.mp3".to_owned()))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_dir_hides_links_that_leave_the_root() {
+        use std::os::unix::fs::symlink;
+        let (dir, roots) = roots();
+        let media = dir.path().join("media");
+        symlink(dir.path().join("secret"), media.join("out")).unwrap();
+        symlink(dir.path().join("secret/key.txt"), media.join("key.txt")).unwrap();
+        symlink(media.join("Music"), media.join("in")).unwrap();
+        symlink(media.join("gone"), media.join("broken")).unwrap();
+        let list = read_dir(&roots, &media).unwrap();
+        let names: Vec<_> = list.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Music", "in"]);
+        assert!(list[1].is_dir);
     }
 
     #[test]
