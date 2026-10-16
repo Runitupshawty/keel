@@ -1,4 +1,4 @@
-//! Rotate, remove or extract a PDF's pages from the file list: the result is a new PDF beside the
+//! Rotate, remove, extract or number a PDF's pages from the file list: the result is a new PDF beside the
 //! source, so no existing file is ever replaced.
 
 use crate::i18n::tr;
@@ -10,18 +10,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the dialog does to the listed pages: turn them clockwise by 90, 180 or 270 degrees,
-/// leave them out, or keep only them, in the order typed.
+/// leave them out, keep only them, in the order typed, or number them starting at the given
+/// number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PageOp {
     Rotate(u32),
     Remove,
     Extract,
+    Number(u32),
 }
 
 pub struct PagesDialog {
     src: PathBuf,
     op: PageOp,
     pages: String,
+    /// Number's first number, as typed.
+    start: String,
 }
 
 impl PagesDialog {
@@ -30,20 +34,22 @@ impl PagesDialog {
             src,
             op,
             pages: String::new(),
+            start: "1".into(),
         }
     }
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<Action> {
-    // Remove and Extract need the pages listed; Rotate may take every page.
-    let needs_pages = !matches!(d.op, PageOp::Rotate(_));
+    // Remove and Extract need the pages listed; Rotate and Number may take every page.
+    let needs_pages = matches!(d.op, PageOp::Remove | PageOp::Extract);
     ui.strong(tr(match d.op {
         PageOp::Rotate(_) => "pdf_dialogs.rotate_title",
         PageOp::Remove => "pdf_dialogs.remove_title",
         PageOp::Extract => "pdf_dialogs.extract_title",
+        PageOp::Number(_) => "pdf_dialogs.number_title",
     }));
     ui.label(d.src.file_name().unwrap_or_default().to_string_lossy());
-    if !needs_pages {
+    if matches!(d.op, PageOp::Rotate(_)) {
         ui.horizontal(|ui| {
             ui.label(tr("pdf_dialogs.turn"));
             for degrees in [90, 180, 270] {
@@ -51,12 +57,28 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
             }
         });
     }
+    // Some(n) when the first number is valid; Rotate, Remove and Extract have none to check.
+    let start = match d.op {
+        PageOp::Number(_) => {
+            ui.horizontal(|ui| {
+                ui.label(tr("pdf_dialogs.first_number"));
+                ui.add(egui::TextEdit::singleline(&mut d.start).desired_width(60.0));
+            });
+            let n = d.start.trim().parse::<u32>().ok().filter(|n| *n >= 1);
+            if n.is_none() {
+                ui.weak(tr("pdf_dialogs.first_number_note"));
+            }
+            n
+        }
+        _ => Some(0),
+    };
     ui.horizontal(|ui| {
         ui.label(tr("pdf_dialogs.pages"));
         let hint = match d.op {
             PageOp::Rotate(_) => tr("pdf_dialogs.rotate_hint"),
             PageOp::Remove => "1-3,5,7-",
             PageOp::Extract => tr("pdf_dialogs.extract_hint"),
+            PageOp::Number(_) => tr("pdf_dialogs.number_hint"),
         };
         ui.add(egui::TextEdit::singleline(&mut d.pages).hint_text(hint));
     });
@@ -68,14 +90,19 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
             PageOp::Rotate(_) => "pdf_dialogs.rotate",
             PageOp::Remove => "pdf_dialogs.remove",
             PageOp::Extract => "pdf_dialogs.extract",
+            PageOp::Number(_) => "pdf_dialogs.number",
         });
         // The page list itself is checked by the child (parse_ranges).
-        let go = ui.add_enabled(!needs_pages || !pages.is_empty(), egui::Button::new(label));
+        let ready = (!needs_pages || !pages.is_empty()) && start.is_some();
+        let go = ui.add_enabled(ready, egui::Button::new(label));
         crate::a11y::first_focus(&go);
         if go.clicked() {
             out = Some(Action::PdfPagesInto {
                 src: d.src.clone(),
-                op: d.op,
+                op: match (d.op, start) {
+                    (PageOp::Number(_), Some(n)) => PageOp::Number(n),
+                    (op, _) => op,
+                },
                 pages: (!pages.is_empty()).then(|| pages.to_owned()),
             });
         }
@@ -111,9 +138,9 @@ pub(crate) fn reserve(dir: &Path, stem: &str, tag: &str) -> std::io::Result<Path
     unreachable!("unbounded names")
 }
 
-/// Rotates, removes or extracts the `pages` (`"1-3,5,7-"`; `None`: every page, rotate only)
-/// of `src` into a new PDF beside it; the new file and the count (pages turned, pages left, or
-/// pages extracted).
+/// Rotates, removes, extracts or numbers the `pages` (`"1-3,5,7-"`; `None`: every page, rotate
+/// and number only) of `src` into a new PDF beside it; the new file and the count (pages turned,
+/// pages left, pages extracted or pages numbered).
 pub fn run(
     src: &Path,
     op: PageOp,
@@ -144,6 +171,7 @@ pub fn run(
         PageOp::Rotate(_) => "rotated",
         PageOp::Remove => "pages removed",
         PageOp::Extract => "extracted pages",
+        PageOp::Number(_) => "numbered",
     };
     let out = reserve(dir, &stem, tag)
         .with_context(|| format!("Could not create a PDF in {}", dir.display()))?;
@@ -167,6 +195,9 @@ pub fn run(
             &partial,
             cancel,
         ),
+        PageOp::Number(start) => {
+            keel_preview::number_pages_cancellable(src, pages, start, &partial, cancel)
+        }
     }
     .map_err(anyhow::Error::msg)
     .and_then(|count| {
@@ -200,7 +231,7 @@ mod tests {
     #[test]
     fn pdf_dialogs_speak_spanish() {
         use egui_kittest::kittest::Queryable;
-        fn found<S>(h: &egui_kittest::Harness<'_, S>) -> [bool; 11] {
+        fn found<S>(h: &egui_kittest::Harness<'_, S>) -> [bool; 13] {
             [
                 "Dividir PDF",
                 "Girar páginas",
@@ -213,6 +244,8 @@ mod tests {
                 "Cancel",
                 "Extraer páginas",
                 "Extract pages",
+                "Numerar páginas",
+                "Number pages",
             ]
             .map(|label| h.query_by_label(label).is_some())
         }
@@ -235,28 +268,58 @@ mod tests {
             }
         };
         let (t, f) = (true, false);
-        assert_eq!(shows("es", None), [t, f, f, t, t, f, f, f, f, f, f]);
+        assert_eq!(shows("es", None), [t, f, f, t, t, f, f, f, f, f, f, f, f]);
         assert_eq!(
             shows("es", Some(PageOp::Rotate(90))),
-            [f, t, f, t, t, f, f, f, f, f, f]
+            [f, t, f, t, t, f, f, f, f, f, f, f, f]
         );
         assert_eq!(
             shows("es", Some(PageOp::Remove)),
-            [f, f, t, t, t, f, f, f, f, f, f]
+            [f, f, t, t, t, f, f, f, f, f, f, f, f]
         );
         assert_eq!(
             shows("es", Some(PageOp::Extract)),
-            [f, f, f, t, t, f, f, f, f, t, f]
+            [f, f, f, t, t, f, f, f, f, t, f, f, f]
         );
-        assert_eq!(shows("en", None), [f, f, f, f, f, t, f, f, t, f, f]);
+        assert_eq!(shows("en", None), [f, f, f, f, f, t, f, f, t, f, f, f, f]);
         assert_eq!(
             shows("en", Some(PageOp::Rotate(90))),
-            [f, f, f, f, f, f, t, f, t, f, f]
+            [f, f, f, f, f, f, t, f, t, f, f, f, f]
         );
         assert_eq!(
             shows("en", Some(PageOp::Extract)),
-            [f, f, f, f, f, f, f, f, t, f, t]
+            [f, f, f, f, f, f, f, f, t, f, t, f, f]
         );
+        assert_eq!(
+            shows("es", Some(PageOp::Number(1))),
+            [f, f, f, t, t, f, f, f, f, f, f, t, f]
+        );
+        assert_eq!(
+            shows("en", Some(PageOp::Number(1))),
+            [f, f, f, f, f, f, f, f, t, f, f, f, t]
+        );
+    }
+
+    #[test]
+    fn number_needs_a_first_number_of_one_or_more() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("en");
+        let disabled = |start: &str| {
+            let mut d = PagesDialog::new(PathBuf::from("x.pdf"), PageOp::Number(1));
+            d.start = start.into();
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, d: &mut PagesDialog| {
+                    super::ui(ui, d, &mut false);
+                },
+                d,
+            );
+            h.get_by_label("Number").is_disabled()
+        };
+        assert!(!disabled("1"));
+        assert!(!disabled(" 12 "));
+        for bad in ["", "0", "-3", "x", "4294967296"] {
+            assert!(disabled(bad), "{bad:?}");
+        }
     }
 
     fn quiet(_: Progress) {}
@@ -437,6 +500,44 @@ mod tests {
         };
         // In process (no child here): the edit runs, then the cancel is seen after it.
         let error = run(&pdf, PageOp::Rotate(90), None, &report, &cancel).unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        assert_eq!(names(dir.path()), ["x.pdf"]);
+    }
+
+    #[test]
+    fn number_pages_writes_a_new_numbered_pdf_beside_the_source() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, n) = copy();
+        let cancel = AtomicBool::new(false);
+        let (out, count) = run(&pdf, PageOp::Number(5), None, &quiet, &cancel).unwrap();
+        assert_eq!(
+            (out.clone(), count),
+            (dir.path().join("x - numbered.pdf"), n)
+        );
+        assert_eq!(pages(&out), Ok(n));
+        let txt = dir.path().join("page1.txt");
+        keel_preview::pdf_to_text(&out, Some("1"), &txt).unwrap();
+        let text = std::fs::read_to_string(&txt).unwrap();
+        assert!(text.split_whitespace().any(|w| w == "5"), "{text}");
+        assert_eq!(pages(&pdf), Ok(n), "source unchanged");
+    }
+
+    #[test]
+    fn number_pages_cancelled_leaves_nothing() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, _) = copy();
+        let error = run(
+            &pdf,
+            PageOp::Number(1),
+            None,
+            &quiet,
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
         assert_eq!(names(dir.path()), ["x.pdf"]);
     }

@@ -1101,7 +1101,7 @@ fn fill(template: &str, args: &[(&str, &str)]) -> String {
     text
 }
 
-/// A Rotate / Remove / Extract pages job's title, and its result note's template (`{count}`
+/// A Rotate / Remove / Extract / Number pages job's title, and its result note's template (`{count}`
 /// and `{name}`, the new file, are filled when it is done).
 fn page_op_text(op: crate::pdf_pages::PageOp, name: &str) -> (String, String) {
     use crate::pdf_pages::PageOp;
@@ -1109,6 +1109,7 @@ fn page_op_text(op: crate::pdf_pages::PageOp, name: &str) -> (String, String) {
         PageOp::Rotate(_) => ("jobs.title.rotate_pages", "jobs.note.rotated_pages"),
         PageOp::Remove => ("jobs.title.remove_pages", "jobs.note.removed_pages"),
         PageOp::Extract => ("jobs.title.extract_pages", "jobs.note.extracted_pages"),
+        PageOp::Number(_) => ("jobs.title.number_pages", "jobs.note.numbered_pages"),
     };
     (fill(tr(title), &[("{name}", name)]), tr(note).to_owned())
 }
@@ -1829,6 +1830,9 @@ mod tests {
         assert_eq!(copy, "Copiando 3 elementos a /x");
         assert_eq!(jobs.list[1].title, "Splitting Informe.pdf");
         assert_eq!(rotate_en, "Removing pages from Informe.pdf");
+        let (number, note) = page_op_text(PageOp::Number(1), "a.pdf");
+        assert_eq!(number, "Numbering pages of a.pdf");
+        assert_eq!(note, "Numbered {count} pages into {name}");
     }
 
     #[test]

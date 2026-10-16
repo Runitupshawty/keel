@@ -2937,6 +2937,7 @@ impl AppState {
             | Action::RotatePdfPages
             | Action::RemovePdfPages
             | Action::ExtractPdfPages
+            | Action::NumberPdfPages
             | Action::InsertPdfPages) => {
                 let paths = self.target_paths(p);
                 let [path] = &paths[..] else {
@@ -2960,6 +2961,9 @@ impl AppState {
                     }
                     Action::ExtractPdfPages => {
                         Dialog::PdfPages(PagesDialog::new(src, PageOp::Extract))
+                    }
+                    Action::NumberPdfPages => {
+                        Dialog::PdfPages(PagesDialog::new(src, PageOp::Number(1)))
                     }
                     Action::InsertPdfPages => {
                         Dialog::PdfInsert(crate::pdf_insert::InsertDialog::new(src))
