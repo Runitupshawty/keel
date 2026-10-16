@@ -252,6 +252,8 @@ pub enum Action {
         max_height: Option<u32>,
         /// Start and end times kept from each file; the default keeps it whole.
         trim: crate::video_convert::Trim,
+        /// Turn and mute for MP4, WebM and GIF.
+        edit: crate::video_convert::Edit,
     },
     MergePdfs,
     /// The Merge PDFs dialog's answer: `src` in page order, `name` the new file's name.

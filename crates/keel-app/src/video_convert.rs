@@ -150,6 +150,46 @@ pub fn parse_time(text: &str) -> Result<Option<u64>, String> {
         .ok_or_else(bad)
 }
 
+/// How to turn the picture: 90° clockwise, 90° counter-clockwise or 180°.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turn {
+    #[default]
+    None,
+    Right,
+    Left,
+    Half,
+}
+
+impl Turn {
+    /// The dialog's name for the turn, in the interface language.
+    pub fn label(self) -> &'static str {
+        tr(match self {
+            Self::None => "video_convert.turn_none",
+            Self::Right => "video_convert.turn_right",
+            Self::Left => "video_convert.turn_left",
+            Self::Half => "video_convert.turn_half",
+        })
+    }
+
+    /// The filter put before the scale, with its trailing comma.
+    fn filter(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Right => "transpose=1,",
+            Self::Left => "transpose=2,",
+            Self::Half => "hflip,vflip,",
+        }
+    }
+}
+
+/// Edits to the picture and sound of MP4, WebM and GIF outputs; audio formats ignore them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Edit {
+    pub turn: Turn,
+    /// Leave the sound out (GIF never has any).
+    pub mute: bool,
+}
+
 /// `ms` as ffmpeg seconds, `12.345`, the same in every locale.
 fn secs(ms: u64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
@@ -158,11 +198,13 @@ fn secs(ms: u64) -> String {
 /// The ffmpeg command line; `-y` writes over `output`, which `reserve_output` created empty.
 /// `max_height` caps an MP4's, WebM's or GIF's height (keeping its shape); audio formats ignore it.
 /// The trim's start seeks the input (`-ss` before `-i`), its end limits the output's length.
+/// The edit's turn comes before the scale, so sizes stay even after a 90° swap.
 pub fn args(
     ffmpeg_has_x264: bool,
     format: Format,
     max_height: Option<u32>,
     trim: Trim,
+    edit: Edit,
     input: &Path,
     output: &Path,
 ) -> Vec<OsString> {
@@ -183,6 +225,7 @@ pub fn args(
             None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
             Some(h) => format!("scale=-2:'min({h},trunc(ih/2)*2)'"),
         };
+        let scale = format!("{}{scale}", edit.turn.filter());
         a.push("-vf".into());
         a.push(if format == Format::Gif {
             // One palette made from the whole clip keeps GIF colours close to the original.
@@ -254,7 +297,16 @@ pub fn args(
         ],
         Format::Gif => &["-an", "-map", "0:v:0", "-loop", "0"],
     };
-    a.extend(rest.iter().map(OsString::from));
+    if edit.mute && matches!(format, Format::Mp4 | Format::Webm) {
+        // MP4's and WebM's flags all come in pairs: drop the sound's map and codec settings.
+        let picture = rest
+            .chunks(2)
+            .filter(|pair| pair[1] != "0:a:0?" && !pair[0].ends_with(":a"));
+        a.extend(picture.flatten().map(OsString::from));
+        a.push("-an".into());
+    } else {
+        a.extend(rest.iter().map(OsString::from));
+    }
     a.extend(["-progress", "pipe:1", "-nostats"].map(OsString::from));
     a.push(output.into());
     a
@@ -347,6 +399,7 @@ pub struct ConvertDialog {
     mp3: bool,
     /// The same for WebM's libvpx-vp9 and libopus.
     webm: bool,
+    edit: Edit,
     /// GIF was picked once; only that first pick moves Original size to 480p.
     gif_picked: bool,
 }
@@ -361,6 +414,7 @@ impl ConvertDialog {
             end: String::new(),
             mp3: known_or_unknown(Format::Mp3),
             webm: known_or_unknown(Format::Webm),
+            edit: Edit::default(),
             gif_picked: false,
         }
     }
@@ -432,6 +486,16 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             })
             .response
             .on_hover_text(tr("video_convert.size_hover"));
+        egui::ComboBox::from_label(tr("video_convert.turn"))
+            .selected_text(d.edit.turn.label())
+            .show_ui(ui, |ui| {
+                for t in [Turn::None, Turn::Right, Turn::Left, Turn::Half] {
+                    ui.selectable_value(&mut d.edit.turn, t, t.label());
+                }
+            });
+        if d.format != Format::Gif {
+            ui.checkbox(&mut d.edit.mute, tr("video_convert.mute"));
+        }
     }
     let hover = tr("video_convert.trim_hover");
     egui::Grid::new("convert_media_trim")
@@ -471,6 +535,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 format: d.format,
                 max_height: d.max_height,
                 trim,
+                edit: d.edit,
             });
         }
         *cancel |= ui.button(tr("video_convert.cancel")).clicked();
@@ -483,6 +548,7 @@ pub fn run(
     format: Format,
     max_height: Option<u32>,
     trim: Trim,
+    edit: Edit,
     report: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<()> {
@@ -524,6 +590,10 @@ pub fn run(
                 format != Format::Gif || !audio_only(path),
                 "{name} has no picture to make a GIF from"
             );
+            anyhow::ensure!(
+                !(edit.mute && matches!(format, Format::Mp4 | Format::Webm) && audio_only(path)),
+                "{name} has no picture; it would be empty without its sound"
+            );
             let out =
                 output.insert(reserve_output(path, format).with_context(|| {
                     format!("Could not create the output for {}", path.display())
@@ -546,7 +616,7 @@ pub fn run(
             let mut reached = 0u64;
             convert(
                 &ffmpeg,
-                &args(x264, format, max_height, trim, path, out),
+                &args(x264, format, max_height, trim, edit, path, out),
                 cancel,
                 |us| {
                     reached = reached.max(us);
@@ -709,10 +779,11 @@ mod tests {
                 found("GIF animado (sin sonido)"),
                 found("no es un tiempo"),
                 found("Convert video or audio"),
+                found("Quitar el sonido"),
             )
         };
-        assert_eq!(shows("es"), (true, true, true, false));
-        assert_eq!(shows("en"), (false, false, false, true));
+        assert_eq!(shows("es"), (true, true, true, false, true));
+        assert_eq!(shows("en"), (false, false, false, true, false));
         // The dialog's own order check too; run()'s ensure stays English.
         crate::i18n::set("es");
         assert!(Trim::parse("10", "5").unwrap_err().contains("posterior"));
@@ -800,13 +871,30 @@ mod tests {
     #[test]
     fn arguments_never_overwrite_and_pick_codecs() {
         let (i, o) = (Path::new("in.mkv"), Path::new("out.mp4"));
-        let x264 = strings(args(true, Format::Mp4, None, Trim::default(), i, o));
-        let mpeg4 = strings(args(false, Format::Mp4, None, Trim::default(), i, o));
+        let x264 = strings(args(
+            true,
+            Format::Mp4,
+            None,
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+        ));
+        let mpeg4 = strings(args(
+            false,
+            Format::Mp4,
+            None,
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+        ));
         let m4a = strings(args(
             true,
             Format::M4a,
             None,
             Trim::default(),
+            Edit::default(),
             i,
             Path::new("out.m4a"),
         ));
@@ -842,6 +930,7 @@ mod tests {
             Format::Mp3,
             None,
             Trim::default(),
+            Edit::default(),
             i,
             Path::new("out.mp3"),
         ));
@@ -850,6 +939,7 @@ mod tests {
             Format::Flac,
             None,
             Trim::default(),
+            Edit::default(),
             i,
             Path::new("out.flac"),
         ));
@@ -872,19 +962,54 @@ mod tests {
         };
         let capped = "scale=-2:'min(720,trunc(ih/2)*2)'";
         assert_eq!(
-            vf(args(true, Format::Mp4, Some(720), Trim::default(), i, o)).unwrap(),
+            vf(args(
+                true,
+                Format::Mp4,
+                Some(720),
+                Trim::default(),
+                Edit::default(),
+                i,
+                o
+            ))
+            .unwrap(),
             capped
         );
         assert_eq!(
-            vf(args(false, Format::Mp4, Some(480), Trim::default(), i, o)).unwrap(),
+            vf(args(
+                false,
+                Format::Mp4,
+                Some(480),
+                Trim::default(),
+                Edit::default(),
+                i,
+                o
+            ))
+            .unwrap(),
             "scale=-2:'min(480,trunc(ih/2)*2)'"
         );
         assert_eq!(
-            vf(args(true, Format::Mp4, None, Trim::default(), i, o)).unwrap(),
+            vf(args(
+                true,
+                Format::Mp4,
+                None,
+                Trim::default(),
+                Edit::default(),
+                i,
+                o
+            ))
+            .unwrap(),
             "scale=trunc(iw/2)*2:trunc(ih/2)*2"
         );
         assert_eq!(
-            vf(args(true, Format::Mp3, Some(720), Trim::default(), i, o)),
+            vf(args(
+                true,
+                Format::Mp3,
+                Some(720),
+                Trim::default(),
+                Edit::default(),
+                i,
+                o
+            )),
             None
         );
     }
@@ -892,7 +1017,15 @@ mod tests {
     #[test]
     fn gif_arguments_make_a_palette_and_drop_sound() {
         let (i, o) = (Path::new("in.mkv"), Path::new("out.gif"));
-        let a = strings(args(true, Format::Gif, Some(480), Trim::default(), i, o));
+        let a = strings(args(
+            true,
+            Format::Gif,
+            Some(480),
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+        ));
         assert!(a.contains(&"-an".into()));
         assert!(a.windows(2).any(|w| w == ["-map", "0:v:0"]));
         assert!(a.windows(2).any(|w| w == ["-loop", "0"]));
@@ -903,7 +1036,15 @@ mod tests {
             assert!(vf.contains(part), "{vf} lacks {part}");
         }
         assert_eq!(a.last().unwrap(), "out.gif");
-        let original = strings(args(true, Format::Gif, None, Trim::default(), i, o));
+        let original = strings(args(
+            true,
+            Format::Gif,
+            None,
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+        ));
         let vf = &original[original.iter().position(|s| s == "-vf").unwrap() + 1];
         assert!(vf.contains("scale=trunc(iw/2)*2:trunc(ih/2)*2") && !vf.contains("min("));
         assert_eq!(Format::Gif.extension(), "gif");
@@ -916,7 +1057,15 @@ mod tests {
             start_ms: Some(2_000),
             end_ms: Some(5_500),
         };
-        let a = strings(args(true, Format::Gif, Some(480), trim, i, o));
+        let a = strings(args(
+            true,
+            Format::Gif,
+            Some(480),
+            trim,
+            Edit::default(),
+            i,
+            o,
+        ));
         let at = |s: &str| a.iter().position(|x| x == s).unwrap();
         assert_eq!(a[at("-ss") + 1], "2.000");
         assert_eq!(a[at("-t") + 1], "3.500");
@@ -940,6 +1089,7 @@ mod tests {
             Format::Gif,
             Some(480),
             Trim::default(),
+            Edit::default(),
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -992,13 +1142,21 @@ mod tests {
     #[test]
     fn trim_puts_seek_before_input_and_length_after() {
         let (i, o) = (Path::new("in.mkv"), Path::new("out.mp4"));
-        let plain = strings(args(true, Format::Mp4, None, Trim::default(), i, o));
+        let plain = strings(args(
+            true,
+            Format::Mp4,
+            None,
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+        ));
         assert!(!plain.contains(&"-ss".into()) && !plain.contains(&"-t".into()));
         let both = Trim {
             start_ms: Some(1_500),
             end_ms: Some(4_000),
         };
-        let a = strings(args(true, Format::Mp4, None, both, i, o));
+        let a = strings(args(true, Format::Mp4, None, both, Edit::default(), i, o));
         assert_eq!(
             a[..9],
             [
@@ -1018,14 +1176,30 @@ mod tests {
             start_ms: None,
             end_ms: Some(62_005),
         };
-        let a = strings(args(true, Format::M4a, None, end_only, i, o));
+        let a = strings(args(
+            true,
+            Format::M4a,
+            None,
+            end_only,
+            Edit::default(),
+            i,
+            o,
+        ));
         assert!(!a.contains(&"-ss".into()));
         assert_eq!(a[5..9], ["-i", "in.mkv", "-t", "62.005"]);
         let start_only = Trim {
             start_ms: Some(30_000),
             end_ms: None,
         };
-        let a = strings(args(true, Format::Flac, None, start_only, i, o));
+        let a = strings(args(
+            true,
+            Format::Flac,
+            None,
+            start_only,
+            Edit::default(),
+            i,
+            o,
+        ));
         assert_eq!(a[5..9], ["-ss", "30.000", "-i", "in.mkv"]);
         assert!(!a.contains(&"-t".into()));
     }
@@ -1050,6 +1224,7 @@ mod tests {
             Format::Mp4,
             None,
             trim,
+            Edit::default(),
             &|p| reports.borrow_mut().push(p),
             &AtomicBool::new(false),
         )
@@ -1068,6 +1243,7 @@ mod tests {
             Format::M4a,
             None,
             late,
+            Edit::default(),
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -1091,7 +1267,7 @@ mod tests {
             };
             let out = reserve_output(&clip, Format::M4a).unwrap();
             let mut reached = 0u64;
-            let a = args(false, Format::M4a, None, trim, &clip, &out);
+            let a = args(false, Format::M4a, None, trim, Edit::default(), &clip, &out);
             convert(&ffmpeg, &a, &AtomicBool::new(false), |us| {
                 reached = reached.max(us)
             })
@@ -1125,6 +1301,7 @@ mod tests {
             Format::M4a,
             None,
             Trim::default(),
+            Edit::default(),
             &|p| reports.borrow_mut().push(p),
             &AtomicBool::new(false),
         )
@@ -1170,6 +1347,7 @@ mod tests {
                 Format::Mp4,
                 Some(720),
                 Trim::default(),
+                Edit::default(),
                 &|_| {},
                 &AtomicBool::new(false),
             )
@@ -1182,6 +1360,130 @@ mod tests {
                 .unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
         }
+    }
+
+    #[test]
+    fn turn_goes_before_scale_in_the_filter() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let vf = |format, turn| {
+            let edit = Edit { turn, mute: false };
+            let a = strings(args(true, format, None, Trim::default(), edit, i, o));
+            a[a.iter().position(|s| s == "-vf").unwrap() + 1].clone()
+        };
+        assert!(vf(Format::Mp4, Turn::Right).starts_with("transpose=1,scale="));
+        assert!(vf(Format::Webm, Turn::Half).contains("hflip,vflip,scale="));
+        assert!(vf(Format::Gif, Turn::Left).starts_with("fps=10,transpose=2,scale="));
+        assert!(vf(Format::Mp4, Turn::None).starts_with("scale="));
+    }
+
+    #[test]
+    fn mute_drops_the_sound_map() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let mute = Edit {
+            mute: true,
+            ..Edit::default()
+        };
+        for (x264, format) in [
+            (true, Format::Mp4),
+            (false, Format::Mp4),
+            (true, Format::Webm),
+        ] {
+            let a = strings(args(x264, format, None, Trim::default(), mute, i, o));
+            assert!(a.contains(&"-an".to_string()), "{a:?}");
+            assert!(a.contains(&"0:v:0?".to_string()), "{a:?}");
+            assert!(
+                !a.iter()
+                    .any(|s| s == "0:a:0?" || s == "-c:a" || s == "-b:a"),
+                "{a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_formats_ignore_edits() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let edit = Edit {
+            turn: Turn::Right,
+            mute: true,
+        };
+        for format in [Format::M4a, Format::Mp3, Format::Flac, Format::Wav] {
+            assert_eq!(
+                args(true, format, None, Trim::default(), edit, i, o),
+                args(true, format, None, Trim::default(), Edit::default(), i, o)
+            );
+        }
+    }
+
+    #[test]
+    fn turning_a_clip_swaps_its_size() {
+        let Some(ffprobe) = keel_core::find_tool("ffprobe") else {
+            eprintln!("skipped: ffprobe is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = sized_clip(dir.path(), "160x120") else {
+            return;
+        };
+        let edit = Edit {
+            turn: Turn::Right,
+            mute: true,
+        };
+        let src = dir.path().join("clip.mkv");
+        std::fs::rename(&clip, &src).unwrap();
+        run(
+            std::slice::from_ref(&src),
+            Format::Mp4,
+            None,
+            Trim::default(),
+            edit,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height",
+            ])
+            .args(["-of", "csv=p=0"])
+            .arg(src.with_extension("mp4"))
+            .output()
+            .unwrap();
+        // One stream only: the sound was left out.
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "video,120,160");
+    }
+
+    #[test]
+    fn muting_an_audio_only_file_to_mp4_fails_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let song = dir.path().join("song.mp3");
+        std::fs::write(&song, b"not checked before the mute refusal").unwrap();
+        let mute = Edit {
+            mute: true,
+            ..Edit::default()
+        };
+        let reports = std::cell::RefCell::new(Vec::new());
+        let error = run(
+            &[song, clip],
+            Format::Mp4,
+            None,
+            Trim::default(),
+            mute,
+            &|p| reports.borrow_mut().push(p),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Could not convert 1 of 2 files: song.mp3: song.mp3 has no picture; it would be empty without its sound"
+        );
+        assert_eq!(reports.borrow().last().unwrap().done_items, 1);
+        assert!(!dir.path().join("song.mp4").exists());
     }
 
     #[test]
@@ -1238,6 +1540,7 @@ mod tests {
                 format,
                 None,
                 Trim::default(),
+                Edit::default(),
                 &|p| reports.borrow_mut().push(p),
                 &AtomicBool::new(false),
             )
@@ -1253,7 +1556,15 @@ mod tests {
     #[test]
     fn wav_arguments_drop_video_and_write_pcm() {
         let (i, o) = (Path::new("in.mkv"), Path::new("out.wav"));
-        let a = strings(args(true, Format::Wav, Some(720), Trim::default(), i, o));
+        let a = strings(args(
+            true,
+            Format::Wav,
+            Some(720),
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+        ));
         assert!(a.windows(2).any(|w| w == ["-c:a", "pcm_s16le"]));
         assert!(a.windows(2).any(|w| w == ["-map", "0:a:0"]));
         assert!(a.contains(&"-vn".into()) && !a.contains(&"-c:v".into()));
@@ -1265,7 +1576,15 @@ mod tests {
     fn webm_arguments_pick_vp9_and_opus_and_keep_even_sizes() {
         let (i, o) = (Path::new("in.mkv"), Path::new("out.webm"));
         let vf = |a: &[String]| a[a.iter().position(|s| s == "-vf").unwrap() + 1].clone();
-        let a = strings(args(false, Format::Webm, Some(720), Trim::default(), i, o));
+        let a = strings(args(
+            false,
+            Format::Webm,
+            Some(720),
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+        ));
         assert_eq!(vf(&a), "scale=-2:'min(720,trunc(ih/2)*2)'");
         for pair in [
             ["-map", "0:v:0?"],
@@ -1281,7 +1600,15 @@ mod tests {
         }
         assert!(!a.contains(&"-vn".into()) && !a.contains(&"libx264".into()));
         assert_eq!(a.last().unwrap(), "out.webm");
-        let original = strings(args(true, Format::Webm, None, Trim::default(), i, o));
+        let original = strings(args(
+            true,
+            Format::Webm,
+            None,
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+        ));
         assert_eq!(vf(&original), "scale=trunc(iw/2)*2:trunc(ih/2)*2");
     }
 
@@ -1345,6 +1672,7 @@ mod tests {
                 format,
                 Some(480),
                 Trim::default(),
+                Edit::default(),
                 &|_| {},
                 &AtomicBool::new(false),
             )
@@ -1385,6 +1713,7 @@ mod tests {
                 format,
                 None,
                 Trim::default(),
+                Edit::default(),
                 &|_| {},
                 &AtomicBool::new(false),
             )
@@ -1405,6 +1734,7 @@ mod tests {
             Format::Gif,
             Some(480),
             Trim::default(),
+            Edit::default(),
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -1428,6 +1758,7 @@ mod tests {
             Format::Mp4,
             None,
             Trim::default(),
+            Edit::default(),
             &|_| {},
             &AtomicBool::new(true)
         )
@@ -1440,6 +1771,7 @@ mod tests {
             Format::M4a,
             None,
             Trim::default(),
+            Edit::default(),
             &|_| cancel.store(true, Ordering::Relaxed),
             &cancel,
         )
@@ -1453,6 +1785,7 @@ mod tests {
             Format::M4a,
             None,
             Trim::default(),
+            Edit::default(),
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -1478,6 +1811,7 @@ mod tests {
             Format::Mp4,
             None,
             Trim::default(),
+            Edit::default(),
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -1510,6 +1844,7 @@ mod tests {
                 Format::M4a,
                 None,
                 Trim::default(),
+                Edit::default(),
                 &|_| {},
                 &AtomicBool::new(false),
             );
