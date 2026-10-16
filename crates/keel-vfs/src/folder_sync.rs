@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileType, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// FAT keeps modification times to 2 seconds: closer times count as the same.
 const SLACK: Duration = Duration::from_secs(2);
@@ -37,6 +37,12 @@ pub enum Step {
         #[serde(serialize_with = "crate::du::lossy_path")]
         rel: PathBuf,
         bytes: u64,
+        /// The destination's size and modification time at the preview: [`apply`] refuses
+        /// to overwrite it if either has changed since.
+        #[serde(skip)]
+        dst_bytes: u64,
+        #[serde(skip)]
+        dst_modified: SystemTime,
     },
     MakeFolder {
         #[serde(serialize_with = "crate::du::lossy_path")]
@@ -355,6 +361,8 @@ impl Walk<'_> {
             self.out.steps.push(Step::Update {
                 rel,
                 bytes: sm.len(),
+                dst_bytes: dm.len(),
+                dst_modified: dt,
             });
         }
     }
@@ -399,27 +407,42 @@ pub fn apply(
         ));
     }
     let mut out = Applied::default();
+    // Folders that could not be made: nothing under them is written.
+    let mut bad: Vec<&Path> = Vec::new();
     for step in &preview.steps {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("operation cancelled"));
         }
         let rel = step.rel();
-        let done = match step {
-            Step::MakeFolder { .. } => make_folder(&dst.join(rel)).map(|()| out.folders += 1),
-            Step::Copy { .. } | Step::Update { .. } => {
-                let update = matches!(step, Step::Update { .. });
-                put_file(&src.join(rel), &dst.join(rel), update).map(|n| {
-                    out.bytes += n;
-                    if update {
-                        out.updated += 1;
-                    } else {
-                        out.copied += 1;
-                    }
-                })
-            }
+        let was = match step {
+            Step::Update {
+                dst_bytes,
+                dst_modified,
+                ..
+            } => Some((*dst_bytes, *dst_modified)),
+            Step::Copy { .. } | Step::MakeFolder { .. } => None,
             _ => continue,
         };
+        let done = if bad.iter().any(|b| rel.starts_with(b)) {
+            Err(anyhow!("its folder could not be made"))
+        } else if let Err(e) = real_dirs(src, rel).and_then(|()| real_dirs(dst, rel)) {
+            Err(e)
+        } else if let Step::MakeFolder { .. } = step {
+            make_folder(&dst.join(rel)).map(|()| out.folders += 1)
+        } else {
+            put_file(&src.join(rel), &dst.join(rel), was).map(|n| {
+                out.bytes += n;
+                if was.is_some() {
+                    out.updated += 1;
+                } else {
+                    out.copied += 1;
+                }
+            })
+        };
         if let Err(e) = done {
+            if let Step::MakeFolder { .. } = step {
+                bad.push(rel);
+            }
             out.failed.push(Failure {
                 rel: rel.to_owned(),
                 error: format!("{e:#}"),
@@ -427,6 +450,24 @@ pub fn apply(
         }
     }
     Ok(out)
+}
+
+/// Every folder between `root` and `rel` (both excluded) is still a real folder, not a link.
+/// shortcut: a swap between this check and the write still goes through; open each folder
+/// with O_NOFOLLOW (openat) if that race ever matters.
+fn real_dirs(root: &Path, rel: &Path) -> anyhow::Result<()> {
+    for a in rel
+        .ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+    {
+        if !fs::symlink_metadata(root.join(a)).is_ok_and(|m| m.is_dir()) {
+            return Err(anyhow!(
+                "a folder on the way was replaced since the preview"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn make_folder(p: &Path) -> anyhow::Result<()> {
@@ -444,9 +485,11 @@ fn make_folder(p: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Copies `src` over `dst` (which must still be a regular file when `update`, and must still
-/// not exist otherwise) with the source's modification time. Returns the bytes written.
-fn put_file(src: &Path, dst: &Path, update: bool) -> anyhow::Result<u64> {
+/// Copies `src` over `dst` with the source's modification time. With `was` (an update),
+/// `dst` must still be a regular file of that size and modification time; without it, `dst`
+/// must still not exist. Returns the bytes written.
+fn put_file(src: &Path, dst: &Path, was: Option<(u64, SystemTime)>) -> anyhow::Result<u64> {
+    let update = was.is_some();
     let sm = fs::symlink_metadata(src)?;
     if !sm.is_file() {
         return Err(anyhow!("the source is no longer a regular file"));
@@ -454,7 +497,15 @@ fn put_file(src: &Path, dst: &Path, update: bool) -> anyhow::Result<u64> {
     let mtime = sm.modified()?;
     let check_dst = || -> anyhow::Result<()> {
         match fs::symlink_metadata(dst) {
-            Ok(m) if update && m.is_file() => Ok(()),
+            Ok(m) if update && m.is_file() => match (was, m.modified()) {
+                (Some((len, t)), Ok(mt))
+                    if m.len() == len
+                        && t.duration_since(mt).unwrap_or_else(|e| e.duration()) <= SLACK =>
+                {
+                    Ok(())
+                }
+                _ => Err(anyhow!("the destination changed since the preview")),
+            },
             Ok(_) if update => Err(anyhow!("the destination is no longer a regular file")),
             Ok(_) => Err(anyhow!("the destination appeared since the preview")),
             Err(e) if !update && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -469,10 +520,16 @@ fn put_file(src: &Path, dst: &Path, update: bool) -> anyhow::Result<u64> {
     let tmp = partial(dir, name)?;
     let written = (|| -> anyhow::Result<u64> {
         let n = fs::copy(src, &tmp)?;
-        fs::File::options()
-            .write(true)
-            .open(&tmp)?
-            .set_modified(mtime)?;
+        // The copy has the source's mode (maybe read-only), so set the time without write
+        // access: futimens needs ownership; Windows needs FILE_WRITE_ATTRIBUTES.
+        #[cfg(not(windows))]
+        let f = fs::File::open(&tmp)?;
+        #[cfg(windows)]
+        let f = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::File::options().access_mode(0x0100).open(&tmp)?
+        };
+        f.set_modified(mtime)?;
         // shortcut: a file made in the gap between this check and the rename is replaced;
         // use a no-replace rename (renamex_np / renameat2) if that race ever matters.
         check_dst()?;
@@ -485,16 +542,44 @@ fn put_file(src: &Path, dst: &Path, update: bool) -> anyhow::Result<u64> {
     written
 }
 
-/// Creates an empty `.<name>.keel-sync-partial` in `dir` (a counter added when it is taken).
-fn partial(dir: &Path, name: &std::ffi::OsStr) -> anyhow::Result<PathBuf> {
-    for n in 0u32.. {
+/// Creates an empty `.<name>.keel-sync-partial` in `dir` (a counter added when it is taken),
+/// `name` shortened so the whole name fits in 255 bytes. Partial files a killed run left for
+/// the same name are removed first.
+fn partial(dir: &Path, name: &OsStr) -> anyhow::Result<PathBuf> {
+    // 255 less the dot, the suffix and up to 4 counter digits.
+    const MAX: usize = 255 - 1 - ".keel-sync-partial".len() - 4;
+    let mut stem = name.to_os_string();
+    if stem.len() > MAX {
+        let s = name.to_string_lossy();
+        let mut end = MAX;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        stem = s[..end].into();
+    }
+    let at = |n: u32| {
         let mut t = OsString::from(".");
-        t.push(name);
+        t.push(&stem);
         t.push(".keel-sync-partial");
         if n > 0 {
             t.push(n.to_string());
         }
-        let p = dir.join(t);
+        dir.join(t)
+    };
+    // shortcut: two runs into one DST at once could remove each other's partial, and a gap
+    // in the numbers stops the sweep; upgrade to a SIGINT handler that sets the cancel flag
+    // (so no partial is left behind) if that matters.
+    for n in 0..=1000 {
+        match fs::symlink_metadata(at(n)) {
+            Ok(m) if m.is_file() => {
+                let _ = fs::remove_file(at(n));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    for n in 0u32.. {
+        let p = at(n);
         match fs::File::options().write(true).create_new(true).open(&p) {
             Ok(_) => return Ok(p),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {}
@@ -534,6 +619,10 @@ mod tests {
         (t, s, d)
     }
 
+    fn mtime(p: &Path) -> SystemTime {
+        fs::symlink_metadata(p).unwrap().modified().unwrap()
+    }
+
     fn p(s: &str) -> PathBuf {
         s.split('/').collect()
     }
@@ -561,7 +650,9 @@ mod tests {
             vec![
                 Step::Update {
                     rel: p("changed.txt"),
-                    bytes: 6
+                    bytes: 6,
+                    dst_bytes: 3,
+                    dst_modified: mtime(&d.join("changed.txt")),
                 },
                 Step::Copy {
                     rel: p("new.txt"),
@@ -619,7 +710,9 @@ mod tests {
             run(&s, &d, Mode::Mirror).steps,
             vec![Step::Update {
                 rel: p("a.txt"),
-                bytes: 12
+                bytes: 12,
+                dst_bytes: 5,
+                dst_modified: mtime(&d.join("a.txt")),
             }]
         );
     }
@@ -872,5 +965,106 @@ mod tests {
         let e = apply(&s, &d, &plan, &AtomicBool::new(true)).unwrap_err();
         assert_eq!(e.to_string(), "operation cancelled");
         assert_eq!(names(&d), before);
+    }
+
+    fn errors(a: &Applied) -> Vec<(String, String)> {
+        let f = |f: &Failure| (f.rel.to_string_lossy().into_owned(), f.error.clone());
+        a.failed.iter().map(f).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_copies_a_read_only_source_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, s, d) = pair();
+        put(&s, "ro.txt", "locked", 100);
+        fs::set_permissions(s.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+        let got = apply(&s, &d, &run(&s, &d, Mode::Copy), &AtomicBool::new(false)).unwrap();
+        assert_eq!((got.copied, got.failed.clone()), (1, vec![]), "{got:?}");
+        assert_eq!(fs::read_to_string(d.join("ro.txt")).unwrap(), "locked");
+        assert_eq!(mtime(&s.join("ro.txt")), mtime(&d.join("ro.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steps_under_a_failed_folder_are_skipped() {
+        let (_t, s, d) = pair();
+        put(&s, "sub/x.txt", "x", 100);
+        put(&s, "sub/deeper/y.txt", "y", 100);
+        let plan = run(&s, &d, Mode::Copy);
+        fs::write(d.join("sub"), "in the way").unwrap();
+        let got = apply(&s, &d, &plan, &AtomicBool::new(false)).unwrap();
+        let gone = "its folder could not be made".to_string();
+        let e = errors(&got);
+        assert_eq!(e.len(), 4, "{e:?}");
+        assert_eq!(e[0].0, "sub");
+        for (rel, why) in &e[1..] {
+            assert_eq!(why, &gone, "{rel}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_never_writes_through_a_folder_swapped_for_a_link() {
+        let (t, s, d) = pair();
+        let other = t.path().join("other");
+        fs::create_dir(&other).unwrap();
+        put(&s, "sub/x.txt", "x", 100);
+        put(&s, "both/y.txt", "y", 100);
+        fs::create_dir(d.join("both")).unwrap();
+        let plan = run(&s, &d, Mode::Copy);
+        // Made since the preview (sub) and swapped since it (both).
+        std::os::unix::fs::symlink(&other, d.join("sub")).unwrap();
+        fs::remove_dir(d.join("both")).unwrap();
+        std::os::unix::fs::symlink(&other, d.join("both")).unwrap();
+        let got = apply(&s, &d, &plan, &AtomicBool::new(false)).unwrap();
+        assert!(names(&other).is_empty(), "{:?}", names(&other));
+        let e = errors(&got);
+        let rels: Vec<_> = e.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(rels, ["both/y.txt", "sub", "sub/x.txt"], "{e:?}");
+        assert_eq!(e[0].1, "a folder on the way was replaced since the preview");
+    }
+
+    #[test]
+    fn apply_never_overwrites_a_destination_changed_since_the_preview() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "from src", 100);
+        put(&d, "a.txt", "old", 1000);
+        let plan = run(&s, &d, Mode::Copy);
+        fs::write(d.join("a.txt"), "mine").unwrap();
+        let got = apply(&s, &d, &plan, &AtomicBool::new(false)).unwrap();
+        assert_eq!(got.updated, 0);
+        assert_eq!(
+            errors(&got),
+            [(
+                "a.txt".into(),
+                "the destination changed since the preview".into()
+            )]
+        );
+        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "mine");
+        assert_eq!(names(&d), vec!["a.txt"]);
+    }
+
+    #[test]
+    fn apply_copies_a_file_with_a_250_byte_name() {
+        let (_t, s, d) = pair();
+        let long = "n".repeat(250);
+        put(&s, &long, "long", 100);
+        let got = apply(&s, &d, &run(&s, &d, Mode::Copy), &AtomicBool::new(false)).unwrap();
+        assert_eq!((got.copied, got.failed.clone()), (1, vec![]), "{got:?}");
+        assert_eq!(names(&d), vec![long]);
+    }
+
+    #[test]
+    fn a_partial_left_by_a_killed_run_is_removed_by_the_next() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "a", 100);
+        fs::write(d.join(".a.txt.keel-sync-partial"), "half").unwrap();
+        fs::write(d.join(".a.txt.keel-sync-partial1"), "half").unwrap();
+        // Not a regular file: left alone.
+        fs::create_dir(d.join(".a.txt.keel-sync-partial2")).unwrap();
+        let got = apply(&s, &d, &run(&s, &d, Mode::Copy), &AtomicBool::new(false)).unwrap();
+        assert_eq!(got.copied, 1, "{got:?}");
+        assert_eq!(names(&d), vec![".a.txt.keel-sync-partial2", "a.txt"]);
     }
 }

@@ -69,11 +69,18 @@ only: it never deletes and never overwrites a DST file that is newer (`keep newe
 - Steps run in path order, so a folder is made before its files.
 - Each file is written to a temporary `.<name>.keel-sync-partial` in the destination
   folder, given the source's modification time, then renamed over the DST file. A
-  failed or cancelled file leaves no temporary file behind.
+  file that fails leaves no temporary file behind, but Ctrl-C (which kills the run) can
+  leave a `.keel-sync-partial` file; the next run into that folder removes it. A very
+  long name is shortened in the temporary name to keep it within 255 bytes.
 - Just before each file is written it is checked again: the source must still be a
   regular file (links are never followed); for a new file the DST name must still be
   free (a file that appeared since the preview is not overwritten, and is reported as a
-  failure); for an update the DST file must still be a regular file, not a link.
+  failure); for an update the DST file must still be a regular file, not a link, with
+  the size and modification time it had at the preview (a changed file is not
+  overwritten, and is reported as a failure). Every folder on the way, on both sides,
+  must still be a real folder, not a link swapped in since the preview.
+- If a folder cannot be made, nothing inside it is written; each step under it is
+  reported as a failure.
 - A step that fails is reported and the run goes on with the next one.
 
 ```text
