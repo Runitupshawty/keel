@@ -12,7 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct InsertDialog {
     base: PathBuf,
+    /// `base` canonicalized once, so the per-frame check does not touch the disk for it.
+    base_real: Option<PathBuf>,
     from: String,
+    /// The path Browse picked; `from` shows it lossily, so it is used while `from` is unedited.
+    picked: Option<PathBuf>,
+    /// The last checked `from` path and its verdict, so the disk is only asked when it changes.
+    checked: Option<(PathBuf, bool)>,
     at: u32,
     pages: String,
 }
@@ -20,23 +26,58 @@ pub struct InsertDialog {
 impl InsertDialog {
     pub fn new(base: PathBuf) -> Self {
         Self {
+            base_real: base.canonicalize().ok(),
             base,
             from: String::new(),
+            picked: None,
+            checked: None,
             at: 0,
             pages: String::new(),
         }
     }
 }
 
-/// `from` names an existing regular file ending in `.pdf` (any case) that is not `base`.
-fn from_ok(base: &Path, from: &str) -> bool {
-    let from = Path::new(from.trim());
-    !from.as_os_str().is_empty()
-        && from
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+/// The typed `text` as a path; a relative one is taken beside `base`, not in the process cwd.
+fn resolve_from(base: &Path, text: &str) -> PathBuf {
+    let typed = Path::new(text.trim());
+    match base.parent() {
+        Some(dir) if typed.is_relative() => dir.join(typed),
+        _ => typed.to_path_buf(),
+    }
+}
+
+/// The PDF to insert from: the picked path while the text still shows it, else the typed one.
+fn from_path(d: &InsertDialog) -> Option<PathBuf> {
+    if d.from.trim().is_empty() {
+        return None;
+    }
+    match &d.picked {
+        Some(p) if p.to_string_lossy() == d.from => Some(p.clone()),
+        _ => Some(resolve_from(&d.base, &d.from)),
+    }
+}
+
+/// `from` names an existing regular file ending in `.pdf` (any case) that is not `base_real`.
+fn is_other_pdf(base_real: Option<&Path>, from: &Path) -> bool {
+    from.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
         && std::fs::metadata(from).is_ok_and(|m| m.is_file())
-        && from.canonicalize().ok() != base.canonicalize().ok()
+        && from.canonicalize().ok().as_deref() != base_real
+}
+
+/// [`is_other_pdf`] for the dialog's `from` path, asked again only when that path changes.
+fn from_ok(d: &mut InsertDialog) -> bool {
+    let Some(from) = from_path(d) else {
+        return false;
+    };
+    match &d.checked {
+        Some((p, ok)) if *p == from => *ok,
+        _ => {
+            let ok = is_other_pdf(d.base_real.as_deref(), &from);
+            d.checked = Some((from, ok));
+            ok
+        }
+    }
 }
 
 /// Only the form of the page list (`3,1-2,5`); the child checks it against the PDF.
@@ -51,7 +92,9 @@ pub fn ui(ui: &mut egui::Ui, d: &mut InsertDialog, cancel: &mut bool) -> Option<
     ui.label(d.base.file_name().unwrap_or_default().to_string_lossy());
     ui.horizontal(|ui| {
         ui.label(tr("pdf_dialogs.insert_from"));
-        ui.text_edit_singleline(&mut d.from);
+        if ui.text_edit_singleline(&mut d.from).changed() {
+            d.picked = None;
+        }
         if ui.button(tr("pdf_dialogs.browse")).clicked() {
             let picked = crate::platform::file_dialog(tr("pdf_dialogs.insert_from"), |f| {
                 let f = f.add_filter(tr("pdf_dialogs.insert_filter"), &["pdf", "PDF"]);
@@ -63,6 +106,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut InsertDialog, cancel: &mut bool) -> Option<
             });
             if let Some(path) = picked {
                 d.from = path.to_string_lossy().into_owned();
+                d.picked = Some(path);
             }
         }
     });
@@ -76,16 +120,16 @@ pub fn ui(ui: &mut egui::Ui, d: &mut InsertDialog, cancel: &mut bool) -> Option<
         ui.add(egui::TextEdit::singleline(&mut d.pages).hint_text(tr("pdf_dialogs.insert_hint")));
     });
     ui.weak(tr("pdf_dialogs.pages_note"));
+    let ready = from_ok(d) && pages_ok(d.pages.trim());
     let pages = d.pages.trim();
     let mut out = None;
     ui.horizontal(|ui| {
-        let ready = from_ok(&d.base, &d.from) && pages_ok(pages);
         let go = ui.add_enabled(ready, egui::Button::new(tr("pdf_dialogs.insert")));
         crate::a11y::first_focus(&go);
-        if go.clicked() {
+        if let (true, Some(from)) = (go.clicked(), from_path(d)) {
             out = Some(Action::PdfInsertInto {
                 base: d.base.clone(),
-                from: PathBuf::from(d.from.trim()),
+                from,
                 at: d.at,
                 pages: (!pages.is_empty()).then(|| pages.to_owned()),
             });
@@ -221,6 +265,74 @@ mod tests {
         );
     }
 
+    /// A fresh dialog on `base` with `text` typed in; the check passes.
+    fn text_ok(base: &Path, text: &str) -> bool {
+        let mut d = InsertDialog::new(base.to_path_buf());
+        d.from = text.into();
+        from_ok(&mut d)
+    }
+
+    #[test]
+    fn a_relative_from_name_resolves_beside_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("x.pdf");
+        let other = dir.path().join("other.pdf");
+        for p in [&base, &other] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        assert_ne!(std::env::current_dir().ok().as_deref(), Some(dir.path()));
+        let mut d = InsertDialog::new(base.clone());
+        d.from = " other.pdf ".into();
+        assert_eq!(from_path(&d), Some(other));
+        assert!(from_ok(&mut d));
+        d.from = "  ".into();
+        assert_eq!(from_path(&d), None);
+        assert!(!from_ok(&mut d));
+    }
+
+    #[test]
+    fn a_picked_path_is_used_until_the_text_is_edited() {
+        let mut d = InsertDialog::new(PathBuf::from("/a/x.pdf"));
+        let picked = PathBuf::from("/b/picked.pdf");
+        d.from = picked.to_string_lossy().into_owned();
+        d.picked = Some(picked.clone());
+        assert_eq!(from_path(&d), Some(picked));
+        d.from = "typed.pdf".into();
+        assert_eq!(from_path(&d), Some(PathBuf::from("/a/typed.pdf")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picked_non_utf8_path_is_kept() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("x.pdf");
+        let picked = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.pdf"));
+        let mut d = InsertDialog::new(base);
+        d.from = picked.to_string_lossy().into_owned();
+        d.picked = Some(picked.clone());
+        assert_eq!(from_path(&d), Some(picked));
+    }
+
+    #[test]
+    fn from_check_is_cached_until_the_path_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("x.pdf");
+        let other = dir.path().join("other.pdf");
+        let third = dir.path().join("third.pdf");
+        for p in [&base, &other, &third] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let mut d = InsertDialog::new(base);
+        d.from = other.to_string_lossy().into_owned();
+        assert!(from_ok(&mut d));
+        std::fs::remove_file(&other).unwrap();
+        assert!(from_ok(&mut d), "same path: the cached verdict");
+        std::fs::remove_file(&third).unwrap();
+        d.from = third.to_string_lossy().into_owned();
+        assert!(!from_ok(&mut d), "new path: checked again");
+    }
+
     #[test]
     fn insert_refuses_a_bad_from_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -230,15 +342,17 @@ mod tests {
         for p in [&base, &other, &txt] {
             std::fs::write(p, b"x").unwrap();
         }
-        let s = |p: &Path| p.to_string_lossy().into_owned();
-        assert!(from_ok(&base, &s(&other)), "an existing PDF, any case");
-        assert!(!from_ok(&base, ""));
-        assert!(!from_ok(&base, &s(&dir.path().join("missing.pdf"))));
-        assert!(!from_ok(&base, &s(&txt)), "not a PDF");
-        assert!(!from_ok(&base, &s(dir.path())), "a folder");
-        assert!(!from_ok(&base, &s(&base)), "the base itself");
-        let same = dir.path().join(".").join("x.pdf");
-        assert!(!from_ok(&base, &s(&same)), "the base by another spelling");
+        let ok = |p: &Path| text_ok(&base, &p.to_string_lossy());
+        assert!(ok(&other), "an existing PDF, any case");
+        assert!(!text_ok(&base, ""));
+        assert!(!ok(&dir.path().join("missing.pdf")));
+        assert!(!ok(&txt), "not a PDF");
+        assert!(!ok(dir.path()), "a folder");
+        assert!(!ok(&base), "the base itself");
+        assert!(
+            !ok(&dir.path().join(".").join("x.pdf")),
+            "the base by another spelling"
+        );
         assert!(pages_ok("3,1-2, 5") && pages_ok(""));
         assert!(!pages_ok("all"));
     }
