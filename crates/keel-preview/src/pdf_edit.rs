@@ -4,10 +4,73 @@
 
 use crate::pdf::{LOCK, PDFIUM};
 use pdfium_render::prelude::*;
+use std::ffi::OsString;
+use std::io::{self, Read};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
+
+/// The `.keel-partial-` file `write_new` made and has not yet renamed or removed; one at a
+/// time, as every caller holds pdfium's `LOCK`.
+static OWNED_PARTIAL: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Removes the partial file this process made and still owns, if any: an edit child calls it
+/// when its parent is gone. Never `out` itself, and never a partial `write_new` did not create.
+pub(crate) fn remove_owned_partial() {
+    let mut owned = OWNED_PARTIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(partial) = owned.take() {
+        let _ = std::fs::remove_file(partial);
+    }
+}
+
+/// `paths` for a child's stdin: each path's bytes and a NUL, then one more NUL.
+fn encode_paths(paths: &[PathBuf]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for path in paths {
+        bytes.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        bytes.push(0);
+    }
+    bytes.push(0);
+    bytes
+}
+
+/// The paths `encode_paths` wrote to `r`, read up to the closing NUL and no further; refused
+/// when empty, unterminated or over 64 MiB.
+pub(crate) fn read_paths(r: &mut impl Read) -> io::Result<Vec<PathBuf>> {
+    const MAX: usize = 64 << 20;
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_owned());
+    let (mut paths, mut entry, mut total) = (Vec::new(), Vec::new(), 0);
+    // One byte per read, so nothing past the list is consumed (stdin is buffered anyway).
+    let mut byte = [0];
+    loop {
+        match r.read(&mut byte) {
+            Ok(0) => return Err(bad("the path list ends early")),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        total += 1;
+        if total > MAX {
+            return Err(bad("the path list is over 64 MiB"));
+        }
+        if byte[0] != 0 {
+            entry.push(byte[0]);
+        } else if entry.is_empty() {
+            return match paths.is_empty() {
+                true => Err(bad("no paths")),
+                false => Ok(paths),
+            };
+        } else {
+            let entry = std::mem::take(&mut entry);
+            // SAFETY: the parent is this same executable and wrote these with as_encoded_bytes.
+            paths.push(PathBuf::from(unsafe {
+                OsString::from_encoded_bytes_unchecked(entry)
+            }));
+        }
+    }
+}
 
 pub(crate) fn pdfium() -> Result<&'static Pdfium, String> {
     PDFIUM
@@ -128,14 +191,19 @@ fn write_new(
         }
         Err(error) => return Err(format!("{}: {error}", partial.display())),
     };
+    *OWNED_PARTIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(partial.clone());
     let result = write(&mut file).and_then(|()| file.sync_all().map_err(|error| error.to_string()));
     drop(file);
+    // Held across the rename and the cleanup, so remove_owned_partial never races either.
+    let mut owned = OWNED_PARTIAL.lock().unwrap_or_else(|e| e.into_inner());
     let result =
         result.and_then(|()| std::fs::rename(&partial, out).map_err(|error| error.to_string()));
-    result.map_err(|error| {
+    let result = result.map_err(|error| {
         let _ = std::fs::remove_file(&partial);
         format!("{}: {error}", out.display())
-    })
+    });
+    *owned = None;
+    result
 }
 
 /// Writes the pages of `inputs`, in order, to the new file `out`; the page count.
@@ -182,16 +250,17 @@ pub fn merge_pdfs_cancellable(
     }
 }
 
-/// Runs `program --pdf-merge-child out inputs...` until it exits or `cancel` is set.
+/// Runs `program --pdf-merge-child out`, `inputs` on its stdin, until it exits or `cancel`
+/// is set.
 fn merge_in_child(
     program: &Path,
     inputs: &[PathBuf],
     out: &Path,
     cancel: &AtomicBool,
 ) -> Result<u32, String> {
-    let mut args = vec![crate::pdf::MERGE_ARG.as_ref(), out.as_os_str()];
-    args.extend(inputs.iter().map(|p| p.as_os_str()));
-    count_in_child(program, &args, out, "the PDF merger", cancel)
+    let args = [crate::pdf::MERGE_ARG.as_ref(), out.as_os_str()];
+    let input = Some(encode_paths(inputs));
+    count_in_child(program, &args, input, out, "the PDF merger", cancel)
 }
 
 /// Runs a child that writes `out` and prints a count; a cancelled or crashed child's
@@ -199,6 +268,7 @@ fn merge_in_child(
 fn count_in_child(
     program: &Path,
     args: &[&std::ffi::OsStr],
+    input: Option<Vec<u8>>,
     out: &Path,
     what: &str,
     cancel: &AtomicBool,
@@ -209,7 +279,7 @@ fn count_in_child(
             let _ = std::fs::remove_file(partial);
         }
     };
-    run_child(program, args, what, cancel, cleanup)?
+    run_child(program, args, input, what, cancel, cleanup)?
         .trim()
         .parse()
         .map_err(|_| {
@@ -241,7 +311,7 @@ pub fn rotate_pdf_cancellable(
                 degrees.as_ref(),
             ];
             args.extend(pages.map(std::ffi::OsStr::new));
-            count_in_child(&program, &args, out, "the PDF rotator", cancel)
+            count_in_child(&program, &args, None, out, "the PDF rotator", cancel)
         }
         None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
         None => rotate_pdf(input, pages, degrees, out),
@@ -268,7 +338,7 @@ pub fn remove_pages_cancellable(
                 out.as_os_str(),
                 pages.as_ref(),
             ];
-            count_in_child(&program, &args, out, "the PDF page remover", cancel)
+            count_in_child(&program, &args, None, out, "the PDF page remover", cancel)
         }
         None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
         None => remove_pages(input, pages, out),
@@ -309,7 +379,7 @@ fn split_in_child(
         out_dir.as_os_str(),
     ];
     args.extend(ranges.map(std::ffi::OsStr::new));
-    let text = run_child(program, &args, "the PDF splitter", cancel, || {})?;
+    let text = run_child(program, &args, None, "the PDF splitter", cancel, || {})?;
     Ok(text.lines().map(PathBuf::from).collect())
 }
 
@@ -352,16 +422,17 @@ pub fn images_to_pdf_cancellable(
     }
 }
 
-/// Runs `program --pdf-from-images-child out inputs...` until it exits or `cancel` is set.
+/// Runs `program --pdf-from-images-child out`, `inputs` on its stdin, until it exits or
+/// `cancel` is set.
 fn from_images_in_child(
     program: &Path,
     inputs: &[PathBuf],
     out: &Path,
     cancel: &AtomicBool,
 ) -> Result<u32, String> {
-    let mut args = vec![crate::pdf::FROM_IMAGES_ARG.as_ref(), out.as_os_str()];
-    args.extend(inputs.iter().map(|p| p.as_os_str()));
-    count_in_child(program, &args, out, "the PDF maker", cancel)
+    let args = [crate::pdf::FROM_IMAGES_ARG.as_ref(), out.as_os_str()];
+    let input = Some(encode_paths(inputs));
+    count_in_child(program, &args, input, out, "the PDF maker", cancel)
 }
 
 /// Runs `program --pdf-images-child input out_dir dpi [ranges]` until it exits or `cancel`
@@ -382,26 +453,27 @@ fn images_in_child(
         dpi.as_ref(),
     ];
     args.extend(ranges.map(std::ffi::OsStr::new));
-    let text = run_child(program, &args, "the PDF page renderer", cancel, || {})?;
+    let text = run_child(program, &args, None, "the PDF page renderer", cancel, || {})?;
     Ok(text.lines().map(PathBuf::from).collect())
 }
 
-/// Runs `program args` until it exits or `cancel` is set (then kills it); stdout on exit 0,
-/// the error stdout names on exit 2. `cleanup` runs on every other end (cancel, a signal, an
-/// unknown exit code, a wait error): the child cleans up after itself only on 0 and 2.
+/// Runs `program args`, `input` written to its stdin, until it exits or `cancel` is set
+/// (then kills it); stdout on exit 0, the error stdout names on exit 2. `cleanup` runs on
+/// every other end (cancel, a signal, an unknown exit code, a wait error): the child cleans
+/// up after itself only on 0 and 2.
 fn run_child(
     program: &Path,
     args: &[&std::ffi::OsStr],
+    input: Option<Vec<u8>>,
     what: &str,
     cancel: &AtomicBool,
     cleanup: impl FnOnce(),
 ) -> Result<String, String> {
-    use std::io::Read;
     use std::process::{Command, Stdio};
     let mut command = Command::new(program);
     command
         .args(args)
-        // A pipe nobody writes to: the child sees EOF when this process is gone.
+        // Open until this returns, after `input`: the child sees EOF when this process is gone.
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -414,7 +486,18 @@ fn run_child(
     let mut child = command
         .spawn()
         .map_err(|e| format!("{what} did not start: {e}"))?;
-    let _stdin = child.stdin.take();
+    let stdin = child.stdin.take();
+    // Written on a thread, so a child that never reads cannot block a cancel; the thread hands
+    // the pipe back to keep it open. A failed write means the child is gone, and its exit
+    // status says how (a child short of its list exits 64, reported as a crash).
+    let _stdin = std::thread::spawn(move || {
+        let mut stdin = stdin;
+        if let (Some(pipe), Some(input)) = (stdin.as_mut(), input) {
+            use std::io::Write;
+            let _ = pipe.write_all(&input).and_then(|()| pipe.flush());
+        }
+        stdin
+    });
     // Drain both pipes on threads so a full pipe never stalls the child.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -958,17 +1041,111 @@ mod tests {
         let inputs = [dir.path().join("a.png"), dir.path().join("b.png")];
         let cancel = Default::default();
         let pages = super::from_images_in_child(&child, &inputs, &out, &cancel).unwrap();
-        assert_eq!(pages, 4, "flag, out and both inputs");
-        let echo = fake_child(dir.path(), r#"printf '%s|' "$@"; exit 2"#);
+        assert_eq!(pages, 2, "flag and out; the inputs go over stdin");
+        // The child echoes its arguments, then the input list it reads, NULs shown as `|`.
+        let size = super::encode_paths(&inputs).len();
+        let echo = fake_child(
+            dir.path(),
+            &format!(r#"printf '%s|' "$@"; head -c {size} | tr '\0' '|'; exit 2"#),
+        );
         let error = super::from_images_in_child(&echo, &inputs, &out, &cancel).unwrap_err();
         let expect = format!(
-            "{}|{}|{}|{}|",
+            "{}|{}|{}|{}||",
             crate::pdf::FROM_IMAGES_ARG,
             out.display(),
             inputs[0].display(),
             inputs[1].display()
         );
         assert_eq!(error, expect);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn many_long_inputs_reach_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        // 5000 paths of about 250 bytes: past macOS's 1 MiB ARG_MAX on argv.
+        let inputs: Vec<PathBuf> = (0..5000)
+            .map(|i| dir.path().join(format!("{i:05}-{}.pdf", "x".repeat(240))))
+            .collect();
+        let size = super::encode_paths(&inputs).len();
+        assert!(size > 1_200_000, "{size}");
+        // The child counts the list bytes it read as its page count.
+        let child = fake_child(dir.path(), &format!("head -c {size} | wc -c"));
+        let out = dir.path().join("out.pdf");
+        let read = super::merge_in_child(&child, &inputs, &out, &Default::default());
+        assert_eq!(read, Ok(size as u32));
+    }
+
+    #[test]
+    fn path_list_round_trips_over_the_pipe() {
+        let mut paths = vec![
+            PathBuf::from("/tmp/with spaces/a b.pdf"),
+            PathBuf::from("/tmp/new\nline.pdf"),
+            PathBuf::from("relative.png"),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"/tmp/bad-\xff.pdf",
+            )));
+        }
+        let mut bytes = super::encode_paths(&paths);
+        // Anything after the closing NUL is left for the parent-gone watch.
+        bytes.extend_from_slice(b"rest");
+        let mut r = std::io::Cursor::new(bytes);
+        assert_eq!(super::read_paths(&mut r).unwrap(), paths);
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut r, &mut rest).unwrap();
+        assert_eq!(rest, "rest");
+    }
+
+    #[test]
+    fn an_empty_or_unterminated_path_list_is_refused() {
+        let read = |bytes: &[u8]| super::read_paths(&mut std::io::Cursor::new(bytes.to_vec()));
+        assert!(read(b"").is_err());
+        assert!(read(b"\0").is_err(), "an empty list");
+        assert!(read(&super::encode_paths(&[])).is_err());
+        assert!(read(b"a.pdf").is_err(), "no NUL");
+        assert!(read(b"a.pdf\0").is_err(), "no closing NUL");
+        assert_eq!(read(b"a.pdf\0\0").unwrap(), [PathBuf::from("a.pdf")]);
+    }
+
+    #[test]
+    fn owned_partial_is_removed_but_a_planted_one_is_not() {
+        // pdfium's lock, as every write_new caller holds it: no other write_new runs meanwhile.
+        let _pdfium = crate::pdf::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pdf");
+        let partial = super::partial_of(&out).unwrap();
+        let gone = || {
+            std::thread::spawn(super::remove_owned_partial)
+                .join()
+                .unwrap()
+        };
+        // The parent goes while the child writes: the partial goes, nothing is renamed.
+        let result = super::write_new(&out, |file| {
+            std::io::Write::write_all(file, b"half").unwrap();
+            assert!(partial.exists());
+            gone();
+            assert!(!partial.exists());
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!out.exists() && !partial.exists());
+        // A partial planted before create_new is never owned, so never removed.
+        std::fs::write(&partial, b"keep").unwrap();
+        assert!(super::write_new(&out, |_| Ok(())).is_err());
+        gone();
+        assert_eq!(std::fs::read(&partial).unwrap(), b"keep");
+        // Once renamed, the finished file is not the partial and stays.
+        std::fs::remove_file(&partial).unwrap();
+        super::write_new(&out, |file| {
+            std::io::Write::write_all(file, b"done").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        gone();
+        assert_eq!(std::fs::read(&out).unwrap(), b"done");
     }
 
     #[test]
