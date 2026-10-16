@@ -1,14 +1,16 @@
 # Folder sync
 
 Folder sync keeps one local folder in step with another. `preview` lists what a one-way
-copy or mirror from a source folder (SRC) to a destination folder (DST) would do, and
-writes nothing. `run` carries out a copy (new and changed files go across, nothing is
-deleted) or, with `--mirror`, a mirror whose deletes go to the Trash (see
-[Running](#running)). Two-way sync, archive and on-demand cache are not done.
+copy or mirror from a source folder (SRC) to a destination folder (DST), or a two-way
+sync between them, would do, and writes nothing. `run` carries out a copy (new and
+changed files go across, nothing is deleted) or, with `--mirror`, a mirror whose deletes
+go to the Trash (see [Running](#running)). A two-way sync can be previewed but not run
+(see [Two-way preview](#two-way-preview)); archive and on-demand cache are not done.
 
 ```sh
 keel folder-sync preview <SRC> <DST>            # copy mode
 keel folder-sync preview <SRC> <DST> --mirror   # mirror mode
+keel folder-sync preview <SRC> <DST> --two-way  # two-way (preview only)
 keel --json folder-sync preview <SRC> <DST>     # the preview as one JSON document
 keel folder-sync run <SRC> <DST>                # copy new and changed files
 keel folder-sync run <SRC> <DST> --mirror       # mirror; what SRC lacks goes to the Trash
@@ -63,6 +65,38 @@ are shown with replacement characters.
   nothing is copied, and mirror mode never deletes the DST entry. A DST hard link to that
   entry under a name SRC lacks is skipped with the reason `a hard link to an entry listed
   under another spelling`, so it is reported and never deleted.
+
+## Two-way preview
+
+`keel folder-sync preview <SRC> <DST> --two-way` lists what a two-way sync would do. It
+cannot be combined with `--mirror`, and `run` has no `--two-way`: two-way is preview
+only for now.
+
+- New and changed files go both ways. A file or folder only in SRC is copied to DST
+  (`copy`, `mkdir`); one only in DST is copied back to SRC (`copy back`, `mkdir back`).
+- When a file is on both sides and differs, the newer side wins: a newer SRC file is
+  `update`, a newer DST file is `update back`. There is no `keep newer` step.
+- A file whose sizes differ but whose modification times are within 2 seconds was
+  changed on both sides; neither side is newer, so it is skipped with the reason
+  `changed on both sides`.
+- Nothing is deleted, on either side. Without a record of the last sync, a file missing
+  on one side cannot be told apart from a new file on the other, so a two-way sync
+  copies it back rather than deleting it.
+- `--exclude` and the other [rules](#rules) (links, special files, other spellings)
+  apply in both directions.
+
+```text
+copy        docs/report.pdf (1.2 MB)
+update back notes.txt (5 B)
+mkdir back  photos
+copy back   photos/beach.jpg (2.1 MB)
+skip        todo.txt: changed on both sides
+1 to copy, 0 to update, 1 to copy back, 1 to update back (3.3 MB to write), 4 the same
+```
+
+The size in the summary counts both directions. In JSON the extra step kinds are
+`copy_back` and `update_back` (with `bytes`) and `make_folder_back`. The library's `apply`
+refuses a two-way preview (`two-way previews cannot be run yet`).
 
 ## Excluding names
 
