@@ -75,13 +75,14 @@ pub enum FileListMsg {
         entries: Vec<filelist::Entry>,
         failed: usize,
     },
-    /// Another list was read for Import (`list`: the tab's list when it was picked;
-    /// `name`: the imported file's name).
+    /// Another list was read for Import and merged into `list` (the tab's list when it was
+    /// picked; `name`: the imported file's name). Ok: the merge and why the imported file
+    /// could not be read in full, if so.
     Imported {
         pane: usize,
         list: Arc<FileListSearcher>,
         name: String,
-        result: Result<FileList, String>,
+        result: Result<(Merged, Option<String>), ImportError>,
     },
     /// The rows of `list` whose file is gone (their display forms, as `remove_selected`
     /// compares).
@@ -99,6 +100,28 @@ pub enum FileListMsg {
         changed: usize,
         missing: usize,
     },
+}
+
+/// Why an Import added nothing.
+#[derive(Debug)]
+pub enum ImportError {
+    /// The file could not be read.
+    Read(String),
+    /// The merged list would have more rows than this (`Limits::max_rows`).
+    TooMany(usize),
+}
+
+/// `list`'s rows with new ones appended (`merge_rows`).
+#[derive(Debug)]
+pub struct Merged {
+    /// The list's entries then the added ones (empty when nothing was added).
+    pub entries: Vec<filelist::Entry>,
+    pub added: usize,
+    /// Rows left out because the list (or an earlier new row) already has their file.
+    pub dups: usize,
+    /// The merged list's lossy reason: the list's own, else why Save would drop or change
+    /// an added row.
+    pub lossy: Option<String>,
 }
 
 /// The Export dialog.
@@ -372,11 +395,22 @@ impl AppState {
                         return;
                     };
                     let name = path.file_name().unwrap_or(path.as_os_str());
+                    let name = name.to_string_lossy().into_owned();
+                    let limits = Limits::default();
+                    // Map and merge here too: a large import must not stall the UI thread.
+                    let result = (read_file(&path, &limits))
+                        .map_err(|e| ImportError::Read(format!("{e:#}")))
+                        .and_then(|imported| {
+                            let why = imported.lossy.clone();
+                            let entries = map_columns(&list.list().columns, imported);
+                            let merged = merge_rows(list.list(), entries, limits.max_rows);
+                            Ok((merged.map_err(ImportError::TooMany)?, why))
+                        });
                     let msg = FileListMsg::Imported {
                         pane: p,
                         list,
-                        name: name.to_string_lossy().into_owned(),
-                        result: read_file(&path, &Limits::default()).map_err(|e| format!("{e:#}")),
+                        name,
+                        result,
                     };
                     worker::send(&tx, &ctx, Msg::FileList(msg));
                 });
@@ -474,7 +508,10 @@ impl AppState {
                 let Some(tab) = self.list_tab(pane, &list) else {
                     return self.toasts.error(tr("menu.not_a_list"));
                 };
-                let n = add_rows(tab, entries).to_string();
+                let n = match add_rows(tab, entries) {
+                    Ok(n) => n.to_string(),
+                    Err(max) => return self.toasts.error(too_many_rows(max)),
+                };
                 let text = if failed > 0 {
                     tr("menu.added_rows_failed").replace("{failed}", &failed.to_string())
                 } else {
@@ -488,26 +525,25 @@ impl AppState {
                 name,
                 result,
             } => {
-                let imported = match result {
-                    Ok(imported) => imported,
-                    Err(e) => {
+                let (merged, lossy) = match result {
+                    Ok(ok) => ok,
+                    Err(ImportError::Read(e)) => {
                         return self
                             .toasts
                             .error(tr("menu.import_failed").replace("{error}", &e))
                     }
+                    Err(ImportError::TooMany(max)) => return self.toasts.error(too_many_rows(max)),
                 };
                 let Some(tab) = self.list_tab(pane, &list) else {
                     return self.toasts.info(tr("menu.import_dropped"));
                 };
-                let lossy = imported.lossy.clone();
-                let entries = map_columns(&list.list().columns, imported);
-                let total = entries.len();
-                let n = add_rows(tab, entries);
+                let (n, dups) = (merged.added, merged.dups);
+                apply_merged(tab, merged);
                 let mut text = tr("menu.imported_rows")
                     .replace("{n}", &n.to_string())
                     .replace("{name}", &name);
-                if total > n {
-                    text += &tr("menu.imported_dups").replace("{dup}", &(total - n).to_string());
+                if dups > 0 {
+                    text += &tr("menu.imported_dups").replace("{dup}", &dups.to_string());
                 }
                 if let Some(why) = lossy {
                     text += &tr("menu.imported_lossy").replace("{why}", &why);
@@ -632,6 +668,12 @@ fn drop_rows(tab: &mut Tab, gone: &std::collections::HashSet<String>) -> usize {
 /// Replaces the entries of `tab`'s file list (columns, kind and lossiness kept), marks it
 /// edited and searches it again.
 fn set_entries(tab: &mut Tab, entries: Vec<filelist::Entry>) {
+    let lossy = (tab.filelist.as_ref()).and_then(|l| l.list().lossy.clone());
+    set_list(tab, entries, lossy);
+}
+
+/// As `set_entries`, with `lossy` as the list's lossy reason.
+fn set_list(tab: &mut Tab, entries: Vec<filelist::Entry>, lossy: Option<String>) {
     let Some(old) = tab.filelist.clone() else {
         return;
     };
@@ -640,7 +682,7 @@ fn set_entries(tab: &mut Tab, entries: Vec<filelist::Entry>) {
         columns: list.columns.clone(),
         entries,
         kind: list.kind,
-        lossy: list.lossy.clone(),
+        lossy,
     };
     tab.filelist = Some(Arc::new(
         FileListSearcher::new(old.label(), list).with_cap(LIST_HITS),
@@ -747,33 +789,94 @@ fn missing_paths(list: &FileList) -> Vec<String> {
         .collect()
 }
 
-/// Appends `entries` whose path is not in `tab`'s file list yet and searches it again:
-/// how many were added.
-fn add_rows(tab: &mut Tab, entries: Vec<filelist::Entry>) -> usize {
+/// Appends `entries` whose file (`same_file_key`) is not in `tab`'s file list yet and
+/// searches it again: how many were added, or Err(the row limit) when the list would pass
+/// it (nothing changes).
+fn add_rows(tab: &mut Tab, entries: Vec<filelist::Entry>) -> Result<usize, usize> {
     let Some(old) = tab.filelist.clone() else {
-        return 0;
+        return Ok(0);
     };
-    let list = old.list();
-    // The same path form a row gets, as `remove_selected` compares.
+    let merged = merge_rows(old.list(), entries, Limits::default().max_rows)?;
+    let n = merged.added;
+    apply_merged(tab, merged);
+    Ok(n)
+}
+
+/// Puts `merged` in `tab`'s file list (nothing changes when no row was added).
+fn apply_merged(tab: &mut Tab, merged: Merged) {
+    if merged.added > 0 {
+        set_list(tab, merged.entries, merged.lossy);
+    }
+}
+
+/// The error toast for a list that would pass `max` rows.
+fn too_many_rows(max: usize) -> String {
+    tr("menu.too_many_rows").replace("{max}", &max.to_string())
+}
+
+/// Why Save would drop or change a row added to a text or M3U list.
+const LOSSY_ADDED: &str = "it has added rows whose values or paths a text or M3U list cannot keep";
+
+/// `list`'s entries with `entries` appended whose file (`same_file_key`) is not listed yet
+/// (the first of repeats kept; extra values padded to `list`'s columns), or Err(`max_rows`)
+/// when the list would have more rows than that (`read_file` could not open it again).
+fn merge_rows(
+    list: &FileList,
+    entries: Vec<filelist::Entry>,
+    max_rows: usize,
+) -> Result<Merged, usize> {
     let mut seen: std::collections::HashSet<String> = (list.entries.iter())
-        .map(|e| VPath::local(&e.path).display())
+        .map(|e| same_file_key(&e.path))
         .collect();
+    let total = entries.len();
     let width = list.columns.len();
     let new: Vec<_> = (entries.into_iter())
-        .filter(|e| seen.insert(VPath::local(&e.path).display()))
+        .filter(|e| seen.insert(same_file_key(&e.path)))
         .map(|mut e| {
             e.extra.resize(width, String::new());
             e
         })
         .collect();
-    let n = new.len();
-    if n == 0 {
-        return 0;
+    let added = new.len();
+    if list.entries.len() + added > max_rows {
+        return Err(max_rows);
     }
-    let mut entries = list.entries.clone();
-    entries.extend(new);
-    set_entries(tab, entries);
-    n
+    let lossy = (list.lossy.clone())
+        .or_else(|| (!new.iter().all(|e| kept(list.kind, e))).then(|| LOSSY_ADDED.to_owned()));
+    let mut all = Vec::new();
+    if added > 0 {
+        all.reserve(list.entries.len() + added);
+        all.extend_from_slice(&list.entries);
+        all.extend(new);
+    }
+    Ok(Merged {
+        entries: all,
+        added,
+        dups: total - added,
+        lossy,
+    })
+}
+
+/// Whether Save writes `e` in a list of `kind` so that it reads back as it is. Only TXT and
+/// M3U lose anything: they hold the path alone, one per line (a line break drops it), read
+/// back trimmed and unquoted, with `#` lines as M3U comments.
+fn kept(kind: Option<ListKind>, e: &filelist::Entry) -> bool {
+    if !matches!(kind, Some(ListKind::Txt | ListKind::M3u)) {
+        return true;
+    }
+    let p = e.path.as_str();
+    let path_kept = !p.is_empty()
+        && p.trim() == p
+        && !p.contains(['\r', '\n'])
+        && !(p.len() > 1 && p.starts_with('"') && p.ends_with('"'))
+        && !(kind == Some(ListKind::M3u) && p.starts_with('#'));
+    path_kept
+        && !e.is_dir
+        && e.size.is_none()
+        && e.modified.is_none()
+        && e.created.is_none()
+        && e.attributes.unwrap_or(0) == 0
+        && e.extra.iter().all(String::is_empty)
 }
 
 /// Reads `path` on this (worker) thread and sends the tab's searcher.
@@ -1267,7 +1370,7 @@ mod tests {
         let (mut state, _) = opened(&d);
         assert_eq!(add_files(&mut state, &d, &["a.bin"]), 4);
         let (entries, _) = disk_entries(&[d.0.join("a.bin"), d.0.join("a.bin")]);
-        assert_eq!(add_rows(state.tab_mut(0), entries), 0);
+        assert_eq!(add_rows(state.tab_mut(0), entries), Ok(0));
         assert_eq!(
             state.tab(0).filelist.as_ref().unwrap().list().entries.len(),
             4
@@ -1492,7 +1595,12 @@ mod tests {
     fn import(state: &mut AppState, d: &Dir, list: Arc<FileListSearcher>, name: &str, text: &str) {
         let path = d.0.join(name);
         std::fs::write(&path, text).unwrap();
-        let result = read_file(&path, &Limits::default()).map_err(|e| format!("{e:#}"));
+        let imported = read_file(&path, &Limits::default()).unwrap();
+        let why = imported.lossy.clone();
+        let entries = map_columns(&list.list().columns, imported);
+        let result = merge_rows(list.list(), entries, Limits::default().max_rows)
+            .map(|m| (m, why))
+            .map_err(ImportError::TooMany);
         state.apply(Msg::FileList(FileListMsg::Imported {
             pane: 0,
             list,
@@ -1555,11 +1663,157 @@ mod tests {
             pane: 0,
             list: stale,
             name: "gone.efu".into(),
-            result: Err("no such file".into()),
+            result: Err(ImportError::Read("no such file".into())),
         }));
         let (text, level) = last_toast(&state);
         assert_eq!(text, "Import: no such file");
         assert_eq!(level, crate::toast::Level::Error);
+    }
+
+    fn row(path: &str) -> filelist::Entry {
+        filelist::Entry {
+            path: path.into(),
+            ..filelist::Entry::default()
+        }
+    }
+
+    fn list_of(kind: ListKind, paths: &[&str]) -> FileList {
+        FileList {
+            entries: paths.iter().map(|p| row(p)).collect(),
+            kind: Some(kind),
+            ..FileList::default()
+        }
+    }
+
+    #[test]
+    fn merge_rows_refuses_a_list_past_the_row_limit() {
+        let d = Dir::new("import-cap");
+        let (mut state, _) = opened_text(&d, "list.txt", "/nowhere/a.txt\n/nowhere/b.txt\n");
+        let list = state.tab(0).filelist.clone().unwrap();
+        let entries = vec![row("/nowhere/c.txt"), row("/nowhere/d.txt")];
+        let result = merge_rows(list.list(), entries.clone(), 3);
+        assert_eq!(result.unwrap_err(), 3);
+        // Repeats do not count against the limit.
+        let again = vec![row("/nowhere/a.txt"), row("/nowhere/c.txt")];
+        assert_eq!(merge_rows(list.list(), again, 3).unwrap().added, 1);
+        let result = merge_rows(list.list(), entries, 3)
+            .map(|m| (m, None))
+            .map_err(ImportError::TooMany);
+        state.apply(Msg::FileList(FileListMsg::Imported {
+            pane: 0,
+            list: list.clone(),
+            name: "more.txt".into(),
+            result,
+        }));
+        let (text, level) = last_toast(&state);
+        assert_eq!(
+            text,
+            "The list would have more than 3 rows; nothing was added"
+        );
+        assert_eq!(level, crate::toast::Level::Error);
+        let tab = state.tab(0);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &list));
+        assert!(!tab.filelist_edited);
+    }
+
+    #[test]
+    fn importing_into_a_text_list_marks_rows_it_cannot_keep_as_lossy() {
+        let d = Dir::new("import-txt");
+        let text = "/nowhere/a.txt\n/nowhere/b.txt\n";
+        let (mut state, path) = opened_text(&d, "list.txt", text);
+        let list = state.tab(0).filelist.clone().unwrap();
+        import(&mut state, &d, list, "paths.txt", "/nowhere/c.txt\n");
+        assert_eq!(state.tab(0).filelist.as_ref().unwrap().list().lossy, None);
+        let list = state.tab(0).filelist.clone().unwrap();
+        import(
+            &mut state,
+            &d,
+            list,
+            "sized.efu",
+            "Filename,Size\n/nowhere/d.txt,3\n",
+        );
+        let lossy = state.tab(0).filelist.as_ref().unwrap().list().lossy.clone();
+        assert_eq!(lossy.as_deref(), Some(LOSSY_ADDED));
+        state.run(0, Action::FileList(FileListCmd::Save));
+        let (toast, level) = last_toast(&state);
+        assert_eq!(level, crate::toast::Level::Error);
+        let refused = tr("menu.save_lossy").replace("{why}", LOSSY_ADDED);
+        assert_eq!(toast, refused);
+        no_filelist_msg(&mut state);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // Paths a line list cannot hold as they are.
+        let txt = list_of(ListKind::Txt, &["/nowhere/a.txt"]);
+        let m3u = list_of(ListKind::M3u, &["/nowhere/a.txt"]);
+        for (list, path) in [
+            (&txt, "/nowhere/new\nline.txt"),
+            (&txt, " /nowhere/spaced.txt"),
+            (&m3u, "#nowhere.mp3"),
+        ] {
+            let merged = merge_rows(list, vec![row(path)], 10).unwrap();
+            assert_eq!(merged.lossy.as_deref(), Some(LOSSY_ADDED), "{path:?}");
+        }
+        // A list's own reason stays first.
+        let mut odd = txt.clone();
+        odd.lossy = Some("first".into());
+        let merged = merge_rows(&odd, vec![row("/a\nb")], 10).unwrap();
+        assert_eq!(merged.lossy.as_deref(), Some("first"));
+        // An M3U path with # inside, or a text list's, is kept.
+        assert_eq!(
+            merge_rows(&txt, vec![row("#x.txt")], 10).unwrap().lossy,
+            None
+        );
+        assert_eq!(
+            merge_rows(&m3u, vec![row("/a/#b.mp3")], 10).unwrap().lossy,
+            None
+        );
+    }
+
+    #[test]
+    fn importing_into_an_efu_list_keeps_it_clean() {
+        let d = Dir::new("import-efu");
+        let (mut state, _) = opened(&d);
+        let list = state.tab(0).filelist.clone().unwrap();
+        import(
+            &mut state,
+            &d,
+            list,
+            "more.efu",
+            "Filename,Size\n/nowhere/c.txt,3\n\"/nowhere/new\nline.txt\",4\n",
+        );
+        let list = state.tab(0).filelist.as_ref().unwrap().list();
+        assert_eq!(list.lossy, None);
+        assert_eq!(list.entries.len(), 5);
+        assert_eq!(list.entries[3].size, Some(3));
+        assert_eq!(list.entries[4].path, "/nowhere/new\nline.txt");
+    }
+
+    #[test]
+    fn merge_rows_skips_paths_same_file_key_matches() {
+        let list = list_of(ListKind::Efu, &["/nowhere/a.txt"]);
+        let entries = vec![
+            row("/nowhere/a.txt"),
+            row("/nowhere/b.txt"),
+            row("/nowhere/b.txt"),
+            row("/nowhere/A.txt"),
+        ];
+        let merged = merge_rows(&list, entries, 10).unwrap();
+        let keys: Vec<String> = (merged.entries.iter())
+            .map(|e| same_file_key(&e.path))
+            .collect();
+        let unique: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len());
+        // macOS and Linux compare exactly: A.txt is another file.
+        let added = if cfg!(windows) { 1 } else { 2 };
+        assert_eq!((merged.added, merged.dups), (added, 4 - added));
+        assert_eq!(merged.entries.len(), 1 + added);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merge_rows_ignores_case_on_windows() {
+        let list = list_of(ListKind::Efu, &[r"C:\Windows\notepad.exe"]);
+        let merged = merge_rows(&list, vec![row(r"C:\WINDOWS\notepad.exe")], 10).unwrap();
+        assert_eq!((merged.added, merged.dups), (0, 1));
     }
 
     #[test]
