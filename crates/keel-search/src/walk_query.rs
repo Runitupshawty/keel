@@ -7,8 +7,12 @@ use std::path::Path;
 use crate::walkindex::{meta_of, query_options, time_of, Meta, NO_TIME};
 use crate::{Hit, Query};
 
-/// Past this many matching entries a set function (`dupe:`, `count:`, ...) gives up.
+/// Past this many matching entries a set function that needs them all (`dupe:`, `unique:`,
+/// `distinct:`) gives up; a plain `count:` stops before.
+#[cfg(not(test))]
 const MAX_SET_ROWS: usize = 250_000;
+#[cfg(test)]
+const MAX_SET_ROWS: usize = 20;
 
 /// A walked entry as keel-query sees it; the path and the metadata are read only when
 /// the evaluator asks for them.
@@ -107,17 +111,22 @@ pub(crate) fn walk_query(root: &Path, query: &Query) -> anyhow::Result<Vec<Hit>>
         .filter(|e| e.depth() > 0)
         .map(FsRow::new)
         .filter(|r| !query.folders_only || r.is_dir());
-    if parsed.has_set_functions() {
+    if let Some(mut pass) = parsed.set_pass() {
         let mut all = Vec::new();
         for r in rows.filter(|r| parsed.matches(r)) {
+            // A plain `count:` pass says stop before this; a grouped one needs every entry.
             anyhow::ensure!(
                 all.len() < MAX_SET_ROWS,
                 "this search needs the whole folder at once; index the folder to use it"
             );
             all.push(r);
+            let i = all.len() - 1;
+            if !pass.push(i as u64, &all[i], None)? {
+                break;
+            }
         }
-        return Ok((parsed.select(&all, None)?.into_iter())
-            .filter_map(|i| all[i].hit())
+        return Ok((pass.finish().into_iter())
+            .filter_map(|i| all[i as usize].hit())
             .take(max)
             .collect());
     }
@@ -205,6 +214,38 @@ mod tests {
             assert!(walk(&root, &q).is_empty(), "{text}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_plain_count_stops_before_the_set_cap() {
+        let root = tree("count");
+        for i in 0..30 {
+            std::fs::write(root.join(format!("f{i:02}.txt")), b"x").unwrap();
+        }
+        assert_eq!(names(&root, "count:3", false).len(), 3);
+        assert_eq!(names(&root, "*.txt count:3", false).len(), 3);
+        let q = Query {
+            text: "dupe:size".into(),
+            ..Query::default()
+        };
+        let err = try_walk(&root, &q).unwrap_err().to_string();
+        assert!(err.contains("whole folder"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_root_is_an_error() {
+        let root = tree("missing");
+        std::fs::remove_dir_all(&root).unwrap();
+        for text in ["a", "ext:txt"] {
+            let q = Query {
+                text: text.into(),
+                ..Query::default()
+            };
+            let err = try_walk(&root, &q).unwrap_err().to_string();
+            assert!(err.contains("cannot read"), "{text}: {err}");
+            assert!(walk(&root, &q).is_empty(), "{text}");
+        }
     }
 
     #[test]

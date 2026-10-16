@@ -16,12 +16,13 @@ everything Everything supports keeps working there.
 > paths, sizes, modified and created dates and attributes, while plain words, wildcards, `folder:`,
 > `in:` and `regex:` keep the faster matcher. There a typed `in:` replaces the pane's folder and is
 > resolved like one (links followed, case ignored), and results are listed by path. The folder
-> walk (the last resort when no index is there, and the search of a pane folder outside every
-> index) reads the same language through `keel-query`, against each walked entry's name, path,
+> walk (the last resort when no index is there, and the search of a pane folder or typed `in:`
+> outside every index) reads the same language through `keel-query`, against each walked entry's name, path,
 > size, modified and created dates and attributes (read from the disk only when the query asks
 > for them); results come in walk order, and a query it cannot read shows its error in the status
-> bar. A set function (`dupe:`, `count:`, ...) there needs every match at once and stops past
-> 250,000 matches: index the folder for those. The library
+> bar, as does a folder it cannot read (offline, deleted, no permission). A plain `count:` stops
+> walking once it has enough; `dupe:`, `unique:` and `distinct:` there need every match at once and
+> stop past 250,000 matches: index the folder for those. The library
 > search evaluates the full language too when a query uses an operator (`|`, `!`, `< >`) or a
 > function its own syntax does not have (`dupe:`, `startwith:`, `dc:`, ...), over each source's
 > names, paths, sizes and dates; `in:` and `source:` still name a library source, and the library's
