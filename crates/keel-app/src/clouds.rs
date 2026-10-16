@@ -1428,11 +1428,13 @@ impl AppState {
         }
         let label = &account.label;
         match status {
-            ConnStatus::Connected => self.toasts.info(format!("Connected to {label}")),
+            ConnStatus::Connected => self
+                .toasts
+                .info(tr("cloud_toasts.connected").replace("{label}", label)),
             ConnStatus::Failed if uses_oauth(account.kind) && needs_sign_in(&detail) => {
                 self.toasts.with_action(
-                    format!("{label}: the sign-in expired or was revoked"),
-                    "Sign in",
+                    tr("cloud_toasts.sign_in_expired").replace("{label}", label),
+                    tr("cloud_toasts.sign_in"),
                     Action::Cloud {
                         id: id.to_owned(),
                         cmd: CloudCmd::SignIn,
@@ -1486,9 +1488,7 @@ impl AppState {
             return;
         }
         let Some(account) = self.clouds.account(&id).cloned() else {
-            return self
-                .toasts
-                .error("That cloud account is no longer configured");
+            return self.toasts.error(tr("cloud_toasts.gone"));
         };
         match cmd {
             CloudCmd::Reconnect => {
@@ -1554,7 +1554,7 @@ impl AppState {
             .cloned();
         match target {
             Some(e) if can_link(&self.ctx, &e) => self.clouds.want_link(e.path, false),
-            _ => self.toasts.info("Copy link works on cloud files"),
+            _ => self.toasts.info(tr("cloud_toasts.link_cloud_only")),
         }
     }
 
@@ -1567,10 +1567,8 @@ impl AppState {
             }
             // One question at a time: a second would replace the first one's dialog.
             Ok(ShareLink::Confirm { .. }) if self.clouds.link_ask.is_some() => {
-                self.toasts.info(format!(
-                    "Copy link: answer the open question first, then ask again for {}",
-                    path.name()
-                ));
+                self.toasts
+                    .info(tr("cloud_toasts.link_busy").replace("{name}", path.name()));
             }
             Ok(ShareLink::Confirm { question }) => self.clouds.link_ask = Some((path, question)),
             Err(e) => self.toasts.error(format!("Copy link: {e:#}")),

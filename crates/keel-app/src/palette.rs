@@ -88,25 +88,27 @@ fn collection_items(collections: &[keel_core::Collection], selection: bool) -> V
         shortcut: String::new(),
         action: Action::Library(cmd),
     };
+    let tr = crate::i18n::tr;
+    let named = |key: &str, name: &str| tr(key).replace("{name}", name);
     let mut items = Vec::new();
     if selection {
         for c in collections {
-            let label = format!("Add to collection: {}", c.name);
+            let label = named("palette_collections.add_to", &c.name);
             items.push(item(label, LibCmd::AddToCollection(c.id)));
         }
         let new = LibCmd::NewCollection { add: true };
-        items.push(item("Add to a new collection…".into(), new));
+        items.push(item(tr("palette_collections.add_to_new").into(), new));
     }
     for c in collections {
         let open = LibCmd::Query(crate::library::collection_query(c));
-        items.push(item(format!("Collection: {}", c.name), open));
+        items.push(item(named("palette_collections.open", &c.name), open));
         let rename = LibCmd::RenameCollection(c.id);
-        items.push(item(format!("Rename collection: {}…", c.name), rename));
+        items.push(item(named("palette_collections.rename", &c.name), rename));
         let delete = LibCmd::DeleteCollection(c.id);
-        items.push(item(format!("Delete collection: {}…", c.name), delete));
+        items.push(item(named("palette_collections.delete", &c.name), delete));
     }
     items.push(item(
-        "New collection…".into(),
+        tr("palette_collections.new").into(),
         LibCmd::NewCollection { add: false },
     ));
     items
@@ -294,6 +296,81 @@ mod tests {
         assert_eq!(p.items[p.shown[0]].label, "Shell: Open with Notepad");
         p.show(false, &Bindings::default());
         assert_eq!(p.items.len(), n, "a new opening starts without them");
+    }
+
+    #[test]
+    fn spanish_sidebar_palette_cloud_and_index_service_texts() {
+        let tr = crate::i18n::tr;
+        crate::i18n::set("es");
+        for (key, es) in [
+            ("sidebar_collections.new", "Nueva colección…"),
+            (
+                "sidebar_collections.eject_failed",
+                "No se pudo empezar a expulsar",
+            ),
+            (
+                "sidebar_collections.only_folders",
+                "Solo se pueden añadir carpetas a la barra lateral",
+            ),
+            (
+                "palette_collections.add_to_new",
+                "Añadir a una colección nueva…",
+            ),
+            ("palette_collections.new", "Nueva colección…"),
+            ("cloud_toasts.sign_in", "Iniciar sesión"),
+            (
+                "cloud_toasts.gone",
+                "Esa cuenta en la nube ya no está configurada",
+            ),
+            (
+                "cloud_toasts.link_cloud_only",
+                "Copiar enlace funciona con archivos en la nube",
+            ),
+        ] {
+            assert_eq!(tr(key), es, "{key}");
+        }
+        let connected = tr("cloud_toasts.connected").replace("{label}", "Drive");
+        assert_eq!(connected, "Conectado a Drive");
+        let link = tr("cloud_toasts.link_busy").replace("{name}", "a.txt");
+        assert!(
+            link.starts_with("Copiar enlace:") && link.ends_with("a.txt"),
+            "{link}"
+        );
+        let fotos = keel_core::Collection {
+            id: 7,
+            name: "Fotos".into(),
+            items: 0,
+        };
+        let labels: Vec<String> = (collection_items(&[fotos], true).into_iter())
+            .map(|i| i.label)
+            .collect();
+        crate::i18n::set("en");
+        assert_eq!(
+            labels,
+            [
+                "Añadir a la colección: Fotos",
+                "Añadir a una colección nueva…",
+                "Colección: Fotos",
+                "Cambiar el nombre de la colección: Fotos…",
+                "Eliminar la colección: Fotos…",
+                "Nueva colección…",
+            ]
+        );
+        // Fuzzy matching runs on the translated label.
+        let items = (labels.into_iter())
+            .map(|label| Item {
+                label,
+                shortcut: String::new(),
+                action: Action::Undo,
+            })
+            .collect();
+        let mut p = Palette {
+            items,
+            ..Default::default()
+        };
+        p.text = "añadir fotos".into();
+        p.reindex();
+        assert_eq!(p.items[p.shown[0]].label, "Añadir a la colección: Fotos");
     }
 
     #[test]
