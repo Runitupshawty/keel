@@ -168,6 +168,12 @@ starting = "iniciando…"
 add_server = "Añadir servidor o nube…"
 add_host = "Añadir servidor SFTP o FTP…"
 add_cloud = "Añadir cuenta en la nube…"
+spaces = "Espacios"
+new_space = "Nuevo espacio"
+rename_space = "Cambiar nombre del espacio…"
+delete_space = "Eliminar espacio"
+space_name_taken = "Ya hay otro espacio con ese nombre"
+space_name_invalid = "El nombre de un espacio necesita de 1 a 64 caracteres, sin espacios al principio ni al final"
 
 [settings]
 title = "Ajustes"
