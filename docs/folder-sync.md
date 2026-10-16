@@ -106,7 +106,9 @@ when SRC lacks it.
 
 - A pattern matches a name, not a path: `*` matches any run of characters, `?` one, and
   everything else itself. A pattern with `/` or `\` is a usage error (exit code 2).
-- Case is ignored on Windows and macOS, and matters elsewhere.
+- Case is ignored on Windows and macOS, and matters elsewhere. There, accents are ignored
+  too (`Résumé*` matches `resume.pdf` and a `Résumé.pdf` stored in either Unicode form), so a
+  pattern may leave out more names than it spells, never fewer.
 - An empty pattern is ignored.
 
 ## Running
