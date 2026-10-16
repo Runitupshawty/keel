@@ -694,6 +694,9 @@ pub struct Applied {
     /// Bytes written by the copies and updates.
     pub bytes: u64,
     pub failed: Vec<Failure>,
+    /// Index in `failed` where the archive phase's failures start; `None` outside
+    /// [`apply_archive`].
+    pub archive_failures_from: Option<usize>,
 }
 
 /// One step that could not be done; the run went on without it.
@@ -870,7 +873,7 @@ pub fn apply_with(
 /// Runs an archive `preview`: its copy steps as [`apply`] does, then, unless cancelled, each
 /// archive step whose copy did not fail hands SRC's file to `remove` when it is still the
 /// regular file the preview saw and DST's copy matches it (same size, time within
-/// [`SLACK`]). Anything else is a failure and the file stays. A preview with deletes or
+/// [`SLACK`], same contents byte for byte). Anything else is a failure and the file stays. A preview with deletes or
 /// two-way steps is refused.
 pub fn apply_archive(
     src: &Path,
@@ -899,6 +902,7 @@ pub fn apply_archive(
         ..preview.clone()
     };
     let mut out = apply(src, dst, &copy, cancel)?;
+    out.archive_failures_from = Some(out.failed.len());
     let failed: BTreeSet<PathBuf> = out.failed.iter().map(|f| f.rel.clone()).collect();
     for step in &preview.steps {
         let Step::Archive {
@@ -912,11 +916,12 @@ pub fn apply_archive(
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("operation cancelled"));
         }
-        if failed.iter().any(|f| rel.starts_with(f)) {
+        if rel.ancestors().any(|a| failed.contains(a)) {
             continue;
         }
-        match archive_one(src, dst, rel, *bytes, *src_modified, remove) {
+        match archive_one(src, dst, rel, *bytes, *src_modified, cancel, remove) {
             Ok(()) => out.archived += 1,
+            Err(_) if cancel.load(Ordering::Relaxed) => return Err(anyhow!("operation cancelled")),
             Err(e) => out.failed.push(Failure {
                 rel: rel.clone(),
                 error: format!("{e:#}"),
@@ -927,13 +932,15 @@ pub fn apply_archive(
 }
 
 /// Hands SRC's `rel` to `remove` if it is still the preview's regular file (`bytes`,
-/// `modified`) and DST's `rel` is a regular file of that size and time.
+/// `modified`) and DST's `rel` is a regular file of that size and time with the same
+/// contents, compared byte for byte.
 fn archive_one(
     src: &Path,
     dst: &Path,
     rel: &Path,
     bytes: u64,
     modified: SystemTime,
+    cancel: &AtomicBool,
     remove: &dyn Fn(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     real_dirs(src, rel)?;
@@ -949,11 +956,38 @@ fn archive_one(
             && m.modified()
                 .is_ok_and(|t| t.duration_since(modified).unwrap_or_else(|e| e.duration()) <= SLACK)
     });
-    if !matches {
+    if !matches || !same_bytes(&sp, &dst.join(rel), cancel)? {
         return Err(anyhow!("the destination copy does not match"));
     }
     // shortcut: empty SRC folders are kept; remove them in a later slice.
     remove(&sp)
+}
+
+/// Whether `a` and `b` hold the same bytes; a read error counts as a difference. `Err` only
+/// on cancel.
+fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> anyhow::Result<bool> {
+    use std::io::Read;
+    let (Ok(mut a), Ok(mut b)) = (fs::File::open(a), fs::File::open(b)) else {
+        return Ok(false);
+    };
+    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("operation cancelled"));
+        }
+        let n = match a.read(&mut x) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(false),
+        };
+        // b must give exactly the same n bytes (or end with a too when n == 0).
+        if b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(b.read(&mut y[..1]).is_ok_and(|m| m == 0));
+        }
+    }
 }
 
 /// Hands DST's `rel` to `remove` if it is still what the preview saw: a folder when
@@ -1488,7 +1522,8 @@ mod tests {
                 deleted: 0,
                 archived: 0,
                 bytes: 14,
-                failed: vec![]
+                failed: vec![],
+                archive_failures_from: None,
             }
         );
         let again = run(&s, &d, Mode::Copy);
@@ -2388,6 +2423,49 @@ mod tests {
             )]
         );
         assert!(s.join("a.txt").exists());
+    }
+
+    #[test]
+    fn archive_never_trashes_a_same_size_file_whose_destination_bytes_differ() {
+        let (t, s, d) = pair();
+        put(&s, "f", "abc", 500);
+        put(&d, "f", "xyz", 500);
+        fs::File::options()
+            .write(true)
+            .open(d.join("f"))
+            .unwrap()
+            .set_modified(mtime(&s.join("f")))
+            .unwrap();
+        let plan = run(&s, &d, Mode::Archive);
+        assert_eq!((plan.same, archive_steps(&plan)), (1, vec![p("f")]));
+        let (a, trashed) = archive_run(&s, &d, &plan, &t.path().join("bin"));
+        assert_eq!(trashed, Vec::<PathBuf>::new());
+        assert_eq!(
+            errors(&a),
+            vec![(
+                "f".to_string(),
+                "the destination copy does not match".to_string()
+            )]
+        );
+        assert_eq!(fs::read_to_string(s.join("f")).unwrap(), "abc");
+    }
+
+    #[test]
+    fn archive_skips_files_below_a_failed_folder() {
+        let (t, s, d) = pair();
+        put(&s, "top.txt", "t", 100);
+        put(&s, "sub/deep/x.txt", "x", 100);
+        put(&s, "sub/y.txt", "y", 100);
+        let plan = run(&s, &d, Mode::Archive);
+        // Something planted where the folder should be made.
+        fs::write(d.join("sub"), "in the way").unwrap();
+        let (a, trashed) = archive_run(&s, &d, &plan, &t.path().join("bin"));
+        assert_eq!(trashed, vec![s.join("top.txt")]);
+        assert_eq!(a.archived, 1);
+        // Every failure is from the copy phase: nothing under sub/ was tried.
+        assert_eq!(a.archive_failures_from, Some(a.failed.len()));
+        assert!(a.failed.iter().any(|f| f.rel == p("sub")), "{a:?}");
+        assert!(s.join("sub/deep/x.txt").exists() && s.join("sub/y.txt").exists());
     }
 
     #[test]
