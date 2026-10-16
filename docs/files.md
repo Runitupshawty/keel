@@ -230,6 +230,7 @@ keel pdf split report.pdf --pages 1-3,5,7- -o Parts
 keel pdf rotate scan.pdf --by 90 --pages 2,4- -o turned.pdf
 keel pdf remove-pages report.pdf --pages 1,5-6 -o shorter.pdf
 keel pdf images report.pdf --pages 1-3 --dpi 300 -o Pictures
+keel pdf from-images scan1.png scan2.jpg -o scans.pdf
 ```
 
 `merge` writes the pages of two or more PDFs, in order, to a new PDF. `split` writes one PDF per range of `--pages` (1-based; `7-` runs to the last page) into an existing folder, named `report - pages 1-3.pdf` and `report - page 5.pdf`; without `--pages` it writes one file per page. Pages are copied whole, nothing is re-rendered. Neither replaces a file: a name that is taken stops the command before anything is written. Each file is written under a `.keel-partial-` name and renamed when complete. A password-protected or unreadable PDF fails with its name. Each written file is printed on a line of its own. Exit codes: 0 ok, 1 failed, 2 usage.
@@ -237,6 +238,8 @@ keel pdf images report.pdf --pages 1-3 --dpi 300 -o Pictures
 `rotate` writes a copy of a PDF with the pages of `--pages` (every page without it) turned clockwise by `--by` degrees: 90, 180 or 270, anything else is refused. The turn adds to a page's current rotation, so a page already at 90 turned by 90 ends at 180. `remove-pages` writes a copy without the pages of `--pages`, keeping the rest in order; removing every page is refused. Both take the same ranges as `split`, a page listed twice counts once, and both print the new file with the number of pages turned (`turned.pdf (3 pages rotated)`) or left (`shorter.pdf (4 pages left)`). Like merge and split, they never replace a file, the input included: pick a new name for the output.
 
 `images` saves pages of a PDF as PNG pictures in an existing folder, one per page: the pages of `--pages` (same ranges as `split`, a page listed twice is saved once), else every page, named `report - page 5.png`. `--dpi` sets the resolution, 36 to 600 (default 150; anything else is a usage error); a very large page is scaled down so no side passes 10,000 pixels and no picture passes 100 megapixels. Like `split`, a name that is taken stops it before anything is written, and each picture is printed on a line of its own; if a later page fails, the pictures already written are removed.
+
+`from-images` goes the other way: it writes a new PDF with one page per image, in the order given (PNG, JPEG, GIF, WebP, BMP, TIFF and more). Each page is the image's size at 96 dpi (a 1920 x 1080 picture makes a 1440 x 810 pt page), scaled down keeping its shape so no side passes 14,400 pt, the largest a PDF allows. An image over 100 megapixels or 30,000 pixels on a side is refused (`image too large`), and so is a file that is not an image the PDF maker can read; either stops it before anything is written. Like `merge`, it never replaces a file and prints the result (`Wrote 2 pages to scans.pdf`).
 
 ## Recycle Bin and Trash
 

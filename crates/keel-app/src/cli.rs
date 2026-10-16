@@ -526,6 +526,17 @@ pub enum PdfCmd {
         #[arg(short, long, value_name = "OUT")]
         output: PathBuf,
     },
+    /// Write a new PDF with one page per image, in order, each page the image's size at
+    /// 96 dpi.
+    FromImages {
+        /// The images (PNG, JPEG, GIF, WebP, BMP, TIFF and more), one page each, in
+        /// order.
+        #[arg(required = true)]
+        images: Vec<PathBuf>,
+        /// The new PDF.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
     /// Split a PDF into new files in a folder: one per range of --pages, else one per page
     /// (`<name> - pages 1-3.pdf`, `<name> - page 5.pdf`).
     Split {
@@ -2344,5 +2355,20 @@ mod tests {
         // Usage errors: no output, a dpi that is not a number.
         assert!(parse(&["pdf", "images", "a.pdf"]).is_err());
         assert!(parse(&["pdf", "images", "a.pdf", "--dpi", "x", "-o", "pics"]).is_err());
+    }
+
+    #[test]
+    fn pdf_parses_from_images() {
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&["pdf", "from-images", "a.png", "b.jpg", "-o", "x.pdf"]),
+            Command::Pdf(PdfCmd::FromImages {
+                images: vec!["a.png".into(), "b.jpg".into()],
+                output: "x.pdf".into()
+            })
+        );
+        // Usage errors: no output, no images.
+        assert!(parse(&["pdf", "from-images", "a.png", "b.jpg"]).is_err());
+        assert!(parse(&["pdf", "from-images", "-o", "x.pdf"]).is_err());
     }
 }
