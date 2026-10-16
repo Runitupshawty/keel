@@ -3,6 +3,7 @@
 
 use crate::clipboard::Clipboard;
 use crate::dialogs::{self, Dialog};
+use crate::i18n::{items, tr};
 use crate::jobs::{self, ArchiveSrc, Jobs, Source, Transfer};
 use crate::jump::Jump;
 use crate::keys::Action;
@@ -28,9 +29,6 @@ use std::time::{Duration, Instant};
 
 /// Watcher events for a folder are coalesced for this long before relisting.
 pub const REFRESH_COALESCE: Duration = Duration::from_millis(200);
-/// Toast for Compress / Add to inside an archive (they work on files on this computer).
-pub const READ_ONLY: &str = "Compress and Add to work on files outside archives";
-
 /// Why nothing can be written in `dir` when it is inside an archive that cannot be
 /// changed (7z, tar, RAR, an archive inside an archive or on another provider); None
 /// outside archives and in zips on this computer. By name: no file is read.
@@ -814,7 +812,11 @@ impl AppState {
                 }
                 match result {
                     Ok(root) => self.run(self.active, Action::Navigate(root)),
-                    Err(e) => self.toasts.error(format!("Could not open {name}: {e:#}")),
+                    Err(e) => self.toasts.error(
+                        tr("state.could_not_open")
+                            .replace("{name}", &name)
+                            .replace("{error}", &format!("{e:#}")),
+                    ),
                 }
             }
             Msg::Thumb { key, preview } => self.thumbs.insert(&self.ctx, key, preview),
@@ -873,15 +875,16 @@ impl AppState {
                             self.undo.take(id);
                             self.toasts.drop_action(&Action::UndoEntry(id));
                         }
-                        self.toasts.error(format!("Can't undo: {}", r.why));
+                        self.toasts
+                            .error(tr("state.cant_undo").replace("{why}", &r.why));
                     }
                     Ok(()) if rename => {
                         let p = self.active;
                         self.run(p, Action::UndoRun(id));
                     }
-                    Ok(()) if self.dialog.is_some() => self
-                        .toasts
-                        .error("Another dialog is open; nothing was undone"),
+                    Ok(()) if self.dialog.is_some() => {
+                        self.toasts.error(tr("state.dialog_open_undo"))
+                    }
                     Ok(()) => {
                         self.dialog = Some(Dialog::Confirm {
                             text: preview,
@@ -941,8 +944,7 @@ impl AppState {
                     // Skip: a clash that appeared since the scan is never overwritten.
                     self.start_transfer(op, keel_vfs::Conflict::Skip, from_clipboard);
                 } else if self.dialog.is_some() {
-                    self.toasts
-                        .error("Another dialog is open; nothing was copied or moved");
+                    self.toasts.error(tr("state.dialog_open_paste"));
                 } else {
                     self.dialog = Some(Dialog::Conflict {
                         names: conflicts,
@@ -1021,7 +1023,7 @@ impl AppState {
             Msg::SearchProbe(reason) => {
                 self.search_reason = reason;
                 if self.search_reason.is_none() {
-                    self.toasts.info("Search is available");
+                    self.toasts.info(tr("state.search_available"));
                 }
             }
             Msg::JumpIndexed(items) => self.jump.indexed(items),
@@ -1137,9 +1139,7 @@ impl AppState {
             return;
         }
         if self.library.plan.is_some() || self.disk_usage.steps.active() {
-            return self
-                .toasts
-                .error("Another preview is open: confirm or cancel it first");
+            return self.toasts.error(tr("state.preview_open"));
         }
         if let Some(op) = self.disk_usage.steps.start(ops) {
             self.run(p, Action::Library(crate::library::LibCmd::Plan(op)));
@@ -1155,9 +1155,7 @@ impl AppState {
         if let Some(op) = self.disk_usage.next_plan.take() {
             if open {
                 self.disk_usage.steps.stop();
-                return self
-                    .toasts
-                    .error("Another preview is open: the next steps were not run");
+                return self.toasts.error(tr("state.preview_open_steps"));
             }
             self.run(
                 self.active,
@@ -1297,7 +1295,7 @@ impl AppState {
         };
         self.jump.indexing = true;
         if self.jump.indexed_at.is_none() {
-            self.toasts.info("Indexing folders…");
+            self.toasts.info(tr("state.indexing"));
         }
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         // The walk (no search backend) covers the home folder: `home`, which tests set to
@@ -1443,7 +1441,7 @@ impl AppState {
         let tab = self.panes[p].tab();
         if tab.is_search() || tab.is_trash() || tab.kind != TabKind::Dir {
             if fresh {
-                self.toasts.info("Calculate sizes works in a folder");
+                self.toasts.info(tr("state.calculate_sizes_folder"));
             }
             return;
         }
@@ -1564,15 +1562,12 @@ impl AppState {
                 if moved.is_empty() {
                     self.toasts.error(text);
                 } else if let Some(archive) = outermost_archive(&dir) {
-                    self.toasts.error(format!(
-                        "{} no longer exists; opened its folder",
-                        archive.display()
-                    ));
+                    self.toasts.error(
+                        tr("state.gone_opened_folder").replace("{path}", &archive.display()),
+                    );
                 } else {
-                    self.toasts.error(format!(
-                        "{} no longer exists; opened your home folder",
-                        dir.display()
-                    ));
+                    self.toasts
+                        .error(tr("state.gone_opened_home").replace("{path}", &dir.display()));
                 }
                 for (p, t) in moved {
                     self.list(p, t);
@@ -1848,10 +1843,9 @@ impl AppState {
         self.tab_mut(p).visible(show_hidden);
         let in_trash = self.tab(p).is_trash();
         if crate::trash_ui::refuses(&action, in_trash) {
-            return self.toasts.error(format!(
-                "The {} is read-only; restore items to work with them",
-                keel_vfs::trashbin::label()
-            ));
+            return self
+                .toasts
+                .error(tr("state.trash_read_only").replace("{bin}", keel_vfs::trashbin::label()));
         }
         if let Some(why) = self.archive_write_refusal(p, &action) {
             return self.toasts.error(why);
@@ -1949,11 +1943,11 @@ impl AppState {
             }
             Action::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
-                self.toasts.info(if self.show_hidden {
-                    "Showing hidden files"
+                self.toasts.info(tr(if self.show_hidden {
+                    "state.showing_hidden"
                 } else {
-                    "Hiding hidden files"
-                });
+                    "state.hiding_hidden"
+                }));
             }
             Action::FocusFilter => {
                 self.tab_mut(p).filter_open = true;
@@ -2036,8 +2030,8 @@ impl AppState {
                 };
                 self.ctx.copy_text(paths.join("\n"));
                 self.toasts.info(match paths.len() {
-                    1 => "Copied path".to_owned(),
-                    n => format!("Copied {n} paths"),
+                    1 => tr("state.copied_path").to_owned(),
+                    n => tr("state.copied_paths").replace("{n}", &n.to_string()),
                 });
             }
             Action::CopyName => {
@@ -2048,8 +2042,8 @@ impl AppState {
                 };
                 self.ctx.copy_text(names.join("\n"));
                 self.toasts.info(match names.len() {
-                    1 => "Copied name".to_owned(),
-                    n => format!("Copied {n} names"),
+                    1 => tr("state.copied_name").to_owned(),
+                    n => tr("state.copied_names").replace("{n}", &n.to_string()),
                 });
             }
             // --- Task 76 ---
@@ -2153,7 +2147,7 @@ impl AppState {
                 } else if dir.scheme == "sftp" {
                     self.remote_cmd(dir.authority, crate::remotes::RemoteCmd::Terminal);
                 } else {
-                    self.toasts.error("Terminal requires a local folder");
+                    self.toasts.error(tr("state.terminal_local"));
                 }
             }
             // Focused: hide it, the shell keeps running (only × ends it). Hidden or
@@ -2180,12 +2174,15 @@ impl AppState {
                 let views = &mut self.settings.views;
                 let on = views.always_open(&dir) != Some(view);
                 views.set_always_open(&dir, on.then_some(view));
-                let name = crate::view_prefs::view_name(view);
-                self.toasts.info(if on {
-                    format!("This folder always opens in the {name} view")
+                // The view's own label from the pane's view buttons ([pane] details, grid, ...).
+                let name = crate::view_prefs::view_name(view).to_lowercase();
+                let key = if on {
+                    "state.always_opens"
                 } else {
-                    format!("This folder no longer always opens in the {name} view")
-                });
+                    "state.no_longer_always_opens"
+                };
+                self.toasts
+                    .info(tr(key).replace("{name}", tr(&format!("pane.{name}"))));
             }
             Action::ToggleTheme => {
                 let name = if self.theme.dark { "light" } else { "dark" };
@@ -2197,7 +2194,7 @@ impl AppState {
             Action::NewWindow => {
                 if let Err(e) = crate::single_instance::new_window() {
                     self.toasts
-                        .error(format!("Could not start a new window: {e}"));
+                        .error(tr("state.new_window_failed").replace("{error}", &e.to_string()));
                 }
             }
             // --- Task 85 ---
@@ -2210,9 +2207,7 @@ impl AppState {
                     return;
                 };
                 let Some(picked) = self.local_picked(p) else {
-                    return self
-                        .toasts
-                        .error("Cleanups run on files and folders on this computer only");
+                    return self.toasts.error(tr("state.cleanups_local"));
                 };
                 match crate::cleanups::prepare(i, &c, &picked) {
                     Err(why) => self.toasts.error(why),
@@ -2234,18 +2229,16 @@ impl AppState {
             }
             Action::Compress => {
                 let Some(picked) = self.local_picked(p) else {
-                    return self
-                        .toasts
-                        .error("Only files and folders on this computer can be compressed");
+                    return self.toasts.error(tr("state.compress_local"));
                 };
                 if let Some((first, _)) = picked
                     .first()
                     .filter(|(f, _)| !keel_vfs::compress::supported(f))
                 {
-                    return self.toasts.error(format!(
-                        "{} is not on a drive with NTFS compression",
-                        first.display()
-                    ));
+                    return self.toasts.error(
+                        tr("state.no_ntfs_compression")
+                            .replace("{path}", &first.display().to_string()),
+                    );
                 }
                 let (paths, dirs): (Vec<_>, Vec<_>) = picked.into_iter().unzip();
                 let d = crate::compress_ui::CompressDialog::new(paths, &dirs, &self.ctx);
@@ -2260,9 +2253,7 @@ impl AppState {
                         let root = keel_vfs::du::Root::Path(dir);
                         self.disk_usage.start(vec![root]);
                     }
-                    _ => self
-                        .toasts
-                        .error("Disk usage scans local folders and drives only"),
+                    _ => self.toasts.error(tr("state.disk_usage_local")),
                 }
             }
             Action::DiskUsage(crate::disk_usage::DuCmd::Plans(ops)) => {
@@ -2289,7 +2280,7 @@ impl AppState {
                 let tab = self.tab(p);
                 let targets = tab.targets();
                 if targets.is_empty() {
-                    return self.toasts.info("Select the items to rename");
+                    return self.toasts.info(tr("state.select_to_rename"));
                 }
                 let picked: std::collections::HashSet<&VPath> =
                     targets.iter().map(|e| &e.path).collect();
@@ -2353,8 +2344,7 @@ impl AppState {
             }
             Action::EnableUpdateCheck => {
                 self.settings.updates.check = true;
-                self.toasts
-                    .info("Keel checks for updates once a day (Settings → General)");
+                self.toasts.info(tr("state.update_check_on"));
             }
             Action::Undo => match self.undo.next() {
                 Ok(id) => self.run(p, Action::UndoEntry(id)),
@@ -2362,7 +2352,7 @@ impl AppState {
             },
             Action::UndoEntry(id) => {
                 let Some(e) = self.undo.get(id).cloned() else {
-                    return self.toasts.info("That operation can no longer be undone");
+                    return self.toasts.info(tr("state.undo_gone"));
                 };
                 // Stats may block (a sleeping disk): the check runs on a worker, the
                 // preview (or a rename's undo) follows its answer.
@@ -2394,11 +2384,9 @@ impl AppState {
                 if let Some((archive, _)) = paths.first().and_then(VPath::split_archive) {
                     // Inside a zip: gone for good, and the archive is written again.
                     self.dialog = Some(Dialog::Confirm {
-                        text: format!(
-                            "Delete {} from {} for good? The archive is written again without them.",
-                            jobs::items(paths.len()),
-                            archive.name()
-                        ),
+                        text: tr("state.delete_in_archive")
+                            .replace("{items}", &items(paths.len()))
+                            .replace("{archive}", archive.name()),
                         yes: "Delete",
                         on_yes: Action::DeleteRemote(paths),
                     });
@@ -2412,7 +2400,7 @@ impl AppState {
                 if let Some((path, account)) = cloud {
                     // Never the local "trash" wording for a cloud the app no longer knows.
                     let Some(account) = account else {
-                        let why = format!("{}: unknown cloud account", path.display());
+                        let why = tr("state.unknown_cloud").replace("{path}", &path.display());
                         return self.toasts.error(why);
                     };
                     // Each service deletes differently: say what this one does.
@@ -2439,7 +2427,7 @@ impl AppState {
                     });
                 } else if !paths.is_empty() {
                     self.dialog = Some(Dialog::Confirm {
-                        text: format!("Move {} to the trash?", jobs::items(paths.len())),
+                        text: tr("state.trash_confirm").replace("{items}", &items(paths.len())),
                         yes: "Move to trash",
                         on_yes: Action::Trash(paths),
                     });
@@ -2482,7 +2470,7 @@ impl AppState {
                 let n = self.tab(p).entries().len();
                 if n == 0 {
                     self.toasts
-                        .info(format!("The {} is empty", keel_vfs::trashbin::label()));
+                        .info(tr("state.bin_empty").replace("{bin}", keel_vfs::trashbin::label()));
                 } else {
                     self.dialog = Some(Dialog::Confirm {
                         text: crate::trash_ui::empty_text(n),
@@ -2532,8 +2520,9 @@ impl AppState {
                     if !src.entries.is_empty() {
                         // Nothing stale for Explorer to paste; our paste extracts.
                         self.clipboard.set(Vec::new(), false);
-                        self.toasts
-                            .info(format!("Copied {}", jobs::items(src.entries.len())));
+                        self.toasts.info(
+                            tr("state.copied_items").replace("{items}", &items(src.entries.len())),
+                        );
                         self.archive_clip = Some(src);
                     }
                 }
@@ -2545,16 +2534,19 @@ impl AppState {
                     self.archive_clip = None;
                     let n = paths.len();
                     self.clipboard.set_paths(paths, cut);
-                    let verb = if cut { "Cut" } else { "Copied" };
-                    self.toasts.info(format!("{verb} {}", jobs::items(n)));
+                    let key = if cut {
+                        "state.cut_items"
+                    } else {
+                        "state.copied_items"
+                    };
+                    self.toasts.info(tr(key).replace("{items}", &items(n)));
                 }
             }
             Action::Paste | Action::NewFolder | Action::NewFile if self.tab(p).is_search() => {
-                self.toasts
-                    .error("Open a folder first (search results have no folder)");
+                self.toasts.error(tr("state.search_no_folder"));
             }
             Action::Paste if self.paste_pending => {
-                self.toasts.info("Paste already in progress");
+                self.toasts.info(tr("state.paste_in_progress"));
             }
             Action::Paste => {
                 if self.clipboard.changed_outside() {
@@ -2575,7 +2567,7 @@ impl AppState {
                     self.ctx.clone(),
                 );
                 if !self.paste_pending {
-                    self.toasts.error("Could not start the paste");
+                    self.toasts.error(tr("state.paste_failed"));
                 }
             }
             Action::StartTransfer {
@@ -2588,9 +2580,7 @@ impl AppState {
                     return;
                 }
                 if self.tab(p).is_search() && self.tab(p).dir == dst {
-                    return self
-                        .toasts
-                        .error("Drop onto a folder row, or open a folder first");
+                    return self.toasts.error(tr("state.drop_on_folder"));
                 }
                 // In-app drags: Shift = move; within one pane a drag into a subfolder moves,
                 // like Explorer. Drops from other apps always copy (winit reports no
@@ -2604,7 +2594,7 @@ impl AppState {
                     self.tx.clone(),
                     self.ctx.clone(),
                 ) {
-                    self.toasts.error("Could not start the transfer");
+                    self.toasts.error(tr("state.transfer_failed"));
                 }
             }
             Action::NewFolder | Action::NewFile => {
@@ -2816,9 +2806,7 @@ impl AppState {
                         .any(|e| e.kind == keel_vfs::Kind::Dir)
                     || !paths.iter().all(crate::image_convert::supported)
                 {
-                    return self
-                        .toasts
-                        .error("Select local images supported by the image decoder");
+                    return self.toasts.error(tr("state.select_decodable_images"));
                 }
                 let src = paths.iter().filter_map(VPath::to_local_path).collect();
                 self.dialog = Some(Dialog::ConvertImage(
@@ -2839,7 +2827,7 @@ impl AppState {
                         .any(|e| e.kind == keel_vfs::Kind::Dir)
                     || !paths.iter().all(crate::video_convert::supported)
                 {
-                    return self.toasts.error("Select local video or audio files");
+                    return self.toasts.error(tr("state.select_media"));
                 }
                 let src = paths.iter().filter_map(VPath::to_local_path).collect();
                 self.dialog = Some(Dialog::ConvertVideo(
@@ -2859,7 +2847,7 @@ impl AppState {
             Action::MergePdfs => {
                 let paths = self.target_paths(p);
                 if paths.len() < 2 || !paths.iter().all(crate::pdf_merge::is_pdf) {
-                    return self.toasts.error("Select two or more local PDFs");
+                    return self.toasts.error(tr("state.select_pdfs"));
                 }
                 let src = paths.iter().filter_map(VPath::to_local_path).collect();
                 self.dialog = Some(Dialog::MergePdfs(crate::pdf_merge::MergeDialog::new(src)));
@@ -2875,7 +2863,7 @@ impl AppState {
                         && p.to_local_path().is_some_and(|p| !p.is_dir())
                 };
                 if paths.is_empty() || !paths.iter().all(images) {
-                    return self.toasts.error("Select one or more local images");
+                    return self.toasts.error(tr("state.select_images"));
                 }
                 let src = paths.iter().filter_map(VPath::to_local_path).collect();
                 self.dialog = Some(Dialog::ImagesToPdf(
@@ -2892,13 +2880,13 @@ impl AppState {
             | Action::RemovePdfPages) => {
                 let paths = self.target_paths(p);
                 let [path] = &paths[..] else {
-                    return self.toasts.error("Select one local PDF");
+                    return self.toasts.error(tr("state.select_pdf"));
                 };
                 let Some(src) = path
                     .to_local_path()
                     .filter(|_| crate::pdf_merge::is_pdf(path))
                 else {
-                    return self.toasts.error("Select one local PDF");
+                    return self.toasts.error(tr("state.select_pdf"));
                 };
                 use crate::pdf_pages::{PageOp, PagesDialog};
                 self.dialog = Some(match a {
@@ -2926,7 +2914,7 @@ impl AppState {
             }
             Action::AddToZip | Action::CompressToZip => {
                 let Some(dir) = self.tab(p).dir.to_local_path() else {
-                    return self.toasts.error("Zips can only be made in local folders");
+                    return self.toasts.error(tr("state.zip_local_folder"));
                 };
                 let Some(src) = self
                     .target_paths(p)
@@ -2934,7 +2922,7 @@ impl AppState {
                     .map(VPath::to_local_path)
                     .collect::<Option<Vec<_>>>()
                 else {
-                    return self.toasts.error("Only local files can be zipped for now");
+                    return self.toasts.error(tr("state.zip_local_files"));
                 };
                 if src.is_empty() {
                     return;
@@ -2975,9 +2963,7 @@ impl AppState {
             Action::AddToArchive => {
                 let targets = self.tab(p).targets();
                 let Some((archive, others)) = jobs::add_target(&targets) else {
-                    return self
-                        .toasts
-                        .error("Select one zip, 7z, tar or tar.gz and the items to add beside it");
+                    return self.toasts.error(tr("state.select_archive_and_items"));
                 };
                 let (archive, src) = (
                     archive.path.clone(),
@@ -3030,15 +3016,15 @@ impl AppState {
                 .map(VPath::to_local_path)
                 .collect::<Option<Vec<_>>>(),
         ) else {
-            return self
-                .toasts
-                .error("Only local files can be added to an archive for now");
+            return self.toasts.error(tr("state.archive_local_files"));
         };
         if src.is_empty() {
             return;
         }
         self.dialog = Some(Dialog::Confirm {
-            text: format!("Add {} to \"{}\"?", jobs::items(src.len()), archive.name()),
+            text: tr("state.add_to_archive")
+                .replace("{items}", &items(src.len()))
+                .replace("{archive}", archive.name()),
             yes: "Add",
             on_yes: Action::ZipTo { zip, src },
         });
@@ -3054,9 +3040,9 @@ impl AppState {
             Action::BulkRenameApply { renames } => renames
                 .iter()
                 .any(|(f, _)| inside(f))
-                .then(|| "Bulk rename does not work inside archives: rename one at a time".into()),
+                .then(|| tr("state.bulk_rename_archive").into()),
             Action::AddToZip | Action::AddToArchive | Action::CompressToZip => {
-                inside(here).then(|| READ_ONLY.into())
+                inside(here).then(|| tr("state.read_only").into())
             }
             Action::Rename
             | Action::Delete
@@ -3087,20 +3073,16 @@ impl AppState {
             .map(|e| e.path.clone())
             .collect();
         if archives.is_empty() {
-            return self.toasts.error("Select an archive to extract");
+            return self.toasts.error(tr("state.select_archive"));
         }
         if action == Action::ExtractToOther {
             let other = 1 - p;
             if !self.dual || self.tab(other).is_search() || self.tab(other).is_trash() {
-                return self
-                    .toasts
-                    .error("Open the folder to extract into in the other pane (Ctrl+Shift+D)");
+                return self.toasts.error(tr("state.extract_other_pane"));
             }
             let dst = self.tab(other).dir.clone();
             if dst.split_archive().is_some() {
-                return self
-                    .toasts
-                    .error("Extract into a folder outside archives (paste copies into a zip)");
+                return self.toasts.error(tr("state.extract_outside"));
             }
             for archive in archives {
                 self.plan_extract(ArchiveSrc::whole(archive), dst.clone());
@@ -3113,9 +3095,7 @@ impl AppState {
             .map(|a| a.parent().filter(|d| d.split_archive().is_none()))
             .collect::<Option<Vec<_>>>()
         else {
-            return self.toasts.error(
-                "Extract here works for archives outside archives: use Extract to…, or copy the archive out first",
-            );
+            return self.toasts.error(tr("state.extract_here_nested"));
         };
         if action == Action::ExtractTo {
             let (tx, ctx, router) = (self.tx.clone(), self.ctx.clone(), self.router.clone());
@@ -3160,7 +3140,7 @@ impl AppState {
         };
         let (router, tx, ctx) = (self.router.clone(), self.tx.clone(), self.ctx.clone());
         if !jobs::spawn_plan(source, dst, router, tx, ctx) {
-            self.toasts.error("Could not start the extraction");
+            self.toasts.error(tr("state.extract_failed"));
         }
     }
 
@@ -3235,7 +3215,7 @@ impl AppState {
             self.toasts.error(crate::preview_panel::LOCKED);
         } else if e.kind == Kind::Dir && e.path.scheme == keel_vfs::trashbin::SCHEME {
             self.toasts
-                .info(format!("Restore {} to open it", e.path.name()));
+                .info(tr("state.restore_to_open").replace("{name}", e.path.name()));
         } else if e.kind == Kind::Dir {
             self.run(p, Action::Navigate(e.path));
         } else if jobs::is_archive_file(&e) {
@@ -3634,7 +3614,11 @@ mod tests {
             state.toasts.list.clear();
             state.run(0, action.clone());
             let texts: Vec<&str> = state.toasts.list.iter().map(|t| t.text.as_str()).collect();
-            assert_eq!(texts, [READ_ONLY], "{action:?}");
+            assert_eq!(
+                texts,
+                ["Compress and Add to work on files outside archives"],
+                "{action:?}"
+            );
         }
         assert!(state.dialog.is_none());
         state.run(0, Action::Delete);
@@ -4434,6 +4418,35 @@ mod tests {
         assert_eq!(s.settings.views.always_open(&docs), Some(ViewMode::Grid));
         s.run(0, Action::ToggleAlwaysOpen);
         assert_eq!(s.settings.views.always_open(&docs), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The window's toasts and confirmations follow the interface language.
+    #[test]
+    fn state_toasts_are_spanish() {
+        let tmp = tempfile_dir("keel-state-es");
+        std::fs::write(tmp.join("a.txt"), "a").unwrap();
+        let dir = VPath::local(&tmp);
+        let mut state = AppState::new(egui::Context::default(), Arc::new(Router::new()), dir);
+        settle(&mut state, |s| !s.tab(0).loading);
+        state.tab_mut(0).cursor = Some("a.txt".into());
+        crate::i18n::set("es");
+        state.run(0, Action::SplitPdf);
+        state.run(0, Action::ToggleHidden);
+        state.run(0, Action::Delete);
+        crate::i18n::set("en");
+        let texts: Vec<&str> = state.toasts.list.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Selecciona un PDF local",
+                "Se muestran los archivos ocultos"
+            ]
+        );
+        let Some(Dialog::Confirm { text, .. }) = &state.dialog else {
+            panic!("no trash confirmation");
+        };
+        assert_eq!(text, "¿Mover 1 elemento a la papelera?");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
