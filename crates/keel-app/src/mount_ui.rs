@@ -21,8 +21,10 @@ use std::time::{Duration, Instant};
 pub const NOT_RUNNING: &str = "keel-daemon is not running: start it with `keel daemon start`";
 const START_HINT: &str = "start it with `keel daemon start`";
 /// The library is open in this window (it holds the library: no daemon can serve it).
-pub const IN_PROCESS: &str = "Mounts are served by keel-daemon, and the library is open in \
-    this window: turn on Settings → Library → \"Run the library in a background daemon\"";
+/// English on a worker thread (no language there).
+pub fn in_process() -> String {
+    tr("mount_ui.in_process").to_owned()
+}
 const REFRESH: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -133,7 +135,7 @@ pub struct MountDialog {
     pub letters: Vec<char>,
     pub letter: Option<char>,
     pub folder: String,
-    /// The library is open in this window: Mount cannot work (`IN_PROCESS`).
+    /// The library is open in this window: Mount cannot work (`in_process`).
     pub in_process: bool,
 }
 
@@ -161,7 +163,7 @@ impl MountDialog {
     /// The `mounts.add` params, or why the dialog cannot continue.
     pub fn params(&self) -> Result<Value, String> {
         if self.in_process {
-            return Err(IN_PROCESS.into());
+            return Err(in_process());
         }
         let target = if self.windows {
             let c = self.letter.ok_or(tr("mount_ui.no_letter"))?;
@@ -293,7 +295,7 @@ pub enum Via {
 fn call(via: &Via, method: &str, params: Value) -> Result<Value, String> {
     match via {
         Via::Remote(r) => return r.call_raw(method, params).map_err(|e| error_text(&e)),
-        Via::InProcess => return Err(IN_PROCESS.into()),
+        Via::InProcess => return Err(in_process()),
         Via::Own => {}
     }
     let cfg = crate::backend::host_config(&crate::cli::profile()).map_err(|e| format!("{e:#}"))?;
@@ -386,15 +388,16 @@ impl AppState {
                     text.push_str(&format!("\n! {}", w.message));
                 }
                 if method == "mounts.remove" {
-                    text.push_str("\nUnmount now?");
+                    text.push('\n');
+                    text.push_str(tr("mount_ui.unmount_now"));
                 }
                 self.dialog = Some(crate::dialogs::Dialog::Confirm {
                     text,
-                    yes: if method == "mounts.remove" {
-                        "Unmount"
+                    yes: tr(if method == "mounts.remove" {
+                        "mount_ui.unmount_button"
                     } else {
-                        "Mount"
-                    },
+                        "mount_ui.mount"
+                    }),
                     on_yes: Action::Mount(MountCmd::Execute {
                         plan_id: plan.plan_id,
                         input_hash: plan.input_hash,
@@ -402,7 +405,8 @@ impl AppState {
                 });
             }
             MountMsg::Done(target) => {
-                self.toasts.info(format!("Mount list updated: {target}"));
+                self.toasts
+                    .info(tr("mount_ui.updated").replace("{target}", &target));
                 // Re-read the list at the next tick.
                 self.mount.asked = None;
             }
@@ -564,7 +568,11 @@ mod tests {
         assert!(!e.contains("keel daemon start"), "{e}");
         let mut d = dialog(true, vec!['K'], "");
         d.in_process = true;
-        assert_eq!(d.params().unwrap_err(), IN_PROCESS);
+        assert_eq!(d.params().unwrap_err(), in_process());
+        crate::i18n::set("es");
+        let es = d.params().unwrap_err();
+        crate::i18n::set("en");
+        assert!(es.contains("Ejecutar la biblioteca en un daemon"), "{es}");
     }
 
     /// The mount folder is not made before the preview is confirmed (the daemon makes it
@@ -622,5 +630,43 @@ mod tests {
         };
         assert_eq!(shows("es"), ([true; 3], [false; 3]));
         assert_eq!(shows("en"), ([false; 3], [true; 3]));
+    }
+
+    /// Backlog 4: the unmount confirmation and the done toast in the interface language.
+    #[test]
+    fn mount_confirmation_and_toast_speak_spanish() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::state::AppState::new(
+            egui::Context::default(),
+            Arc::new(keel_vfs::Router::new()),
+            keel_vfs::VPath::local(dir.path()),
+        );
+        let plan = PlanPreview {
+            plan_id: "p".into(),
+            input_hash: "h".into(),
+            operation: "mounts.remove".into(),
+            summary: "Unmount K:".into(),
+            changes: vec![],
+            warnings: vec![],
+            expires_at: 0,
+        };
+        crate::i18n::set("es");
+        st.mount_msg(MountMsg::Preview {
+            method: "mounts.remove".into(),
+            plan,
+        });
+        st.mount_msg(MountMsg::Done("K:".into()));
+        crate::i18n::set("en");
+        let Some(crate::dialogs::Dialog::Confirm { text, yes, .. }) = &st.dialog else {
+            panic!("no confirmation");
+        };
+        assert_eq!(
+            (text.as_str(), *yes),
+            ("Unmount K:\n¿Desmontar ahora?", "Desmontar")
+        );
+        assert_eq!(
+            st.toasts.list.last().unwrap().text,
+            "Lista de montajes actualizada: K:"
+        );
     }
 }
