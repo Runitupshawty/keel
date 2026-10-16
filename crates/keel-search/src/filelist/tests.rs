@@ -244,7 +244,7 @@ fn txt_m3u_and_json() {
     assert_eq!(
         txt,
         [
-            r"C:\Music",
+            r"C:\Music\",
             r#"C:\Music\Song, "live".mp3"#,
             "/home/user name/notes.txt",
             ""
@@ -252,7 +252,7 @@ fn txt_m3u_and_json() {
         .join(eol)
     );
     let m3u = exported(&list, Format::M3u8, true, true);
-    assert!(m3u.starts_with(&format!("\u{feff}#EXTM3U{eol}C:\\Music{eol}")));
+    assert!(m3u.starts_with(&format!("\u{feff}#EXTM3U{eol}C:\\Music\\{eol}")));
     let back = read(m3u.as_bytes(), ListKind::M3u, &Limits::default()).unwrap();
     assert_eq!(back.entries.len(), 3);
     assert!(!exported(&list, Format::M3u, false, false).contains("#EXTM3U"));
@@ -729,4 +729,39 @@ fn a_clean_efu_round_trip_is_not_lossy() {
     assert_eq!(list.lossy, None);
     assert_eq!(list.kind, Some(ListKind::Efu));
     assert_eq!(list.entries, sample().entries);
+}
+
+#[test]
+fn txt_and_m3u_saves_read_back_the_same() {
+    let rows = [
+        ("/a/Music", true),
+        (r"C:\b", true),
+        (" spaced name.txt ", false),
+        (r#""quoted.txt""#, false),
+        ("#song.mp3", false),
+        ("/c/d.txt", false),
+    ];
+    let list = FileList {
+        entries: (rows.iter())
+            .map(|&(path, is_dir)| Entry {
+                path: path.into(),
+                is_dir,
+                ..Entry::default()
+            })
+            .collect(),
+        ..FileList::default()
+    };
+    let pairs = |l: &FileList| -> Vec<(String, bool)> {
+        (l.entries.iter())
+            .map(|e| (e.path.clone(), e.is_dir))
+            .collect()
+    };
+    for (format, kind) in [(Format::Txt, ListKind::Txt), (Format::M3u, ListKind::M3u)] {
+        let text = exported(&list, format, true, false);
+        let back = read(text.as_bytes(), kind, &Limits::default()).unwrap();
+        assert_eq!(pairs(&back), pairs(&list), "{format:?}: {text}");
+        if kind == ListKind::M3u {
+            assert_eq!(back.lossy, None);
+        }
+    }
 }
