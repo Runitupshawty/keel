@@ -574,6 +574,8 @@ impl Jobs {
         turn: crate::image_convert::Turn,
         flip: crate::image_convert::Flip,
         max: Option<u32>,
+        crop: crate::image_convert::Crop,
+        black_and_white: bool,
         tx: Sender<Msg>,
     ) -> u64 {
         let id = self.spawn(
@@ -583,7 +585,18 @@ impl Jobs {
             ),
             tx,
             move |report, cancel| {
-                crate::image_convert::run(&src, format, quality, turn, flip, max, report, cancel)
+                crate::image_convert::run(
+                    &src,
+                    format,
+                    quality,
+                    turn,
+                    flip,
+                    max,
+                    crop,
+                    black_and_white,
+                    report,
+                    cancel,
+                )
             },
         );
         self.mark_stop_on_exit(id)

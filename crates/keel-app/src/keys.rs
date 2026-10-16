@@ -247,6 +247,8 @@ pub enum Action {
         turn: crate::image_convert::Turn,
         flip: crate::image_convert::Flip,
         max: Option<u32>,
+        crop: crate::image_convert::Crop,
+        black_and_white: bool,
     },
     ConvertVideo,
     ConvertMedia {

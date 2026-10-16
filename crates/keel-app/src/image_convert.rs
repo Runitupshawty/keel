@@ -116,6 +116,53 @@ fn orientation(turn: Turn, flip: Flip) -> Orientation {
     }
 }
 
+/// A centred cut to a shape. The shape's long side follows the picture's long side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Crop {
+    #[default]
+    None,
+    Square,
+    FourThree,
+    ThreeTwo,
+    SixteenNine,
+}
+
+impl Crop {
+    fn label(self) -> &'static str {
+        tr(match self {
+            Self::None => "image_convert.crop_none",
+            Self::Square => "image_convert.crop_square",
+            Self::FourThree => "image_convert.crop_4_3",
+            Self::ThreeTwo => "image_convert.crop_3_2",
+            Self::SixteenNine => "image_convert.crop_16_9",
+        })
+    }
+}
+
+/// The largest centred `(x, y, width, height)` of `crop`'s shape inside a `w`x`h` picture,
+/// or `None` when there is no crop or the picture is already that shape (within 1 pixel).
+fn crop_rect(w: u32, h: u32, crop: Crop) -> Option<(u32, u32, u32, u32)> {
+    let (long, short) = match crop {
+        Crop::None => return None,
+        Crop::Square => (1, 1),
+        Crop::FourThree => (4, 3),
+        Crop::ThreeTwo => (3, 2),
+        Crop::SixteenNine => (16, 9),
+    };
+    let (rw, rh) = if w >= h { (long, short) } else { (short, long) };
+    let (w64, h64) = (u64::from(w), u64::from(h));
+    // Too wide keeps the full height; otherwise keep the full width. Rounded to the nearest pixel.
+    let (cw, ch) = if w64 * rh > h64 * rw {
+        (((h64 * rw * 2 + rh) / (rh * 2)) as u32, h)
+    } else {
+        (w, ((w64 * rh * 2 + rw) / (rw * 2)) as u32)
+    };
+    if w - cw <= 1 && h - ch <= 1 {
+        return None;
+    }
+    Some(((w - cw) / 2, (h - ch) / 2, cw, ch))
+}
+
 pub fn supported(path: &VPath) -> bool {
     path.to_local_path().is_some_and(|p| {
         !keel_core::is_converted_photo(&p)
@@ -129,6 +176,8 @@ pub struct ConvertDialog {
     quality: JpegQuality,
     turn: Turn,
     flip: Flip,
+    crop: Crop,
+    black_and_white: bool,
     max: String,
     error: Option<String>,
 }
@@ -141,6 +190,8 @@ impl ConvertDialog {
             quality: JpegQuality::default(),
             turn: Turn::None,
             flip: Flip::None,
+            crop: Crop::None,
+            black_and_white: false,
             max: String::new(),
             error: None,
         }
@@ -163,6 +214,8 @@ impl ConvertDialog {
             turn: self.turn,
             flip: self.flip,
             max,
+            crop: self.crop,
+            black_and_white: self.black_and_white,
         })
     }
 }
@@ -217,6 +270,19 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             ui.radio_value(&mut d.flip, f, tr(key));
         }
     });
+    ui.horizontal(|ui| {
+        ui.label(tr("image_convert.crop"));
+        for c in [
+            Crop::None,
+            Crop::Square,
+            Crop::FourThree,
+            Crop::ThreeTwo,
+            Crop::SixteenNine,
+        ] {
+            ui.radio_value(&mut d.crop, c, c.label());
+        }
+    });
+    ui.checkbox(&mut d.black_and_white, tr("image_convert.black_and_white"));
     ui.label(tr("image_convert.max"));
     ui.text_edit_singleline(&mut d.max)
         .named(tr("image_convert.max_name"));
@@ -247,6 +313,8 @@ pub fn run(
     turn: Turn,
     flip: Flip,
     max: Option<u32>,
+    crop: Crop,
+    black_and_white: bool,
     report: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<()> {
@@ -274,6 +342,12 @@ pub fn run(
             .with_context(|| format!("Could not decode {}", path.display()))?;
         check()?;
         decoded.apply_orientation(orientation(turn, flip));
+        if let Some((x, y, w, h)) = crop_rect(decoded.width(), decoded.height(), crop) {
+            decoded = decoded.crop_imm(x, y, w, h);
+        }
+        if black_and_white {
+            decoded = decoded.grayscale();
+        }
         if let Some(max) = max {
             if decoded.width() > max || decoded.height() > max {
                 progress.current = format!("Resizing {}", path.display());
@@ -460,6 +534,8 @@ mod tests {
             Turn::None,
             Flip::None,
             Some(10),
+            Crop::None,
+            false,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -487,6 +563,8 @@ mod tests {
             turn,
             flip,
             max,
+            Crop::None,
+            false,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -558,6 +636,8 @@ mod tests {
                 Turn::None,
                 Flip::None,
                 Some(8),
+                Crop::None,
+                false,
                 &|p| reports.borrow_mut().push(p),
                 &AtomicBool::new(false),
             )
@@ -596,6 +676,8 @@ mod tests {
             Turn::None,
             Flip::None,
             None,
+            Crop::None,
+            false,
             &|p| progress.borrow_mut().push(p),
             &AtomicBool::new(false),
         )
@@ -620,6 +702,8 @@ mod tests {
                 Turn::None,
                 Flip::None,
                 max,
+                Crop::None,
+                false,
                 &|_| {},
                 &AtomicBool::new(cancelled)
             )
@@ -648,6 +732,8 @@ mod tests {
             Turn::None,
             Flip::None,
             Some(20),
+            Crop::None,
+            false,
             &|_| {},
             &cancel,
         )
@@ -662,6 +748,8 @@ mod tests {
             Turn::None,
             Flip::None,
             None,
+            Crop::None,
+            false,
             &|p| {
                 if p.current.starts_with("Writing") {
                     cancel.store(true, Ordering::Relaxed);
@@ -697,6 +785,8 @@ mod tests {
                 Turn::None,
                 Flip::None,
                 None,
+                Crop::None,
+                false,
                 &|_| {},
                 &AtomicBool::new(false),
             )
@@ -725,6 +815,8 @@ mod tests {
             Turn::None,
             Flip::None,
             None,
+            Crop::None,
+            false,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -754,6 +846,8 @@ mod tests {
             Turn::None,
             Flip::None,
             None,
+            Crop::None,
+            false,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -781,6 +875,8 @@ mod tests {
             Turn::None,
             Flip::None,
             None,
+            Crop::None,
+            false,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -814,6 +910,8 @@ mod tests {
             Turn::None,
             Flip::None,
             None,
+            Crop::None,
+            false,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -880,6 +978,8 @@ mod tests {
             Turn::None,
             Flip::None,
             None,
+            Crop::None,
+            false,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -932,6 +1032,8 @@ mod tests {
             Turn::None,
             Flip::None,
             None,
+            Crop::None,
+            false,
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -1030,6 +1132,145 @@ mod tests {
             let out = convert_to(&src, Format::Tiff);
             assert_eq!((out.width(), out.height()), (3, 2), "{name}");
         }
+    }
+
+    #[test]
+    fn crop_rect_keeps_the_centre_and_the_picture_direction() {
+        assert_eq!(crop_rect(400, 300, Crop::Square), Some((50, 0, 300, 300)));
+        // Portrait pictures get the portrait shape: 3:4, not 4:3.
+        assert_eq!(
+            crop_rect(300, 500, Crop::FourThree),
+            Some((0, 50, 300, 400))
+        );
+        assert_eq!(
+            crop_rect(400, 400, Crop::FourThree),
+            Some((0, 50, 400, 300))
+        );
+        // Already the shape (within a pixel): left as is.
+        assert_eq!(crop_rect(300, 400, Crop::FourThree), None);
+        assert_eq!(crop_rect(1600, 900, Crop::SixteenNine), None);
+        assert_eq!(crop_rect(1601, 900, Crop::SixteenNine), None);
+        assert_eq!(crop_rect(1920, 1081, Crop::SixteenNine), None);
+        assert_eq!(crop_rect(500, 500, Crop::None), None);
+        // Rounded to the nearest pixel: 1000 * 9 / 16 = 562.5.
+        assert_eq!(
+            crop_rect(1000, 1000, Crop::SixteenNine),
+            Some((0, 218, 1000, 563))
+        );
+    }
+
+    #[test]
+    fn crop_happens_after_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = split_png(dir.path(), 40, 20);
+        run(
+            std::slice::from_ref(&src),
+            Format::Png,
+            JpegQuality::Standard,
+            Turn::Right,
+            Flip::None,
+            None,
+            Crop::Square,
+            false,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = image::open(src.with_file_name("split - converted 1.png"))
+            .unwrap()
+            .to_rgb8();
+        // Turned to 20x40 (red on top), then the middle 20x20: half red, half blue.
+        assert_eq!(out.dimensions(), (20, 20));
+        assert_eq!(out.get_pixel(10, 2).0, [255, 0, 0]);
+        assert_eq!(out.get_pixel(10, 17).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn black_and_white_converts_to_every_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgba = dir.path().join("rgba.png");
+        image::RgbaImage::from_fn(6, 4, |x, y| {
+            image::Rgba([200, (x * 40) as u8, (y * 60) as u8, 100 + (x * 20) as u8])
+        })
+        .save(&rgba)
+        .unwrap();
+        let deep = dir.path().join("deep.png");
+        image::ImageBuffer::<image::Rgb<u16>, _>::from_fn(6, 4, |x, y| {
+            image::Rgb([60000, (x * 9000) as u16, (y * 15000) as u16])
+        })
+        .save(&deep)
+        .unwrap();
+        for src in [&rgba, &deep] {
+            for format in [
+                Format::Png,
+                Format::Jpeg,
+                Format::WebP,
+                Format::Tiff,
+                Format::Bmp,
+                Format::Ico,
+            ] {
+                run(
+                    std::slice::from_ref(src),
+                    format,
+                    JpegQuality::Standard,
+                    Turn::None,
+                    Flip::None,
+                    None,
+                    Crop::None,
+                    true,
+                    &|_| {},
+                    &AtomicBool::new(false),
+                )
+                .unwrap_or_else(|e| panic!("{} to {format:?}: {e:#}", src.display()));
+                // A PNG source keeps its name, so the PNG copy gets a number.
+                let out = match format {
+                    Format::Png => {
+                        let stem = src.file_stem().unwrap().to_string_lossy();
+                        src.with_file_name(format!("{stem} - converted 1.png"))
+                    }
+                    _ => src.with_extension(format.extension()),
+                };
+                let img = image::open(&out)
+                    .unwrap_or_else(|e| panic!("{}: {e}", out.display()))
+                    .to_rgba8();
+                assert_eq!((img.width(), img.height()), (6, 4), "{}", out.display());
+                for p in img.pixels() {
+                    let [r, g, b, _] = p.0;
+                    assert!(r == g && g == b, "{}: {:?}", out.display(), p.0);
+                }
+                std::fs::remove_file(out).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn dialog_action_carries_crop_and_black_and_white() {
+        let mut d = ConvertDialog::new(vec![PathBuf::from("a.png")]);
+        let get = |d: &ConvertDialog| match d.action().unwrap() {
+            Action::ConvertImages {
+                crop,
+                black_and_white,
+                ..
+            } => (crop, black_and_white),
+            _ => unreachable!(),
+        };
+        assert_eq!(get(&d), (Crop::None, false));
+        d.crop = Crop::ThreeTwo;
+        d.black_and_white = true;
+        assert_eq!(get(&d), (Crop::ThreeTwo, true));
+    }
+
+    #[test]
+    fn crop_and_black_and_white_have_spanish_labels() {
+        crate::i18n::set("es");
+        let got = [
+            tr("image_convert.crop"),
+            Crop::None.label(),
+            Crop::Square.label(),
+            tr("image_convert.black_and_white"),
+        ];
+        crate::i18n::set("en");
+        assert_eq!(got, ["Recortar", "Original", "Cuadrado", "Blanco y negro"]);
     }
 
     #[test]
