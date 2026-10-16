@@ -947,7 +947,9 @@ impl Session<'_> {
         let entries = match self.srv.roots.real(&v) {
             Ok(Target::Top) => Ok(fs::top(&self.srv.roots)),
             Ok(Target::Real(p)) => match std::fs::metadata(&p) {
-                Ok(m) if m.is_dir() => fs::read_dir(&p).map_err(|_| "550 Directory not found."),
+                Ok(m) if m.is_dir() => {
+                    fs::read_dir(&self.srv.roots, &p).map_err(|_| "550 Directory not found.")
+                }
                 Ok(_) if how == Listing::Mlsd => Err("501 Not a folder."),
                 Ok(m) => Ok(vec![fs::Entry::of(v.name().to_owned(), &m)]),
                 Err(_) => Err("550 Directory not found."),
