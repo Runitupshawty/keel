@@ -597,6 +597,16 @@ pub enum PdfCmd {
         #[arg(short, long, value_name = "OUT")]
         output: PathBuf,
     },
+    /// Write a new PDF with the listed pages, in the order given (repeats allowed).
+    Extract {
+        input: PathBuf,
+        /// Pages to keep, 1-based, in order: `3,1-2,5` (7- runs to the last page).
+        #[arg(long, value_name = "SPEC", required = true)]
+        pages: String,
+        /// The new PDF.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -2376,6 +2386,21 @@ mod tests {
         assert!(parse(&["pdf", "rotate", "a.pdf", "-o", "b.pdf"]).is_err());
         assert!(parse(&["pdf", "remove-pages", "a.pdf", "-o", "b.pdf"]).is_err());
         assert!(parse(&["pdf", "remove-pages", "a.pdf", "--pages", "1"]).is_err());
+    }
+
+    #[test]
+    fn pdf_extract_parses() {
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&["pdf", "extract", "a.pdf", "--pages", "3,1-2,2", "-o", "b.pdf"]),
+            Command::Pdf(PdfCmd::Extract {
+                input: "a.pdf".into(),
+                pages: "3,1-2,2".into(),
+                output: "b.pdf".into()
+            })
+        );
+        assert!(parse(&["pdf", "extract", "a.pdf", "-o", "b.pdf"]).is_err());
+        assert!(parse(&["pdf", "extract", "a.pdf", "--pages", "1"]).is_err());
     }
 
     #[test]

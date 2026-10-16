@@ -3,8 +3,8 @@
 
 use keel_core::TEXT_CAPS;
 use keel_preview::{
-    extract_text, init_pdfium, merge_pdfs, preview, remove_pages, rotate_pdf, split_pdf, Preview,
-    Request,
+    extract_pages, extract_text, init_pdfium, merge_pdfs, preview, remove_pages, rotate_pdf,
+    split_pdf, Preview, Request,
 };
 use keel_vfs::{Entry, Kind, VPath};
 use std::path::{Path, PathBuf};
@@ -309,6 +309,64 @@ fn remove_pages_refuses_to_remove_every_page() {
     assert!(!out.exists());
     assert!(remove_pages(&input, "4", &out).is_err());
     assert!(!out.exists());
+}
+
+#[test]
+fn extract_pages_keeps_the_given_order_and_repeats() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Mike", 3);
+    let out = dir.path().join("out.pdf");
+    assert_eq!(extract_pages(&input, "3,1-2,2", &out), Ok(4));
+    assert_eq!(page_count(&out), 4);
+    let text = text(&out);
+    let mut from = 0;
+    for page in [3, 1, 2, 2] {
+        let want = format!("Mike page {page}");
+        let at = text[from..]
+            .find(&want)
+            .unwrap_or_else(|| panic!("{want} after {from} in {text}"));
+        from += at + want.len();
+    }
+    assert_eq!(page_count(&input), 3);
+}
+
+#[test]
+fn extract_pages_refuses_a_page_past_the_end_and_leaves_nothing() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "November", 5);
+    let out = dir.path().join("out.pdf");
+    assert_eq!(
+        extract_pages(&input, "1,9", &out),
+        Err("page 9 is past the end (the PDF has 5 pages)".into())
+    );
+    for spec in ["", "0", "2-1", "x"] {
+        assert!(extract_pages(&input, spec, &out).is_err(), "{spec}");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn extract_pages_never_replaces_an_existing_file() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Oscar", 2);
+    let taken = dir.path().join("taken.pdf");
+    std::fs::write(&taken, b"keep me").unwrap();
+    let error = extract_pages(&input, "1", &taken).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]

@@ -729,6 +729,30 @@ pub fn remove_pages(input: &Path, pages: &str, out: &Path) -> Result<u32, String
     Ok(count - listed.len() as u32)
 }
 
+/// Writes the new file `out` with the pages of `input` that `pages` lists (`"3,1-2,5"`,
+/// 1-based), in the order given, repeats kept; the number of pages written.
+pub fn extract_pages(input: &Path, pages: &str, out: &Path) -> Result<u32, String> {
+    free(out)?;
+    let pdfium = pdfium()?;
+    let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (doc, count) = open_for_edit(pdfium, input)?;
+    let ranges = parse_ranges(pages, count)?;
+    let mut extracted = pdfium.create_new_pdf().map_err(|error| error.to_string())?;
+    let mut total = 0;
+    for range in ranges {
+        let at = total as PdfPageIndex;
+        total = check_total(total, range.end() - range.start() + 1)?;
+        // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
+        let range = (*range.start() - 1) as PdfPageIndex..=(*range.end() - 1) as PdfPageIndex;
+        extracted
+            .pages_mut()
+            .copy_page_range_from_document(&doc, range, at)
+            .map_err(|error| format!("{}: cannot copy its pages ({error})", input.display()))?;
+    }
+    save(&extracted, out)?;
+    Ok(total)
+}
+
 /// `"1-3,5,7-"` for a document of `pages` pages: 1-based, inclusive ranges, an open end
 /// meaning the last page.
 pub fn parse_ranges(spec: &str, pages: u32) -> Result<Vec<RangeInclusive<u32>>, String> {

@@ -1450,6 +1450,12 @@ fn pdf(cmd: PdfCmd) -> i32 {
             output,
         } => keel_preview::remove_pages(&input, &pages, &output)
             .map(|n| vec![format!("{} ({n} pages left)", output.display())]),
+        PdfCmd::Extract {
+            input,
+            pages,
+            output,
+        } => keel_preview::extract_pages(&input, &pages, &output)
+            .map(|n| vec![format!("{} ({n} pages)", output.display())]),
     };
     match written {
         Ok(lines) => {
