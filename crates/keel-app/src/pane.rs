@@ -914,6 +914,15 @@ pub fn context_menu(
         item(ui, tr("menu.remove_duplicates"), "", dups);
         let update = Action::FileList(crate::filelist_ui::FileListCmd::Update);
         item(ui, tr("menu.update_list"), "", update);
+        let columns = tab.filelist.as_ref().map(|l| l.list().columns.clone());
+        if let Some(columns) = columns.filter(|c| !c.is_empty()) {
+            ui.menu_button(tr("menu.remove_column"), |ui| {
+                for (i, name) in columns.iter().enumerate() {
+                    let cmd = crate::filelist_ui::FileListCmd::RemoveColumn(i);
+                    item(ui, name, "", Action::FileList(cmd));
+                }
+            });
+        }
         let save = Action::FileList(crate::filelist_ui::FileListCmd::Save);
         item(ui, tr("menu.save_list"), "", save);
     }
