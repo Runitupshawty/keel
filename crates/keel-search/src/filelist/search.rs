@@ -1,6 +1,7 @@
 //! A file list as a search backend: Everything's search language (`keel-query`: wildcards,
 //! `regex:`, `size:`, `dm:`, `ext:`, `attrib:`, `!`, `|`, `< >`, `dupe:`, ...), evaluated
-//! against the list's own names, paths, sizes, dates and attributes. Nothing on disk is read.
+//! against the list's own names, paths, sizes, dates and attributes. Nothing on disk is read:
+//! content functions (`content:` ...) are refused.
 
 use keel_query::{DateProp, Props, Timestamp};
 
@@ -105,6 +106,10 @@ impl Searcher for FileListSearcher {
             ..keel_query::Options::default()
         };
         let parsed = keel_query::parse(&q.text, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
+        anyhow::ensure!(
+            !parsed.reads_files(),
+            "content: is not available in a file list tab: it would open the listed files"
+        );
         let max = self.cap.unwrap_or(q.max) as usize;
         if max == 0 {
             return Ok(Vec::new());

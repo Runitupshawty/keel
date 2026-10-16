@@ -765,3 +765,19 @@ fn txt_and_m3u_saves_read_back_the_same() {
         }
     }
 }
+
+#[test]
+fn file_list_refuses_content_queries() {
+    let file =
+        std::env::temp_dir().join(format!("keel-filelist-content-{}.txt", std::process::id()));
+    std::fs::write(&file, b"hello world").unwrap();
+    let text = format!("Filename,Size\n\"{}\",11\n", file.display());
+    let s = FileListSearcher::new("test.efu", efu(&text));
+    let got = s.query(&Query {
+        text: "content:hello".into(),
+        ..Query::default()
+    });
+    let _ = std::fs::remove_file(&file);
+    let err = got.expect_err("content: must not open listed files");
+    assert!(err.to_string().contains("file list tab"), "{err}");
+}
