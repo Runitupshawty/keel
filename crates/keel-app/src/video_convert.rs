@@ -26,6 +26,8 @@ pub enum Format {
     Gif,
     /// One frame, at the trim's start, as a PNG image.
     Png,
+    /// Matroska with every stream copied as is: no re-encoding.
+    Mkv,
 }
 
 impl Format {
@@ -39,6 +41,7 @@ impl Format {
             Self::Webm => "webm",
             Self::Gif => "gif",
             Self::Png => "png",
+            Self::Mkv => "mkv",
         }
     }
 
@@ -53,6 +56,7 @@ impl Format {
             Self::Webm => "video_convert.webm",
             Self::Gif => "video_convert.gif",
             Self::Png => "video_convert.png",
+            Self::Mkv => "video_convert.mkv",
         })
     }
 }
@@ -208,7 +212,8 @@ impl Quality {
     }
 }
 
-/// Edits to the picture and sound of MP4, WebM and GIF outputs; audio formats ignore them.
+/// Edits to the picture and sound of MP4, WebM and GIF outputs (MKV takes only the mute);
+/// audio formats ignore them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
     pub turn: Turn,
@@ -349,6 +354,9 @@ pub fn args(
             "-c:v",
             "png",
         ],
+        // Every stream as is; Matroska refuses data streams (a MOV's timecode track).
+        Format::Mkv if edit.mute => &["-map", "0", "-map", "-0:a", "-map", "-0:d?", "-c", "copy"],
+        Format::Mkv => &["-map", "0", "-map", "-0:d?", "-c", "copy"],
     };
     if edit.mute && matches!(format, Format::Mp4 | Format::Webm) {
         // MP4's and WebM's flags all come in pairs: drop the sound's map and codec settings.
@@ -531,6 +539,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         Format::Flac,
         Format::Wav,
         Format::Webm,
+        Format::Mkv,
     ] {
         let ok = match f {
             Format::Mp3 => d.mp3,
@@ -539,10 +548,10 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         };
         let radio = ui.add_enabled(ok, egui::RadioButton::new(d.format == f, f.label()));
         // shortcut: WebM has no translated "missing encoder" hint yet; add a no_webm key.
-        let radio = if f == Format::Mp3 {
-            radio.on_disabled_hover_text(tr("video_convert.no_mp3"))
-        } else {
-            radio
+        let radio = match f {
+            Format::Mp3 => radio.on_disabled_hover_text(tr("video_convert.no_mp3")),
+            Format::Mkv => radio.on_hover_text(tr("video_convert.mkv_hover")),
+            _ => radio,
         };
         if radio.clicked() {
             d.format = f;
@@ -552,7 +561,10 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             }
         }
     }
-    if matches!(
+    // MKV copies the streams: size, turn and quality would need re-encoding.
+    if d.format == Format::Mkv {
+        ui.checkbox(&mut d.edit.mute, tr("video_convert.mute"));
+    } else if matches!(
         d.format,
         Format::Mp4 | Format::Webm | Format::Gif | Format::Png
     ) {
@@ -596,7 +608,14 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             );
         }
     }
-    let hover = tr("video_convert.trim_hover");
+    let hover = match d.format {
+        Format::Mkv => format!(
+            "{}\n{}",
+            tr("video_convert.trim_hover"),
+            tr("video_convert.mkv_hover")
+        ),
+        _ => tr("video_convert.trim_hover").to_string(),
+    };
     let png = d.format == Format::Png;
     egui::Grid::new("convert_media_trim")
         .num_columns(2)
@@ -618,7 +637,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                         .desired_width(100.0),
                 )
                 .labelled_by(label.id)
-                .on_hover_text(hover);
+                .on_hover_text(&hover);
                 ui.end_row();
             }
         });
@@ -711,7 +730,9 @@ pub fn run(
                 format.extension().to_uppercase()
             );
             anyhow::ensure!(
-                !(edit.mute && matches!(format, Format::Mp4 | Format::Webm) && no_picture),
+                !(edit.mute
+                    && matches!(format, Format::Mp4 | Format::Webm | Format::Mkv)
+                    && no_picture),
                 "{name} has no picture; it would be empty without its sound"
             );
             let out =
@@ -2278,5 +2299,139 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["x.mp4"]);
+    }
+
+    #[test]
+    fn mkv_copies_every_stream_without_reencoding() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out.mkv"));
+        let edit = Edit {
+            turn: Turn::Right,
+            quality: Quality::Better,
+            mute: false,
+        };
+        let a = strings(args(
+            true,
+            Format::Mkv,
+            Some(480),
+            Trim::default(),
+            edit,
+            i,
+            o,
+        ));
+        let at = |flag: &str, value: &str| a.windows(2).any(|w| w[0] == flag && w[1] == value);
+        assert!(at("-map", "0") && at("-c", "copy"), "{a:?}");
+        assert!(at("-map", "-0:d?"), "{a:?}");
+        for encoding in ["-vf", "-c:v", "-c:a", "-crf", "-b:v", "-q:v", "-an"] {
+            assert!(!a.iter().any(|s| s == encoding), "{encoding} in {a:?}");
+        }
+        assert_eq!(Format::Mkv.extension(), "mkv");
+        assert!(needs(Format::Mkv).is_empty());
+    }
+
+    #[test]
+    fn mkv_mute_drops_only_the_audio() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out.mkv"));
+        let mute = Edit {
+            mute: true,
+            ..Edit::default()
+        };
+        let a = strings(args(true, Format::Mkv, None, Trim::default(), mute, i, o));
+        let all = a.windows(2).position(|w| w == ["-map", "0"]).unwrap();
+        let audio = a.windows(2).position(|w| w == ["-map", "-0:a"]).unwrap();
+        assert!(all < audio, "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-c", "copy"]), "{a:?}");
+        assert!(!a.iter().any(|s| s == "-an" || s == "-c:a"), "{a:?}");
+    }
+
+    #[test]
+    fn mkv_keeps_the_trim() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let trim = Trim {
+            start_ms: Some(1_500),
+            end_ms: Some(4_000),
+        };
+        let a = strings(args(true, Format::Mkv, None, trim, Edit::default(), i, o));
+        let mp4 = strings(args(true, Format::Mp4, None, trim, Edit::default(), i, o));
+        let timing = |a: &[String]| {
+            let t = a.iter().position(|s| s == "-t").unwrap();
+            (a[..9].to_vec(), a[t..t + 2].to_vec())
+        };
+        assert_eq!(timing(&a), timing(&mp4));
+        assert_eq!(timing(&a).1, ["-t", "2.500"]);
+    }
+
+    #[test]
+    fn converting_to_mkv_keeps_the_codec() {
+        let Some(ffprobe) = keel_core::find_tool("ffprobe") else {
+            eprintln!("skipped: ffprobe is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let streams = |path: &Path| {
+            let out = Command::new(&ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,codec_name",
+                ])
+                .args(["-of", "csv=p=0"])
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let convert = |src: &Path, edit: Edit| {
+            run(
+                &[src.to_path_buf()],
+                Format::Mkv,
+                None,
+                Trim::default(),
+                edit,
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+        };
+        convert(&clip, Edit::default()).unwrap();
+        let mkv = dir.path().join("clip.mkv");
+        assert_eq!(streams(&mkv), streams(&clip));
+        let (a, b) = (
+            probe(&clip).duration.unwrap(),
+            probe(&mkv).duration.unwrap(),
+        );
+        assert!((a - b).abs() <= 0.04, "{a} against {b}");
+        // An .mkv input gets a new name, and the mute leaves the picture alone.
+        let mute = Edit {
+            mute: true,
+            ..Edit::default()
+        };
+        convert(&mkv, mute).unwrap();
+        let quiet = dir.path().join("clip - converted 1.mkv");
+        assert_eq!(streams(&quiet).trim(), "mpeg4,video");
+        assert_eq!(streams(&mkv), streams(&clip));
+        // Audio-only: copied as is, but muted it would be empty.
+        let song = dir.path().join("song.m4a");
+        run(
+            std::slice::from_ref(&clip),
+            Format::M4a,
+            None,
+            Trim::default(),
+            Edit::default(),
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        std::fs::rename(dir.path().join("clip.m4a"), &song).unwrap();
+        convert(&song, Edit::default()).unwrap();
+        assert_eq!(streams(&dir.path().join("song.mkv")).trim(), "aac,audio");
+        let error = convert(&song, mute).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("has no picture; it would be empty without its sound"),
+            "{error:#}"
+        );
+        assert!(!dir.path().join("song - converted 1.mkv").exists());
     }
 }
