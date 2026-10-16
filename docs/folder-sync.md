@@ -122,8 +122,8 @@ excluded: mirror mode deletes only the rest of what is in it.
 `--checksum` (on `preview` and `run`, any mode) also reads both copies of every file whose
 size and modification time match, and treats one whose bytes differ as changed: copy,
 mirror and archive update DST from SRC, and two-way skips it as changed on both sides,
-since neither side is newer. A file that cannot be opened for the check is skipped with the
-error. Without it, a file edited in place with its time kept is never synced.
+since neither side is newer. A file that cannot be opened or read for the check is skipped
+with the error, and one that is no longer a regular file is skipped as one. Without it, a file edited in place with its time kept is never synced.
 
 The cost: every matching file is read in full on both sides, so a preview takes about as
 long as reading both trees. Cancel stops the preview with an error. The window's
