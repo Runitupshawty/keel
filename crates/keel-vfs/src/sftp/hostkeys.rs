@@ -306,7 +306,8 @@ mod tests {
     fn tofu_with_temp_home() {
         let _guard = TEST_LOCK.lock();
         let home = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", home.path());
+        // Not `set_var("HOME")`: that leaks into every later test in the process.
+        *TEST_FILE.lock() = Some(home.path().join(".ssh/known_hosts"));
         assert!(matches!(
             known_hosts_check("tofu-host", 2222, &key(7)),
             HostKeyVerdict::Unknown(_)
@@ -320,6 +321,7 @@ mod tests {
             known_hosts_check("tofu-host", 2222, &key(8)),
             HostKeyVerdict::Mismatch
         );
+        *TEST_FILE.lock() = None;
         let text = fs::read_to_string(home.path().join(".ssh/known_hosts")).unwrap();
         assert!(text.contains("[tofu-host]:2222 ssh-ed25519 "));
     }
