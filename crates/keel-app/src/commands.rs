@@ -1455,6 +1455,15 @@ fn pdf(cmd: PdfCmd) -> i32 {
             output,
         } => keel_preview::rotate_pdf_cancellable(&input, pages.as_deref(), by, &output, &never)
             .map(|n| vec![format!("{} ({n} pages rotated)", output.display())]),
+        PdfCmd::Number {
+            input,
+            pages,
+            start,
+            output,
+        } => {
+            keel_preview::number_pages_cancellable(&input, pages.as_deref(), start, &output, &never)
+                .map(|n| vec![format!("{} ({n} pages numbered)", output.display())])
+        }
         PdfCmd::RemovePages {
             input,
             pages,
