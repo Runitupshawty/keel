@@ -207,6 +207,7 @@ pub fn run(cmd: Command, profile: &str, json: bool) -> i32 {
     // Recovery reads volumes, not the library.
     let cmd = match cmd {
         Command::Recover(r) => return crate::recover_cli::run(r, json),
+        Command::FolderSync(f) => return crate::folder_sync_cli::run(f, json),
         // PDFs are read in this process (pdfium was bound by main): a pdfium crash on a
         // document ends only this command.
         Command::Pdf(p) => return pdf(p),
@@ -1340,7 +1341,8 @@ fn command(
         | Command::Journal { .. }
         | Command::Es { .. }
         | Command::Recover(_)
-        | Command::Pdf(_) => {
+        | Command::Pdf(_)
+        | Command::FolderSync(_) => {
             unreachable!("handled by run")
         }
     };

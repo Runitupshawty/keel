@@ -1387,3 +1387,40 @@ fn a_keel_link_with_quotes_cannot_run_a_subcommand() {
     );
     assert_eq!(std::fs::read(&victim).unwrap(), b"notes");
 }
+
+#[test]
+fn folder_sync_preview_prints_the_plan_and_writes_nothing() {
+    let env = env();
+    let dst = tempfile::tempdir().unwrap();
+    std::fs::write(dst.path().join("stale.txt"), b"old").unwrap();
+    let listing = |p: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing(dst.path());
+    let (src, d) = (s(env.files.path()), s(dst.path()));
+    let text = env.ok(&["folder-sync", "preview", &src, &d, "--mirror"]);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("copy") && l.contains("notes.txt")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("delete") && l.contains("stale.txt")),
+        "{text}"
+    );
+    assert!(text.contains("2 to copy"), "{text}");
+    let doc: Value =
+        serde_json::from_str(&env.ok(&["folder-sync", "preview", &src, &d, "--json"])).unwrap();
+    assert_eq!(doc["steps"].as_array().unwrap().len(), 3, "{doc}");
+    assert_eq!(listing(dst.path()), before);
+    // Nested folders are a usage error.
+    let docs = env.file("docs");
+    let out = env.run(&["folder-sync", "preview", &src, &docs]);
+    assert_eq!(out.status.code(), Some(2));
+}

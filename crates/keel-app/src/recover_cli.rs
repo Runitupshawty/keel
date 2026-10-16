@@ -117,7 +117,7 @@ impl From<std::io::Error> for Fail {
 /// `s` with control characters (C0, DEL, C1) and bidirectional formatting characters
 /// written as `\u{..}`: a name from a scanned volume cannot move the cursor, retitle the
 /// window, set the clipboard (OSC 52) or reorder what the line shows.
-fn shown(s: &str) -> Cow<'_, str> {
+pub(crate) fn shown(s: &str) -> Cow<'_, str> {
     fn unsafe_char(c: char) -> bool {
         c.is_control()
             || matches!(

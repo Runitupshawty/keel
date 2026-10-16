@@ -29,6 +29,7 @@ mod finder; // Phase 14 Task 67: Quick Look, path bar, spring-loading, Go to Fol
 mod finder_icons; // Task 68: the built-in Keel Finder icon theme
 mod folder_ops; // Task 60: folder operation dialogs
 mod folder_style; // Task 56: folder colors and icons
+mod folder_sync_cli; // Backlog 8: `keel folder-sync preview`
 mod fonts; // also the web client's (keel-web includes it by path)
 #[cfg(test)]
 mod fuzz_tests;

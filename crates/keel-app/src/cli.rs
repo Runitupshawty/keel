@@ -237,6 +237,10 @@ pub enum Command {
     /// Exit codes: 0 ok, 1 failed, 2 usage.
     #[command(subcommand)]
     Pdf(PdfCmd),
+    /// Folder sync between two local folders. `preview` lists what a one-way copy or mirror
+    /// would do and writes nothing. Exit codes: 0 ok, 1 failed, 2 usage (unusable folders).
+    #[command(subcommand)]
+    FolderSync(FolderSyncCmd),
     /// MCP server over stdio (for Claude Code, Codex and other MCP clients). `execute`
     /// asks the user to confirm each plan through the client (MCP elicitation).
     Mcp {
@@ -532,6 +536,21 @@ pub enum PdfCmd {
         /// The folder the files are written to.
         #[arg(short, long, value_name = "DIR")]
         output: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum FolderSyncCmd {
+    /// List what syncing SRC into DST would do (copy, update, make folder, delete, keep
+    /// newer, skip); nothing is written.
+    Preview {
+        /// The folder files come from.
+        src: PathBuf,
+        /// The folder they go to.
+        dst: PathBuf,
+        /// Mirror: also replace newer files in DST and delete what SRC lacks.
+        #[arg(long)]
+        mirror: bool,
     },
 }
 
@@ -2080,6 +2099,28 @@ mod tests {
         let dir = Path::new("/x y");
         assert_eq!(scoped_query(dir, "a b"), "in:\"/x y\" a b");
         assert_eq!(scoped_query(dir, "in:/other a"), "in:/other a");
+    }
+
+    #[test]
+    fn folder_sync_preview_parses() {
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&["folder-sync", "preview", "a", "b", "--mirror"]),
+            Command::FolderSync(FolderSyncCmd::Preview {
+                src: "a".into(),
+                dst: "b".into(),
+                mirror: true
+            })
+        );
+        assert_eq!(
+            cmd(&["folder-sync", "preview", "a", "b"]),
+            Command::FolderSync(FolderSyncCmd::Preview {
+                src: "a".into(),
+                dst: "b".into(),
+                mirror: false
+            })
+        );
+        assert!(parse(&["folder-sync", "preview", "a"]).is_err());
     }
 
     #[test]
