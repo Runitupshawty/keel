@@ -25,7 +25,7 @@ mod xls; // the bound calamine needs before it opens an .xls
 pub use extract::{extract_text, extracts, text_extractor, Extracted, TextError, TEXT_EXTENSIONS};
 pub use pdf::{isolate_pdf_text, pdf_text_child};
 pub use pdf_edit::{
-    merge_pdfs, merge_pdfs_cancellable, parse_ranges, part_stem, remove_pages,
+    merge_pdfs, merge_pdfs_cancellable, parse_ranges, part_stem, pdf_to_images, remove_pages,
     remove_pages_cancellable, rotate_pdf, rotate_pdf_cancellable, split_pdf, split_pdf_cancellable,
 };
 use std::path::{Path, PathBuf};
