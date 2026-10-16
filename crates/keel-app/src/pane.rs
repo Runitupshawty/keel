@@ -939,6 +939,12 @@ pub fn context_menu(
                     item(ui, name, "", Action::FileList(cmd));
                 }
             });
+            ui.menu_button(tr("menu.edit_value"), |ui| {
+                for (i, name) in columns.iter().enumerate() {
+                    let cmd = crate::filelist_ui::FileListCmd::EditValue(i);
+                    item(ui, name, "", Action::FileList(cmd));
+                }
+            });
             if columns.len() >= 2 {
                 for (key, right) in [
                     ("menu.move_column_left", false),
