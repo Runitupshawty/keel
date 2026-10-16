@@ -27,6 +27,51 @@ pub(crate) fn remove_owned_partial() -> std::sync::MutexGuard<'static, Option<Pa
     owned
 }
 
+/// Set by an edit child: `made` then reports each file it creates, so its parent removes
+/// exactly those if the child dies half-way (`run_child`).
+pub(crate) static REPORT_MADE: AtomicBool = AtomicBool::new(false);
+
+/// Starts a `made` report on the child's stderr; the path's bytes and a NUL follow.
+const MADE: &[u8] = b"keel-made\t";
+
+/// Reports `path` on stderr as `keel-made\t<path bytes>\0\n` when this is an edit child.
+fn made(path: &Path) {
+    if REPORT_MADE.load(Ordering::Relaxed) {
+        use std::io::Write;
+        let mut line = MADE.to_vec();
+        line.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        line.extend_from_slice(b"\0\n");
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(&line).and_then(|()| stderr.flush());
+    }
+}
+
+/// The paths `made` reported in a child's `stderr`; every other line is ignored.
+fn made_paths(stderr: &[u8]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut rest = stderr;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix(MADE) {
+            // No NUL: the child died mid-report, and the path may be cut short.
+            let Some(end) = tail.iter().position(|&b| b == 0) else {
+                break;
+            };
+            if end > 0 {
+                // SAFETY: the child is this same executable and wrote these with as_encoded_bytes.
+                paths.push(PathBuf::from(unsafe {
+                    OsString::from_encoded_bytes_unchecked(tail[..end].to_vec())
+                }));
+            }
+            rest = &tail[end + 1..];
+        }
+        match rest.iter().position(|&b| b == b'\n') {
+            Some(i) => rest = &rest[i + 1..],
+            None => break,
+        }
+    }
+    paths
+}
+
 /// `paths` for a child's stdin: each path's bytes and a NUL, then one more NUL.
 fn encode_paths(paths: &[PathBuf]) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -197,6 +242,9 @@ fn write_new(
     };
     *owned = Some(partial.clone());
     drop(owned);
+    // shortcut: a child killed between create_new and this report leaves the partial; free()
+    // names it on the next run. Report before create_new if that ever matters.
+    made(&partial);
     let result = write(&mut file).and_then(|()| file.sync_all().map_err(|error| error.to_string()));
     drop(file);
     // Held across the rename and the cleanup, so remove_owned_partial never races either.
@@ -278,19 +326,28 @@ fn count_in_child(
     what: &str,
     cancel: &AtomicBool,
 ) -> Result<u32, String> {
-    let cleanup = || {
-        // The killed or crashed child may have left its half-written `.keel-partial-` file.
-        if let Ok(partial) = partial_of(out) {
-            let _ = std::fs::remove_file(partial);
+    let cleanup = |made: &[PathBuf]| {
+        // Only the partial this child reported: one of the same name may be another job's.
+        let partial = partial_of(out).ok();
+        for path in made.iter().filter(|p| partial.as_ref() == Some(*p)) {
+            let _ = std::fs::remove_file(path);
         }
     };
+    // Exit 0: the child already renamed or removed its partial, so nothing to clean up.
     run_child(program, args, input, what, cancel, cleanup)?
         .trim()
         .parse()
-        .map_err(|_| {
-            cleanup();
-            format!("{what} crashed")
-        })
+        .map_err(|_| format!("{what} crashed"))
+}
+
+/// `run_child`'s cleanup for split and images: the files the child reported in `out_dir`
+/// (its partial in flight and the parts or PNGs written so far) are removed.
+fn remove_made(out_dir: &Path) -> impl FnOnce(&[PathBuf]) + '_ {
+    move |made| {
+        for path in made.iter().filter(|p| p.parent() == Some(out_dir)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// `rotate_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
@@ -411,7 +468,7 @@ pub fn insert_pages_cancellable(
 
 /// `split_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
 /// pdfium's lock stays free for previews; in this process otherwise (tests). A
-/// cancelled child may leave written parts and a `.keel-partial-` file in `out_dir`.
+/// cancelled or crashed child's parts and `.keel-partial-` file are removed.
 pub fn split_pdf_cancellable(
     input: &Path,
     ranges: Option<&str>,
@@ -443,13 +500,14 @@ fn split_in_child(
         out_dir.as_os_str(),
     ];
     args.extend(ranges.map(std::ffi::OsStr::new));
-    let text = run_child(program, &args, None, "the PDF splitter", cancel, || {})?;
+    let cleanup = remove_made(out_dir);
+    let text = run_child(program, &args, None, "the PDF splitter", cancel, cleanup)?;
     Ok(text.lines().map(PathBuf::from).collect())
 }
 
 /// `pdf_to_images` in the `isolate_pdf_text` child when there is one, so `cancel` kills it
 /// and pdfium's lock stays free for previews; in this process otherwise (tests). A
-/// cancelled child may leave written PNGs and a `.keel-partial-` file in `out_dir`.
+/// cancelled or crashed child's PNGs and `.keel-partial-` file are removed.
 pub fn pdf_to_images_cancellable(
     input: &Path,
     ranges: Option<&str>,
@@ -554,21 +612,29 @@ fn images_in_child(
         dpi.as_ref(),
     ];
     args.extend(ranges.map(std::ffi::OsStr::new));
-    let text = run_child(program, &args, None, "the PDF page renderer", cancel, || {})?;
+    let cleanup = remove_made(out_dir);
+    let text = run_child(
+        program,
+        &args,
+        None,
+        "the PDF page renderer",
+        cancel,
+        cleanup,
+    )?;
     Ok(text.lines().map(PathBuf::from).collect())
 }
 
 /// Runs `program args`, `input` written to its stdin, until it exits or `cancel` is set
 /// (then kills it); stdout on exit 0, the error stdout names on exit 2. `cleanup` runs on
-/// every other end (cancel, a signal, an unknown exit code, a wait error): the child cleans
-/// up after itself only on 0 and 2.
+/// every other end (cancel, a signal, an unknown exit code, a wait error), given the files
+/// the child reported making (`made`): the child cleans up after itself only on 0 and 2.
 fn run_child(
     program: &Path,
     args: &[&std::ffi::OsStr],
     input: Option<Vec<u8>>,
     what: &str,
     cancel: &AtomicBool,
-    cleanup: impl FnOnce(),
+    cleanup: impl FnOnce(&[PathBuf]),
 ) -> Result<String, String> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(program);
@@ -623,40 +689,43 @@ fn run_child(
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
-    let _stderr = drain(
+    let stderr = drain(
         child
             .stderr
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
-    let status = loop {
+    let ended = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            cleanup();
-            return Err("operation cancelled".into());
+            break Err("operation cancelled".to_owned());
         }
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                cleanup();
-                return Err(format!("{what}: {e}"));
+                break Err(format!("{what}: {e}"));
             }
         }
     };
-    let text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
-    match status.code() {
-        Some(0) => Ok(text),
-        Some(2) => Err(text.trim_end().to_owned()),
-        // A signal, or anything the child never says.
-        _ => {
-            cleanup();
-            Err(format!("{what} crashed"))
+    let error = match ended {
+        Ok(status) => {
+            let text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
+            match status.code() {
+                Some(0) => return Ok(text),
+                Some(2) => return Err(text.trim_end().to_owned()),
+                // A signal, or anything the child never says.
+                _ => format!("{what} crashed"),
+            }
         }
-    }
+        Err(error) => error,
+    };
+    // The child is keel itself, with no children of its own: its stderr ends when it does.
+    cleanup(&made_paths(&stderr.join().unwrap_or_default()));
+    Err(error)
 }
 
 /// Splits `input` into one new file in `out_dir` per part of `ranges` (`"1-3,5,7-"`,
@@ -715,6 +784,7 @@ pub fn split_pdf(
             .copy_page_range_from_document(&doc, pages, 0)
             .map_err(|error| wrote(format!("{}: {error}", out.display())))?;
         save(&part, out).map_err(wrote)?;
+        made(out);
         written.push(out.clone());
     }
     Ok(written)
@@ -767,6 +837,7 @@ pub fn pdf_to_images(
             }
             return Err(error);
         }
+        made(out);
         written.push(out.clone());
     }
     Ok(written)
@@ -1208,7 +1279,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 cancel.store(true, Ordering::Relaxed);
             });
-            merge_with("sleep 30", &cancel)
+            merge_with("exec sleep 30", &cancel)
         });
         assert_eq!(result, Err("operation cancelled".into()));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -1230,20 +1301,107 @@ mod tests {
         assert_eq!(result, Err("the PDF merger crashed".into()));
     }
 
+    /// A sh line reporting `path` as `made` does.
+    #[cfg(unix)]
+    fn report(path: &Path) -> String {
+        format!(r"printf 'keel-made\t%s\0\n' '{}' >&2", path.display())
+    }
+
+    /// `cancel` set after `ms` while `run` runs.
+    #[cfg(unix)]
+    fn cancel_after<T>(ms: u64, run: impl FnOnce(&std::sync::atomic::AtomicBool) -> T) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run(&cancel)
+        })
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_crashed_child_leaves_no_partial_file() {
+    fn a_crashed_child_never_removes_a_partial_it_did_not_make() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.pdf");
         let partial = super::partial_of(&out).unwrap();
-        let cancel = Default::default();
-        for body in ["kill -9 $$", "exit 7", "echo not-a-count"] {
-            std::fs::write(&partial, b"half").unwrap();
-            let child = fake_child(dir.path(), body);
-            let result = super::merge_in_child(&child, &[sample()], &out, &cancel);
+        // Another job's partial, being written while this child dies before making its own.
+        std::fs::write(&partial, b"other job").unwrap();
+        for body in ["exit 9", "kill -9 $$", "echo not-a-count"] {
+            let child = fake_child(dir.path(), &format!("echo 'pdfium: noise' >&2; {body}"));
+            let result = super::merge_in_child(&child, &[sample()], &out, &Default::default());
             assert_eq!(result, Err("the PDF merger crashed".into()), "{body}");
-            assert!(!partial.exists(), "{body}");
+            assert_eq!(std::fs::read(&partial).unwrap(), b"other job", "{body}");
         }
+        let child = fake_child(dir.path(), "exec sleep 30");
+        let result = cancel_after(100, |cancel| {
+            super::merge_in_child(&child, &[sample()], &out, cancel)
+        });
+        assert_eq!(result, Err("operation cancelled".into()));
+        assert_eq!(std::fs::read(&partial).unwrap(), b"other job");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crashed_child_removes_the_partial_it_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pdf");
+        let partial = super::partial_of(&out).unwrap();
+        let made = format!(
+            "printf half > '{}'; {}",
+            partial.display(),
+            report(&partial)
+        );
+        let child = fake_child(dir.path(), &format!("{made}; kill -9 $$"));
+        let result = super::merge_in_child(&child, &[sample()], &out, &Default::default());
+        assert_eq!(result, Err("the PDF merger crashed".into()));
+        assert!(!partial.exists());
+        let child = fake_child(dir.path(), &format!("{made}; exec sleep 30"));
+        let result = cancel_after(500, |cancel| {
+            super::merge_in_child(&child, &[sample()], &out, cancel)
+        });
+        assert_eq!(result, Err("operation cancelled".into()));
+        assert!(!partial.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crashed_split_child_removes_its_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, out_dir) = (dir.path().join("in.pdf"), dir.path().join("parts"));
+        std::fs::create_dir(&out_dir).unwrap();
+        let keep = out_dir.join("unrelated.pdf");
+        std::fs::write(&keep, b"keep").unwrap();
+        // Reported but outside out_dir: never removed.
+        let outside = dir.path().join("outside.pdf");
+        std::fs::write(&outside, b"keep").unwrap();
+        let made = [
+            out_dir.join("in - page 1.pdf"),
+            out_dir.join("in - page 2.pdf"),
+            out_dir.join(".keel-partial-in - page 3.pdf"),
+        ];
+        let mut body = report(&outside);
+        for path in &made {
+            body += &format!("; printf x > '{}'; {}", path.display(), report(path));
+        }
+        let child = fake_child(dir.path(), &format!("{body}; echo noise >&2; kill -9 $$"));
+        let cancel = Default::default();
+        let split = super::split_in_child(&child, &input, None, &out_dir, &cancel);
+        assert_eq!(split, Err("the PDF splitter crashed".into()));
+        assert!(made.iter().all(|path| !path.exists()));
+        let child = fake_child(dir.path(), &format!("{body}; kill -9 $$"));
+        let images = super::images_in_child(&child, &input, None, &out_dir, 72, &cancel);
+        assert_eq!(images, Err("the PDF page renderer crashed".into()));
+        assert!(made.iter().all(|path| !path.exists()));
+        assert!(keep.exists() && outside.exists());
+    }
+
+    #[test]
+    fn made_paths_skip_other_lines_and_a_cut_report() {
+        let stderr = b"warning\nkeel-made\ta\nb\0\nnot keel-made\tc\0\nkeel-made\td";
+        assert_eq!(super::made_paths(stderr), vec![PathBuf::from("a\nb")]);
     }
 
     #[cfg(unix)]
@@ -1417,7 +1575,7 @@ mod tests {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let script = ["-c".as_ref(), "ps -o pgid= -p $$; echo $$".as_ref()];
         let text =
-            super::run_child(Path::new("/bin/sh"), &script, None, "sh", &cancel, || {}).unwrap();
+            super::run_child(Path::new("/bin/sh"), &script, None, "sh", &cancel, |_| {}).unwrap();
         let [child_group, child] = text.split_whitespace().collect::<Vec<_>>()[..] else {
             panic!("{text:?}");
         };
