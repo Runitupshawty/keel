@@ -1314,6 +1314,9 @@ quality_hover = "Smaller files lose more detail; a better picture makes a larger
 quality_smaller = "Smaller file"
 quality_standard = "Standard"
 quality_better = "Better picture"
+format_tiff = "TIFF"
+format_bmp = "BMP"
+format_ico = "ICO (icon, up to 256 pixels)"
 convert = "Convert"
 cancel = "Cancel"
 

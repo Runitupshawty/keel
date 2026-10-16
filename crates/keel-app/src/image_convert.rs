@@ -17,6 +17,9 @@ pub enum Format {
     Png,
     Jpeg,
     WebP,
+    Tiff,
+    Bmp,
+    Ico,
 }
 
 impl Format {
@@ -25,6 +28,9 @@ impl Format {
             Self::Png => image::ImageFormat::Png,
             Self::Jpeg => image::ImageFormat::Jpeg,
             Self::WebP => image::ImageFormat::WebP,
+            Self::Tiff => image::ImageFormat::Tiff,
+            Self::Bmp => image::ImageFormat::Bmp,
+            Self::Ico => image::ImageFormat::Ico,
         }
     }
 
@@ -33,11 +39,14 @@ impl Format {
             Self::Png => "png",
             Self::Jpeg => "jpg",
             Self::WebP => "webp",
+            Self::Tiff => "tiff",
+            Self::Bmp => "bmp",
+            Self::Ico => "ico",
         }
     }
 }
 
-/// JPEG compression: a smaller file or a better picture. PNG and WebP ignore it.
+/// JPEG compression: a smaller file or a better picture. Other formats ignore it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum JpegQuality {
     Smaller,
@@ -166,6 +175,9 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             ("PNG", Format::Png),
             ("JPEG", Format::Jpeg),
             ("WebP", Format::WebP),
+            (tr("image_convert.format_tiff"), Format::Tiff),
+            (tr("image_convert.format_bmp"), Format::Bmp),
+            (tr("image_convert.format_ico"), Format::Ico),
         ] {
             ui.radio_value(&mut d.format, f, label);
         }
@@ -267,6 +279,11 @@ pub fn run(
                 decoded = decoded.resize(max, max, image::imageops::FilterType::Lanczos3);
             }
         }
+        // shortcut: ICO writes one size, fitted within 256x256 (the format's limit); write
+        // several sizes when users ask for multi-size icons.
+        if format == Format::Ico && (decoded.width() > 256 || decoded.height() > 256) {
+            decoded = decoded.resize(256, 256, image::imageops::FilterType::Lanczos3);
+        }
         match (format, decoded.color()) {
             // JPEG has no transparency: lay see-through pixels on white, not their stored colour.
             (Format::Jpeg, color) if color.has_alpha() => {
@@ -281,9 +298,24 @@ pub fn run(
                 .into();
             }
             (Format::Jpeg, _) => decoded = decoded.to_rgb8().into(),
-            // The PNG encoder refuses float pixels (HDR, EXR).
-            (Format::Png, image::ColorType::Rgba32F) => decoded = decoded.to_rgba16().into(),
-            (Format::Png, image::ColorType::Rgb32F) => decoded = decoded.to_rgb16().into(),
+            // The PNG and TIFF encoders refuse float pixels (HDR, EXR).
+            (Format::Png | Format::Tiff, image::ColorType::Rgba32F) => {
+                decoded = decoded.to_rgba16().into()
+            }
+            (Format::Png | Format::Tiff, image::ColorType::Rgb32F) => {
+                decoded = decoded.to_rgb16().into()
+            }
+            // The BMP encoder takes 8-bit grey or colour only.
+            (
+                Format::Bmp,
+                image::ColorType::L8
+                | image::ColorType::La8
+                | image::ColorType::Rgb8
+                | image::ColorType::Rgba8,
+            ) => {}
+            (Format::Bmp, color) if color.has_alpha() => decoded = decoded.to_rgba8().into(),
+            (Format::Bmp, _) => decoded = decoded.to_rgb8().into(),
+            (Format::Ico, _) => decoded = decoded.to_rgba8().into(),
             _ => {}
         }
         check()?;
@@ -810,6 +842,94 @@ mod tests {
         d.format = Format::Jpeg;
         d.quality = JpegQuality::Better;
         assert_eq!(quality(&d), JpegQuality::Better);
+    }
+
+    /// Converts `src` to `format` with no other change and opens the output.
+    fn convert_to(src: &std::path::Path, format: Format) -> image::DynamicImage {
+        run(
+            &[src.to_path_buf()],
+            format,
+            JpegQuality::Standard,
+            Turn::None,
+            Flip::None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_or_else(|e| panic!("{}: {e:#}", src.display()));
+        let out = src.with_extension(format.extension());
+        let img = image::open(&out).unwrap();
+        std::fs::remove_file(out).unwrap();
+        img
+    }
+
+    #[test]
+    fn converts_png_to_tiff_keeping_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clear.png");
+        image::RgbaImage::from_pixel(5, 3, image::Rgba([10, 20, 30, 77]))
+            .save(&src)
+            .unwrap();
+        let out = convert_to(&src, Format::Tiff);
+        assert!(out.color().has_alpha());
+        assert_eq!((out.width(), out.height()), (5, 3));
+        assert_eq!(out.to_rgba8().get_pixel(1, 1).0, [10, 20, 30, 77]);
+    }
+
+    #[test]
+    fn converts_16_bit_png_to_bmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("deep.png");
+        image::ImageBuffer::<image::Rgba<u16>, _>::from_pixel(
+            7,
+            4,
+            image::Rgba([65535, 0, 0, 65535]),
+        )
+        .save(&src)
+        .unwrap();
+        let out = convert_to(&src, Format::Bmp);
+        assert!(matches!(
+            out.color(),
+            image::ColorType::Rgb8 | image::ColorType::Rgba8
+        ));
+        assert_eq!((out.width(), out.height()), (7, 4));
+        assert_eq!(out.to_rgb8().get_pixel(0, 0).0, [255, 0, 0]);
+    }
+
+    #[test]
+    fn converts_a_large_image_to_ico_within_256() {
+        let dir = tempfile::tempdir().unwrap();
+        for ((w, h), expected) in [((1000, 500), (256, 128)), ((100, 60), (100, 60))] {
+            let src = dir.path().join(format!("icon{w}.png"));
+            image::RgbImage::new(w, h).save(&src).unwrap();
+            let out = convert_to(&src, Format::Ico);
+            assert_eq!((out.width(), out.height()), expected);
+        }
+    }
+
+    #[test]
+    fn hdr_or_float_image_to_tiff_does_not_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgb =
+            image::Rgb32FImage::from_fn(3, 2, |x, y| image::Rgb([x as f32 / 3.0, y as f32, 0.5]));
+        for name in ["float.exr", "float.hdr"] {
+            let src = dir.path().join(name);
+            image::DynamicImage::from(rgb.clone()).save(&src).unwrap();
+            let out = convert_to(&src, Format::Tiff);
+            assert_eq!((out.width(), out.height()), (3, 2), "{name}");
+        }
+    }
+
+    #[test]
+    fn new_formats_have_spanish_labels() {
+        crate::i18n::set("es");
+        let got = [
+            tr("image_convert.format_tiff"),
+            tr("image_convert.format_bmp"),
+            tr("image_convert.format_ico"),
+        ];
+        crate::i18n::set("en");
+        assert_eq!(got, ["TIFF", "BMP", "ICO (icono, hasta 256 píxeles)"]);
     }
 
     #[test]
