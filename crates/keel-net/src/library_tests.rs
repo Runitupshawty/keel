@@ -536,3 +536,62 @@ fn pieces_pushed_to_a_remote_source_resume_and_publish_verified() {
     );
     pair.close();
 }
+
+#[test]
+fn library_handler_search_finds_files_only_in_served_sources() {
+    let pair = pair();
+    let root = pair.files.path();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/needle.txt"), b"x").unwrap();
+    // The same folder seen through the paired device (a node:// source of this library):
+    // never searched for devices.
+    pair.grant("", Access::Read);
+    pair.lib.router().register(Arc::new(pair.provider()));
+    let device = pair
+        .lib
+        .add_source(SourceDef {
+            label: "Their files".into(),
+            root: pair.path(""),
+            kind: SourceKind::Device,
+            ..folder(root)
+        })
+        .unwrap()
+        .0;
+    pair.lib.set_pause_on_battery(false);
+    for id in [&pair.source, &device] {
+        let job = pair.lib.index(&keel_core::SourceId(id.clone())).unwrap();
+        pair.lib.jobs().wait(job).unwrap();
+    }
+    // The library itself finds both.
+    let mut q = keel_core::LibraryQuery::parse("needle", 0).unwrap();
+    q.max = 10;
+    assert_eq!(pair.lib.search(&q).unwrap().len(), 2);
+
+    let ctx = RequestCtx {
+        peer: PeerId(pair.guest.id()),
+        label: "guest".into(),
+    };
+    let hits = pair.handler.search(&ctx, "needle", 10).unwrap();
+    assert_eq!(
+        hits.iter()
+            .map(|h| (h.source.as_str(), h.path.as_str(), h.entry.name.as_str()))
+            .collect::<Vec<_>>(),
+        [(pair.source.as_str(), "docs/needle.txt", "needle.txt")]
+    );
+    assert!(!hits[0].entry.is_dir && hits[0].entry.size == 1);
+    // Naming only the device's source leaves nothing to search.
+    let named = pair
+        .handler
+        .search(&ctx, "needle in:\"Their files\"", 10)
+        .unwrap();
+    assert!(named.is_empty());
+    let log = log_until(&pair.lib, |log| {
+        log.iter().filter(|e| e.kind == "net.search").count() == 2
+    });
+    let searches: Vec<_> = log.iter().filter(|e| e.kind == "net.search").collect();
+    assert_eq!(searches.len(), 2);
+    assert!(searches
+        .iter()
+        .any(|e| e.payload["hits"] == 1 && e.payload["text_len"] == 6));
+    pair.close();
+}

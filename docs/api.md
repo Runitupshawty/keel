@@ -161,8 +161,9 @@ user is working) also act directly: they change no file.
 | `devices.pair_code` | preview | One-time pairing code (10 minutes); the short code is found through internet discovery or, on the same network, mDNS |
 | `devices.pair_with` | preview | Pair with a device's code (grants nothing) |
 | `devices.forget` | preview | Forget a device and its grants |
-| `devices.settings` | read | This device's `label`, Spacedrop `inbox`, `auto_accept` device ids, `relay` (as the node started) and `sync` (the device ids library sync is on with) |
-| `devices.settings_set` | preview | Change any of `label` (at most 256 bytes, no control or direction characters, checked in the preview), `inbox` (an absolute folder, never in Keel's configuration or data folder but its inbox, nor a folder holding either), `auto_accept`, `sync` (every paired device listed syncs the library, every other one does not) and `relay` on the running host: the label, inbox, always-accept list and sync devices apply at once; relays only when the host starts again (`restart: true` in the answer, and a `restart` warning in the preview). Nothing is written to `config.toml` |
+| `devices.settings` | read | This device's `label`, Spacedrop `inbox`, `auto_accept` device ids, `relay` (as the node started) `sync` (the device ids library sync is on with) and `search` (the device ids this one answers searches from) |
+| `devices.settings_set` | preview | Change any of `label` (at most 256 bytes, no control or direction characters, checked in the preview), `inbox` (an absolute folder, never in Keel's configuration or data folder but its inbox, nor a folder holding either), `auto_accept`, `sync` (every paired device listed syncs the library, every other one does not), `search` (every paired device listed may search this one's granted sources, every other one may not) and `relay` on the running host: the label, inbox, always-accept list, sync and search devices apply at once; relays only when the host starts again (`restart: true` in the answer, and a `restart` warning in the preview). Nothing is written to `config.toml` |
+| `devices.search` | read | Search a paired `device` (its id or label) for `text` (the library's query language, 1 to 1024 bytes) and at most `max` hits (default 100, at most 500): answers `{hits: [{source, path, name, is_dir, size, modified, url}], truncated}`, where `path` is relative to the device's source and `url` its `node://` path. Only sources the device granted this one answer, and only once it turned search on for this one (else "the device refused") |
 | `shares.list` | read | Grants to paired devices |
 | `shares.grant` | preview | Give a device read or read-write access to a source or subtree (a local folder, an SFTP host or a cloud account: the device's writes go through that source's provider); a read-write preview warns `read_write`, and `deletes_permanent` where deletes there are for good (SFTP, S3) |
 | `shares.revoke` | direct | Revoke a grant at once |
@@ -202,9 +203,9 @@ sent to a host (the daemon, or a CLI session holding the node) land in `[devices
 accepted at once, the others wait in `spacedrop.inbox` for `spacedrop.answer` and are
 declined when the sender stops waiting. `[devices] relay = false` starts the node without
 public relays. `[devices] sync` lists the device ids library sync is on with (none by
-default) and `[devices] sync_secs` how often each of them is pulled (60 by default, 10 to
+default), `[devices] search` the device ids this one answers searches from (none by default) and `[devices] sync_secs` how often each of them is pulled (60 by default, 10 to
 3600). These are read when the host starts; `devices.settings_set` changes the
-label, inbox, always-accept list and sync devices of a running host (an attached window writes its
+label, inbox, always-accept list, sync and search devices of a running host (an attached window writes its
 Settings → Devices through it, the inbox only when one is set there, so drops land in the
 same folder with or without a window), relays and `sync_secs` need a restart. Library
 sync answers a device's pulls only while sync with it is on here, and a host that does not

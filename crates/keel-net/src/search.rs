@@ -23,6 +23,19 @@ impl Node {
         *self.search.lock() = peers.into_iter().collect();
     }
 
+    /// The paired devices this one answers searches from.
+    pub fn search_peers(&self) -> Vec<PeerId> {
+        let on = self.search.lock().clone();
+        let state = self.state.lock();
+        state
+            .data
+            .peers
+            .iter()
+            .map(|r| r.peer.id)
+            .filter(|p| on.contains(p))
+            .collect()
+    }
+
     /// Whether this device answers `peer`'s searches (search is on and it is paired).
     pub fn searches_with(&self, peer: &PeerId) -> bool {
         let on = self.search.lock().contains(peer);

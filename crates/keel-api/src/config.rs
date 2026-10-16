@@ -2,7 +2,7 @@
 //! whether keel-net is on and the SFTP hosts and cloud accounts, from
 //! `<config dir>/profiles/<profile>/config.toml` (`[library] name`, `remote_poll_secs`,
 //! `[devices] enabled`,
-//! `[devices] inbox`, `auto_accept`, `relay`, `sync` and `sync_secs`, `[[remotes]]`,
+//! `[devices] inbox`, `auto_accept`, `relay`, `sync`, `sync_secs` and `search`, `[[remotes]]`,
 //! `[[clouds]]`); `[web] allow_downloads` and `allow_plaintext`; `[search] etp` (with `etp_tls`,
 //! `etp_pin`, `etp_remote`); the daemon's
 //! socket name and WebSocket token.
@@ -86,6 +86,8 @@ pub struct HostConfig {
     /// `[devices] sync_secs`: seconds between library sync pulls from each device
     /// (default 60, within `SYNC_SECS`).
     pub sync_secs: u64,
+    /// `[devices] search`: device ids this one answers searches from (none by default).
+    pub search: Vec<String>,
     /// `[[remotes]]`: SFTP hosts (secrets stay in the OS keychain).
     pub remotes: Vec<keel_vfs::RemoteHost>,
     /// `[[clouds]]`: cloud accounts (non-secret fields only).
@@ -215,6 +217,12 @@ impl HostConfig {
                 .and_then(|s| u64::try_from(s).ok())
                 .map(|s| s.clamp(*SYNC_SECS.start(), *SYNC_SECS.end()))
                 .unwrap_or(DEFAULT_SYNC_SECS),
+            search: get("devices", "search")
+                .and_then(|v| v.as_array().cloned())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
             remotes: entries(&table, "remotes"),
             clouds: entries(&table, "clouds"),
             allow_downloads: get("web", "allow_downloads")
@@ -401,18 +409,21 @@ mod tests {
             drops.sync.is_empty() && cfg.sync.is_empty(),
             "sync off by default"
         );
+        assert!(cfg.search.is_empty(), "search off by default");
         assert_eq!(cfg.sync_secs, DEFAULT_SYNC_SECS);
         std::fs::write(
             p.join("config.toml"),
             "[devices]
 sync = [\"abc\", 3]
 sync_secs = 1
+search = [\"def\", false]
 ",
         )
         .unwrap();
         let sync = HostConfig::read("work", dir.path().into(), dir.path().join("data"));
         assert_eq!(sync.sync, vec!["abc".to_owned()]);
         assert_eq!(sync.sync_secs, 10, "clamped");
+        assert_eq!(sync.search, vec!["def".to_owned()]);
         let other = HostConfig::read("work", dir.path().into(), dir.path().join("other"));
         assert_ne!(cfg.socket_name(), other.socket_name());
         assert!(cfg.socket_name().starts_with("keel-daemon-"));

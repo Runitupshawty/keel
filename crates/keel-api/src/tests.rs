@@ -150,6 +150,7 @@ fn registry_is_preview_first() {
         "freezes.delete",
         "devices.settings",
         "devices.settings_set",
+        "devices.search",
         "library.sync",
         "library.backup",
         "library.restore",
@@ -770,6 +771,120 @@ fn library_sync_between_two_hosts() {
         refused[0]["error"].as_str().unwrap().contains("refused"),
         "{refused}"
     );
+    rt.block_on(async {
+        a_node.close().await;
+        b_node.close().await;
+    });
+}
+
+/// Two hosts serving their libraries (a, b), paired (b entered a's code), and their nodes.
+fn paired_hosts(
+    rt: &tokio::runtime::Runtime,
+    dirs: &[tempfile::TempDir; 2],
+) -> (Fixture, Arc<keel_net::Node>, Fixture, Arc<keel_net::Node>) {
+    let host = |dir: &tempfile::TempDir| {
+        let f = fixture(None);
+        let node = rt
+            .block_on(keel_net::Node::open_with_options(
+                Arc::new(keel_vfs::cloud::MemoryStore::default()),
+                dir.path(),
+                Arc::new(keel_net::LibraryHandler::new(f.ctx.lib.clone())),
+                keel_net::NodeOptions::offline(),
+            ))
+            .unwrap();
+        let f = Fixture {
+            ctx: f.ctx.with_net(node.clone(), rt.handle().clone()),
+            ..f
+        };
+        (f, node)
+    };
+    let (a, a_node) = host(&dirs[0]);
+    let (b, b_node) = host(&dirs[1]);
+    let code = apply(&a.ctx, "devices.pair_code", json!({}));
+    apply(&b.ctx, "devices.pair_with", json!({"code": code["ticket"]}));
+    (a, a_node, b, b_node)
+}
+
+#[test]
+fn devices_settings_set_turns_search_on_for_a_device() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (a, a_node, b, b_node) = paired_hosts(&rt, &dirs);
+    let a_id = a_node.id().to_string();
+    let settings = call(&b.ctx, "devices.settings", Value::Null).unwrap();
+    assert_eq!(settings["search"], json!([]), "off by default");
+
+    let on = json!({"search": [a_id]});
+    let preview = call(&b.ctx, "devices.settings_set", on.clone()).unwrap();
+    assert!(preview.to_string().contains("device.search"), "{preview}");
+    assert!(!b_node.searches_with(&keel_net::PeerId(a_node.id())));
+    let done = apply(&b.ctx, "devices.settings_set", on);
+    assert_eq!(done["settings"]["search"], json!([a_id]), "{done}");
+    assert!(b_node.searches_with(&keel_net::PeerId(a_node.id())));
+    let bad = call(&b.ctx, "devices.settings_set", json!({"search": ["nope"]})).unwrap_err();
+    assert_eq!(bad.code, ApiError::INVALID_PARAMS, "{bad:?}");
+    apply(&b.ctx, "devices.settings_set", json!({"search": []}));
+    assert!(b_node.search_peers().is_empty());
+    drop((a, b));
+    rt.block_on(async {
+        a_node.close().await;
+        b_node.close().await;
+    });
+}
+
+#[test]
+fn devices_search_finds_a_paired_devices_file() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (a, a_node, b, b_node) = paired_hosts(&rt, &dirs);
+    let (a_id, b_id) = (a_node.id().to_string(), b_node.id().to_string());
+    let source = add_and_index(&b);
+    apply(
+        &b.ctx,
+        "shares.grant",
+        json!({"peer": a_id, "source": source, "subtree": "docs", "access": "read"}),
+    );
+    let ask = json!({"device": b_id, "text": "invoice"});
+    let off = call(&a.ctx, "devices.search", ask.clone()).unwrap_err();
+    assert!(off.message.contains("the device refused"), "{off:?}");
+
+    apply(&b.ctx, "devices.settings_set", json!({"search": [a_id]}));
+    let found = call(&a.ctx, "devices.search", ask).unwrap();
+    assert_eq!(found["truncated"], false, "{found}");
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{found}");
+    assert_eq!(hits[0]["source"], source);
+    assert_eq!(hits[0]["path"], "docs/invoice-2026.pdf");
+    assert_eq!(hits[0]["name"], "invoice-2026.pdf");
+    assert_eq!(hits[0]["size"], 9);
+    assert_eq!(
+        hits[0]["url"],
+        format!("node://{b_id}/{source}/docs/invoice-2026.pdf")
+    );
+    // By label too; bad text and unknown devices are refused here.
+    let label = b_node.label();
+    let by_label = call(
+        &a.ctx,
+        "devices.search",
+        json!({"device": label, "text": "notes", "max": 5}),
+    )
+    .unwrap();
+    assert_eq!(by_label["hits"][0]["name"], "notes.txt", "{by_label}");
+    let empty = call(
+        &a.ctx,
+        "devices.search",
+        json!({"device": b_id, "text": ""}),
+    );
+    assert_eq!(empty.unwrap_err().code, ApiError::INVALID_PARAMS);
+    let long = "x".repeat(keel_net::MAX_SEARCH_TEXT + 1);
+    let long = call(
+        &a.ctx,
+        "devices.search",
+        json!({"device": b_id, "text": long}),
+    );
+    assert_eq!(long.unwrap_err().code, ApiError::INVALID_PARAMS);
+    let nobody = json!({"device": "a".repeat(52), "text": "x"});
+    assert!(call(&a.ctx, "devices.search", nobody).is_err());
     rt.block_on(async {
         a_node.close().await;
         b_node.close().await;
@@ -1498,7 +1613,7 @@ fn spacedrop_send_inbox_and_answer() {
     let got = call(&b.ctx, "devices.settings", Value::Null).unwrap();
     assert_eq!(
         got,
-        json!({"label": "Den", "inbox": s(&later), "auto_accept": [a_id], "relay": true, "sync": []})
+        json!({"label": "Den", "inbox": s(&later), "auto_accept": [a_id], "relay": true, "sync": [], "search": []})
     );
     assert_eq!(b_node.label(), "Den");
     // Never Keel's own folders; device ids must parse; nothing changes then.

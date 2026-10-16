@@ -810,6 +810,9 @@ pub struct DeviceSettingsInfo {
     /// Device ids library sync (tags, favorites) is on with.
     #[serde(default)]
     pub sync: Vec<String>,
+    /// Device ids this one answers searches from (`devices.search` on them).
+    #[serde(default)]
+    pub search: Vec<String>,
 }
 
 /// What `devices.settings_set` changes (left out: kept).
@@ -832,6 +835,46 @@ pub struct DeviceSettingsParams {
     /// is on, every other one off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<Vec<String>>,
+    /// Device ids this one answers searches from (over the sources granted to each): every
+    /// paired device listed is on, every other one off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<Vec<String>>,
+}
+
+/// `devices.search`: search a paired device's files (it must have search on for this one).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSearchParams {
+    /// The device's id or its label.
+    pub device: String,
+    /// The library's query language (as `search`), at most 1024 bytes.
+    pub text: String,
+    /// Most hits (default 100, at most 500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+}
+
+/// A file a paired device found (`devices.search`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceSearchHit {
+    /// The device's source id.
+    pub source: String,
+    /// '/'-separated, relative to the source's root.
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Unix seconds.
+    pub modified: Option<i64>,
+    /// The file as this device opens it (`node://<device>/<source>/<path>`).
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceSearchResult {
+    pub hits: Vec<DeviceSearchHit>,
+    /// More files matched than were returned.
+    pub truncated: bool,
 }
 
 /// `library.sync`: pull from one device (its id), or from every device sync is on with.
