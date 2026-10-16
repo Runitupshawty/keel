@@ -3,6 +3,7 @@
 //! with the item's details and Quick Actions on the right. Folders show a big folder icon.
 //! The arrow keys move through the items (the tab steps one item per row).
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::pane::{context_menu, drag_and_drop, handle_click, Pane, ViewCx, ViewMode};
 use crate::tab::{Nav, Tab, TabKind};
@@ -77,7 +78,7 @@ pub fn ui(
     let n = tab.visible_cached().len();
     if n == 0 {
         ui.add_space(12.0);
-        ui.vertical_centered(|ui| ui.weak("This folder is empty"));
+        ui.vertical_centered(|ui| ui.weak(tr("view_gallery.empty")));
         crate::view_details::empty_area(ui, tab, out);
         return;
     }
@@ -320,24 +321,31 @@ fn sidebar(ui: &mut egui::Ui, tab: &Tab, e: &Entry, cx: &mut ViewCx, out: &mut V
                     });
                 }
             };
-            row(ui, "Size", &size);
-            row(ui, "Modified", &crate::view_details::date_text(e));
+            row(ui, tr("view_gallery.size"), &size);
+            row(
+                ui,
+                tr("view_gallery.modified"),
+                &crate::view_details::date_text(e),
+            );
             let wherein = e.path.parent().map(|p| p.display()).unwrap_or_default();
-            row(ui, "Where", &wherein);
+            row(ui, tr("view_gallery.where"), &wherein);
             // What the preview found out (video and audio details, lines of text).
             if let Some(panel) = cx.preview.as_deref() {
                 if panel.key.as_ref().is_some_and(|k| k.path == e.path) {
                     match &panel.current {
                         Some(Preview::Video { meta, .. } | Preview::Audio { meta, .. }) => {
-                            row(ui, "Media", meta);
+                            row(ui, tr("view_gallery.media"), meta);
                         }
                         Some(Preview::Pdf { pages, .. }) => {
-                            row(ui, "Pages", &pages.to_string());
+                            row(ui, tr("view_gallery.pages"), &pages.to_string());
                         }
                         Some(Preview::Text {
                             language, lines, ..
                         }) => {
-                            row(ui, "Text", &format!("{language}, {} lines", lines.len()));
+                            let text = (tr("view_gallery.text_lines"))
+                                .replace("{language}", language)
+                                .replace("{n}", &lines.len().to_string());
+                            row(ui, tr("view_gallery.text"), &text);
                         }
                         _ => {}
                     }
@@ -345,7 +353,7 @@ fn sidebar(ui: &mut egui::Ui, tab: &Tab, e: &Entry, cx: &mut ViewCx, out: &mut V
             }
             ui.add_space(8.0);
             ui.separator();
-            ui.strong("Quick Actions");
+            ui.strong(tr("view_gallery.quick_actions"));
             ui.add_space(2.0);
             let width = ui.available_width();
             let mut action = |ui: &mut egui::Ui, text: &str, tip: &str, a: Action| {
@@ -357,36 +365,41 @@ fn sidebar(ui: &mut egui::Ui, tab: &Tab, e: &Entry, cx: &mut ViewCx, out: &mut V
                     out.push(a);
                 }
             };
-            action(ui, "Open", "Open (Enter)", Action::Enter);
+            action(
+                ui,
+                tr("view_gallery.open"),
+                tr("view_gallery.open_tip"),
+                Action::Enter,
+            );
             if e.kind != Kind::Dir {
                 action(
                     ui,
-                    "Open with…",
-                    "Choose the app to open it with (Ctrl+Shift+O)",
+                    tr("menu.open_with"),
+                    tr("view_gallery.open_with_tip"),
                     Action::OpenWith,
                 );
             }
             if e.kind != Kind::Dir && crate::image_convert::supported(&e.path) {
                 action(
                     ui,
-                    "Convert image…",
-                    "Convert to PNG, JPEG or WebP, or resize",
+                    tr("menu.convert_image"),
+                    tr("view_gallery.convert_image_tip"),
                     Action::ConvertImage,
                 );
             }
             if e.kind != Kind::Dir && crate::video_convert::supported(&e.path) {
                 action(
                     ui,
-                    "Convert video or audio…",
-                    "Convert to MP4, M4A, MP3 or FLAC with ffmpeg",
+                    tr("menu.convert_media"),
+                    tr("view_gallery.convert_media_tip"),
                     Action::ConvertVideo,
                 );
             }
             if crate::jobs::is_archive_file(e) {
                 action(
                     ui,
-                    "Extract here",
-                    "Extract next to the archive",
+                    tr("menu.extract_here"),
+                    tr("view_gallery.extract_here_tip"),
                     Action::ExtractHere,
                 );
             }
@@ -394,23 +407,24 @@ fn sidebar(ui: &mut egui::Ui, tab: &Tab, e: &Entry, cx: &mut ViewCx, out: &mut V
             if tab.dir.to_local_path().is_some() {
                 action(
                     ui,
-                    "Compress…",
-                    "Compress the selection to a zip",
+                    tr("view_gallery.compress"),
+                    tr("view_gallery.compress_tip"),
                     Action::CompressToZip,
                 );
             }
             action(
                 ui,
-                "Show in system file manager",
-                "Show it in the system's own file manager",
+                tr("menu.reveal"),
+                tr("view_gallery.reveal_tip"),
                 Action::RevealInSystem,
             );
-            action(ui, "Properties", "Properties", Action::Properties);
+            let properties = tr("view_gallery.properties");
+            action(ui, properties, properties, Action::Properties);
             ui.add_space(8.0);
             let mut always = cx.views.always_open(&tab.dir) == Some(ViewMode::Gallery);
             if ui
-                .checkbox(&mut always, "Always open in Gallery view")
-                .on_hover_text("This folder opens in the Gallery view")
+                .checkbox(&mut always, tr("view_gallery.always_open"))
+                .on_hover_text(tr("view_gallery.always_open_tip"))
                 .changed()
             {
                 cx.views
@@ -529,6 +543,25 @@ mod tests {
             assert!(texts.iter().any(|t| t == action), "{action} in {texts:?}");
         }
         assert!(texts.iter().any(|t| t == "ZIP file"));
+    }
+
+    #[test]
+    fn gallery_quick_actions_in_spanish() {
+        crate::i18n::set("es");
+        let mut tab = tab_of(&[("pack.zip", Kind::File)]);
+        let texts = draw(&mut tab, &mut Default::default());
+        crate::i18n::set("en");
+        for text in [
+            "Acciones rápidas",
+            "Abrir con…",
+            "Extraer aquí",
+            "Comprimir…",
+            "Mostrar en el gestor de archivos del sistema",
+            "Abrir siempre en la vista Galería",
+        ] {
+            assert!(texts.iter().any(|t| t == text), "{text} in {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t == "Quick Actions"));
     }
 
     #[test]

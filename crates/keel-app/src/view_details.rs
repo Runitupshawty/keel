@@ -6,6 +6,7 @@
 //! Group by with sticky group headers.
 
 use crate::a11y::Named;
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::list_view::{self, ListColumn, GROUP_H};
 use crate::pane::{context_menu, drag_and_drop, handle_click, ViewCx};
@@ -206,10 +207,8 @@ pub fn ui(
     // Task 46: network, removable, remote and cloud folders are walked on request only.
     if walk_wanted(tab, lib, walked) && !crate::sizes::walks_on_its_own(&tab.dir) {
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Folder sizes here are only walked on request.").color(muted),
-            );
-            if ui.button("Calculate sizes").clicked() {
+            ui.label(egui::RichText::new(tr("view_details.walk_note")).color(muted));
+            if ui.button(tr("menu.calculate_sizes")).clicked() {
                 out.push(Action::CalculateSizes { fresh: false });
             }
         });
@@ -285,25 +284,26 @@ pub fn ui(
         .header(ROW_H, |mut header| {
             for &c in &cols {
                 let (label, key) = match c {
-                    Col::Name => ("Name", Some(SortKey::Name)),
-                    Col::Second if search => ("Folder", None),
-                    Col::Second if sizes => ("Share", None),
-                    Col::Second if trash => ("Original location", None),
-                    Col::Second => ("Ext", Some(SortKey::Ext)),
-                    Col::Kind => ("Kind", None),
+                    Col::Name => ("view_details.name", Some(SortKey::Name)),
+                    Col::Second if search => ("view_details.folder", None),
+                    Col::Second if sizes => ("view_details.share", None),
+                    Col::Second if trash => ("view_details.original_location", None),
+                    Col::Second => ("view_details.ext", Some(SortKey::Ext)),
+                    Col::Kind => ("view_details.kind", None),
                     // Always biggest first.
-                    Col::Size if sizes => ("Size ⏷", None),
-                    Col::Size => ("Size", Some(SortKey::Size)),
-                    Col::Modified if trash => ("Deleted on", Some(SortKey::Modified)),
-                    Col::Modified if sizes => ("Modified", None),
-                    Col::Modified => ("Modified", Some(SortKey::Modified)),
-                    Col::Created => ("Created", None),
-                    Col::Opened => ("Last opened", None),
-                    Col::Files => ("Files", None),
-                    Col::OfUsed => ("Of used", None),
-                    Col::Copies => ("Copies", None),
-                    Col::Tags => ("Tags", None),
+                    Col::Size if sizes => ("view_details.size_biggest", None),
+                    Col::Size => ("view_details.size", Some(SortKey::Size)),
+                    Col::Modified if trash => ("view_details.deleted_on", Some(SortKey::Modified)),
+                    Col::Modified if sizes => ("view_details.modified", None),
+                    Col::Modified => ("view_details.modified", Some(SortKey::Modified)),
+                    Col::Created => ("view_details.created", None),
+                    Col::Opened => ("view_details.last_opened", None),
+                    Col::Files => ("view_details.files", None),
+                    Col::OfUsed => ("view_details.of_used", None),
+                    Col::Copies => ("view_details.copies", None),
+                    Col::Tags => ("view_details.tags", None),
                 };
+                let label = tr(label);
                 header.col(|ui| {
                     let Some(key) = key.filter(|_| !sizes) else {
                         let r = ui.add(
@@ -311,13 +311,8 @@ pub fn ui(
                                 .sense(Sense::CLICK),
                         );
                         let r = match c {
-                            Col::OfUsed => r.on_hover_text(
-                                "Share of the space used on this drive (the drive's own numbers)",
-                            ),
-                            Col::Copies => r.on_hover_text(
-                                "Copies of the content and the failure domains they span \
-                                 (hashed files)",
-                            ),
+                            Col::OfUsed => r.on_hover_text(tr("view_details.of_used_tip")),
+                            Col::Copies => r.on_hover_text(tr("view_details.copies_tip")),
                             _ => r,
                         };
                         if !sizes {
@@ -410,9 +405,8 @@ pub fn ui(
                                                 "{} {shown}",
                                                 if open { "Collapse" } else { "Expand" }
                                             ));
-                                            let r = r.on_hover_text(
-                                                "Alt+click: every folder inside too",
-                                            );
+                                            let r =
+                                                r.on_hover_text(tr("view_details.alt_click_tip"));
                                             if r.clicked() {
                                                 let alt = ui.input(|i| i.modifiers.alt);
                                                 toggles.push((e.name.clone(), alt));
@@ -490,7 +484,7 @@ pub fn ui(
                                     match tab.node_state(&e.name) {
                                         Some(NodeState::Wanted | NodeState::Loading) => {
                                             ui.label(cell("…", Some(muted)))
-                                                .on_hover_text("Listing this folder");
+                                                .on_hover_text(tr("view_details.listing_tip"));
                                         }
                                         Some(NodeState::Failed(why)) => {
                                             let warn = ui.visuals().warn_fg_color;

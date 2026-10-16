@@ -9,6 +9,7 @@
 //! has Open With… and a full-screen button. Settings → General → "Space opens Quick
 //! Look" off gives Space its old job (select the cursor row); Ctrl+Space always does that.
 
+use crate::i18n::{self, tr};
 use crate::keys::Action;
 use crate::media::{self, MediaType};
 use crate::state::AppState;
@@ -236,44 +237,59 @@ pub fn ui(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<(usize, Action)>)
     window.show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(ui, "Close", "Close (Space or Esc)") {
+                if button(ui, tr("quicklook.close"), tr("quicklook.close_tip")) {
                     close = true;
                 }
                 let (icon, tip) = if full {
-                    ("Exit Full Screen", "Back to a floating window")
+                    (tr("quicklook.exit_full"), tr("quicklook.exit_full_tip"))
                 } else {
-                    ("Full Screen", "Fill the screen")
+                    (tr("quicklook.full"), tr("quicklook.full_tip"))
                 };
                 if button(ui, icon, tip) {
                     full_toggle = true;
                 }
-                if shown.is_some() && button(ui, "Open With…", "Open with another app") {
+                if shown.is_some()
+                    && button(ui, tr("quicklook.open_with"), tr("quicklook.open_with_tip"))
+                {
                     out.push((p, Action::OpenWith));
                 }
                 if video {
                     let playing = ql.player.as_ref().is_some_and(|(_, v)| v.transport.playing);
-                    let label = if playing { "Pause" } else { "▶ Play" };
-                    if button(ui, label, "Play or pause the video") {
+                    let label = tr(if playing {
+                        "media_viewer.pause"
+                    } else {
+                        "media_viewer.play"
+                    });
+                    if button(ui, label, tr("quicklook.play_tip")) {
                         play = true;
                     }
                 }
                 if !sel.is_empty() {
-                    if ql.item.is_some() && button(ui, "Index Sheet", "All selected items") {
+                    if ql.item.is_some()
+                        && button(
+                            ui,
+                            tr("quicklook.index_sheet"),
+                            tr("quicklook.index_sheet_tip"),
+                        )
+                    {
                         ql.item = None;
                     }
-                    if button(ui, "⏵", "Next selected item (Right)") {
+                    if button(ui, "⏵", tr("quicklook.next_tip")) {
                         ql.item = step(ql.item, sel.len(), 1);
                     }
-                    if button(ui, "⏴", "Previous selected item (Left)") {
+                    if button(ui, "⏴", tr("quicklook.prev_tip")) {
                         ql.item = step(ql.item, sel.len(), -1);
                     }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let title = match (&shown, ql.item) {
-                        (Some(e), Some(i)) => format!("{}  ({} of {})", e.name, i + 1, sel.len()),
+                        (Some(e), Some(i)) => (tr("quicklook.position"))
+                            .replace("{name}", &e.name)
+                            .replace("{n}", &(i + 1).to_string())
+                            .replace("{total}", &sel.len().to_string()),
                         (Some(e), None) => e.name.clone(),
-                        (None, _) if !sel.is_empty() => format!("{} items", sel.len()),
-                        (None, _) => "Nothing selected".to_owned(),
+                        (None, _) if !sel.is_empty() => i18n::items(sel.len()),
+                        (None, _) => tr("quicklook.nothing_selected").to_owned(),
                     };
                     ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
                 });
@@ -285,7 +301,7 @@ pub fn ui(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<(usize, Action)>)
             ui.set_min_size(body.size());
             let Some(e) = &shown else {
                 if sel.is_empty() {
-                    ui.centered_and_justified(|ui| ui.weak("Nothing selected"));
+                    ui.centered_and_justified(|ui| ui.weak(tr("quicklook.nothing_selected")));
                 } else if let Some(i) = sheet(ui, &sel, thumbs, library) {
                     ql.item = Some(i);
                 }
@@ -308,7 +324,9 @@ pub fn ui(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<(usize, Action)>)
                         ui.painter().text(
                             picture.center(),
                             Align2::CENTER_CENTER,
-                            player.download_text().unwrap_or_else(|| "Starting…".into()),
+                            player
+                                .download_text()
+                                .unwrap_or_else(|| tr("quicklook.starting").into()),
                             egui::TextStyle::Body.resolve(ui.style()),
                             muted,
                         );
@@ -321,7 +339,7 @@ pub fn ui(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<(usize, Action)>)
                     play = true;
                 }
                 let line = match &player.error {
-                    Some(e) => format!("Playback failed: {e}"),
+                    Some(e) => tr("quicklook.playback_failed").replace("{error}", e),
                     None => format!("{} / {}", clock_text(pos), clock_text(dur)),
                 };
                 ui.painter().text(
