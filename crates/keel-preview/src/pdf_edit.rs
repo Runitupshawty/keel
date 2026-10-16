@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-fn pdfium() -> Result<&'static Pdfium, String> {
+pub(crate) fn pdfium() -> Result<&'static Pdfium, String> {
     PDFIUM
         .get()
         .and_then(Option::as_ref)
@@ -76,7 +76,7 @@ pub fn part_stem(stem: &str) -> String {
 }
 
 /// Saves `doc` as `out`, never replacing a file there.
-fn save(doc: &PdfDocument, out: &Path) -> Result<(), String> {
+pub(crate) fn save(doc: &PdfDocument, out: &Path) -> Result<(), String> {
     write_new(out, |file| {
         doc.save_to_writer(file).map_err(|error| error.to_string())
     })

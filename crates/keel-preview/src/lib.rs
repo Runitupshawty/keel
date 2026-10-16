@@ -13,6 +13,7 @@ mod image;
 mod odf;
 mod office;
 mod pdf;
+mod pdf_create; // `keel pdf from-images`
 mod pdf_edit; // `keel pdf`: merge, split, rotate and remove pages
 mod pptx;
 #[cfg(feature = "probes")]
@@ -24,6 +25,7 @@ mod xls; // the bound calamine needs before it opens an .xls
 
 pub use extract::{extract_text, extracts, text_extractor, Extracted, TextError, TEXT_EXTENSIONS};
 pub use pdf::{isolate_pdf_text, pdf_text_child};
+pub use pdf_create::images_to_pdf;
 pub use pdf_edit::{
     merge_pdfs, merge_pdfs_cancellable, parse_ranges, part_stem, pdf_to_images, remove_pages,
     remove_pages_cancellable, rotate_pdf, rotate_pdf_cancellable, split_pdf, split_pdf_cancellable,
