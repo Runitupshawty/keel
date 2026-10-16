@@ -53,7 +53,8 @@ pub fn rows(
                     .iter()
                     .map(|(label, path)| (label.clone(), remote_path(h.protocol, &h.id, path)))
                     .collect(),
-                warning: (h.protocol == RemoteProtocol::Ftp).then_some(keel_vfs::FTP_CLEAR_TEXT),
+                warning: (h.protocol == RemoteProtocol::Ftp)
+                    .then_some(crate::i18n::tr("remotes.ftp_clear_text")),
                 ssh: h.protocol == RemoteProtocol::Sftp,
             }
         })

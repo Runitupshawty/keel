@@ -8,6 +8,7 @@
 //! library. Files, folders, drives and several items at once (a summary) all have one.
 
 use crate::a11y::Named;
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::library::LibCmd;
 use crate::state::{AppState, Msg};
@@ -75,15 +76,15 @@ pub enum Section {
 
 impl Section {
     pub fn title(self) -> &'static str {
-        match self {
-            Section::General => "General",
-            Section::MoreInfo => "More Info",
-            Section::NameExt => "Name & Extension",
-            Section::Comments => "Comments",
-            Section::OpenWith => "Open with",
-            Section::Preview => "Preview",
-            Section::Sharing => "Sharing & Permissions",
-        }
+        tr(match self {
+            Section::General => "properties.general",
+            Section::MoreInfo => "properties.more_info",
+            Section::NameExt => "properties.name_ext",
+            Section::Comments => "properties.comments",
+            Section::OpenWith => "properties.open_with",
+            Section::Preview => "properties.preview",
+            Section::Sharing => "properties.sharing",
+        })
     }
 
     /// Open when the window opens (as in Finder).
@@ -120,37 +121,44 @@ pub fn sections(p: &Props, n: usize) -> Vec<Section> {
     out
 }
 
-/// General's rows (`n` items): what it is, how big, where and when.
+/// General's rows (`n` items): what it is, how big, where and when, labelled in the
+/// interface language. Kind, dates and Contains come from the worker and stay English.
 pub fn general_rows(p: &Props, n: usize) -> Vec<(&'static str, String)> {
-    let mut rows = vec![("Kind", p.kind.clone())];
-    let more = if p.partial { "at least " } else { "" };
+    let mut rows = vec![(tr("properties.kind"), p.kind.clone())];
+    let more = |value: String| match p.partial {
+        true => tr("properties.at_least").replace("{value}", &value),
+        false => value,
+    };
     match p.drive {
         Some(space) => {
-            rows.push(("Capacity", size_text_of(space.total)));
-            rows.push(("Available", size_text_of(space.free)));
-            rows.push(("Used", size_text_of(space.total.saturating_sub(space.free))));
+            rows.push((tr("properties.capacity"), size_text_of(space.total)));
+            rows.push((tr("properties.available"), size_text_of(space.free)));
+            let used = size_text_of(space.total.saturating_sub(space.free));
+            rows.push((tr("properties.used"), used));
         }
-        None => rows.push((
-            "Size",
-            format!("{more}{} ({} bytes)", size_text_of(p.bytes), p.bytes),
-        )),
+        None => {
+            let size = (tr("properties.size_value").replace("{size}", &size_text_of(p.bytes)))
+                .replace("{bytes}", &p.bytes.to_string());
+            rows.push((tr("properties.size"), more(size)));
+        }
     }
     if p.drive.is_none() && (p.folders > 0 || p.kind == "Folder" || n > 1) {
-        rows.push((
-            "Contains",
-            format!("{more}{}", contains(p.files, p.folders)),
-        ));
+        let c = more(contains(p.files, p.folders));
+        rows.push((tr("properties.contains"), c));
     }
-    rows.push(("Where", p.location.clone()));
+    rows.push((tr("properties.where"), p.location.clone()));
     if n == 1 {
-        rows.push(("Created", date(p.created)));
-        rows.push(("Modified", date(p.modified)));
-        let attrs: Vec<&str> = [(p.hidden, "hidden"), (p.link, "link")]
-            .into_iter()
-            .filter_map(|(on, name)| on.then_some(name))
-            .collect();
+        rows.push((tr("properties.created"), date(p.created)));
+        rows.push((tr("properties.modified"), date(p.modified)));
+        let attrs: Vec<&str> = [
+            (p.hidden, tr("properties.hidden")),
+            (p.link, tr("properties.link")),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
         if !attrs.is_empty() {
-            rows.push(("Attributes", attrs.join(", ")));
+            rows.push((tr("properties.attributes"), attrs.join(", ")));
         }
     }
     rows
@@ -403,10 +411,10 @@ impl InfoWindow {
             Some(Ok(p)) => p.name.clone(),
             _ => match self.paths.as_slice() {
                 [one] => one.name().to_owned(),
-                many => format!("{} items", many.len()),
+                many => crate::i18n::items(many.len()),
             },
         };
-        format!("{name} Info")
+        tr("properties.window_title").replace("{name}", &name)
     }
 
     /// The full name the Name field stands for.
@@ -546,7 +554,9 @@ impl AppState {
             ..Default::default()
         };
         if let Err(e) = keel_vfs::fsattr::set_attributes(&path, &set) {
-            return self.toasts.error(format!("Locked: {e:#}"));
+            let error = format!("{e:#}");
+            let text = tr("properties.locked_failed").replace("{error}", &error);
+            return self.toasts.error(text);
         }
         for w in &mut self.info.windows {
             if w.paths
@@ -596,13 +606,13 @@ pub fn windows(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
 
 fn body(ui: &mut egui::Ui, s: &mut AppState, w: &mut InfoWindow, out: &mut Vec<Action>) {
     if w.follow {
-        ui.weak("Follows the selection");
+        ui.weak(tr("properties.follows"));
     }
     let p = match &w.info {
         None => {
             ui.horizontal(|ui| {
                 crate::anim::spinner(ui);
-                ui.label("Reading…");
+                ui.label(tr("properties.reading"));
             });
             return;
         }
@@ -616,7 +626,7 @@ fn body(ui: &mut egui::Ui, s: &mut AppState, w: &mut InfoWindow, out: &mut Vec<A
     header(ui, s, &p, n);
     for section in sections(&p, n) {
         CollapsingHeader::new(section.title())
-            .id_salt((w.id, section.title()))
+            .id_salt((w.id, section as u8))
             .default_open(section.open_at_first())
             .show(ui, |ui| match section {
                 Section::General => general(ui, s, w, &p, out),
@@ -648,13 +658,15 @@ fn header(ui: &mut egui::Ui, s: &mut AppState, p: &Props, n: usize) {
         ui.vertical(|ui| {
             ui.add(egui::Label::new(RichText::new(&p.name).strong()).truncate());
             let size = match p.drive {
-                Some(d) => format!("{} available", size_text_of(d.free)),
-                None if p.partial => format!("at least {}", size_text_of(p.bytes)),
+                Some(d) => tr("properties.size_available").replace("{size}", &size_text_of(d.free)),
+                None if p.partial => {
+                    tr("properties.at_least").replace("{value}", &size_text_of(p.bytes))
+                }
                 None => size_text_of(p.bytes),
             };
             ui.weak(size);
             if n == 1 {
-                ui.weak(format!("Modified: {}", date(p.modified)));
+                ui.weak(tr("properties.modified_at").replace("{date}", &date(p.modified)));
             }
         });
     });
@@ -709,10 +721,10 @@ fn general(ui: &mut egui::Ui, s: &AppState, w: &InfoWindow, p: &Props, out: &mut
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.weak("Tags");
+            ui.weak(tr("properties.tags"));
             crate::tag_dots::show(ui, &dots);
             ui.label(if names.is_empty() {
-                "none".to_owned()
+                tr("properties.tags_none").to_owned()
             } else {
                 names.join(", ")
             });
@@ -736,7 +748,7 @@ fn general(ui: &mut egui::Ui, s: &AppState, w: &InfoWindow, p: &Props, out: &mut
             paths: Some(w.paths.clone()),
         }));
     }
-    if l.is_open() && ui.small_button("Tags…").clicked() {
+    if l.is_open() && ui.small_button(tr("properties.tags_more")).clicked() {
         out.push(Action::Library(LibCmd::TagPickerFor(w.paths.clone())));
     }
     // Locked: read-only for one local item.
@@ -744,7 +756,7 @@ fn general(ui: &mut egui::Ui, s: &AppState, w: &InfoWindow, p: &Props, out: &mut
     if let ([_], Some(local)) = (w.paths.as_slice(), local) {
         if p.drive.is_none() {
             let mut locked = p.read_only;
-            let r = ui.checkbox(&mut locked, "Locked (read-only)");
+            let r = ui.checkbox(&mut locked, tr("properties.locked"));
             if r.changed() {
                 out.push(Action::SetLocked(local, locked));
             }
@@ -760,11 +772,11 @@ fn more_info(ui: &mut egui::Ui, p: &Props) {
         .collect();
     if let Some(e) = &p.entry {
         if !e.ext.is_empty() && e.kind != Kind::Dir {
-            rows.push(("Extension", format!(".{}", e.ext)));
+            rows.push((tr("properties.extension"), format!(".{}", e.ext)));
         }
     }
     if rows.is_empty() {
-        ui.weak("No more information");
+        ui.weak(tr("properties.no_more_info"));
     } else {
         egui::Grid::new(("more", p.name.as_str()))
             .num_columns(2)
@@ -791,13 +803,16 @@ fn name_ext(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Acti
     let r = ui.add(
         egui::TextEdit::singleline(&mut w.name)
             .desired_width(f32::INFINITY)
-            .hint_text("Name"),
+            .hint_text(tr("properties.name")),
     );
-    let r = r.named("Name");
+    let r = r.named(tr("properties.name"));
     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     if !folder && !ext.is_empty() {
         let mut hide = w.hide_ext;
-        if ui.checkbox(&mut hide, "Hide extension").changed() {
+        if ui
+            .checkbox(&mut hide, tr("properties.hide_extension"))
+            .changed()
+        {
             // The field keeps what was typed, with or without the extension.
             let typed = w.full_name(ext);
             w.hide_ext = hide;
@@ -809,7 +824,7 @@ fn name_ext(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Acti
     }
     let to = w.full_name(ext);
     let changed = !to.is_empty() && to != p.name;
-    let rename = ui.add_enabled(changed, egui::Button::new("Rename"));
+    let rename = ui.add_enabled(changed, egui::Button::new(tr("properties.rename")));
     if changed && (rename.clicked() || enter) {
         out.push(Action::RenameTo {
             from: path.clone(),
@@ -829,11 +844,11 @@ fn comments(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Acti
                 egui::TextEdit::multiline(&mut w.comment)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Add a comment"),
+                    .hint_text(tr("properties.add_comment")),
             );
-            let r = r.named("Comments");
+            let r = r.named(tr("properties.comments"));
             let changed = w.comment != w.saved_comment;
-            let save = ui.add_enabled(changed, egui::Button::new("Save comment"));
+            let save = ui.add_enabled(changed, egui::Button::new(tr("properties.save_comment")));
             if changed && (save.clicked() || r.lost_focus()) {
                 if let Some(path) = w.paths.first() {
                     out.push(Action::Library(LibCmd::SetComment {
@@ -849,7 +864,13 @@ fn comments(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Acti
             let off = egui::TextEdit::multiline(&mut empty)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY);
-            ui.add_enabled(false, off).named("Comments");
+            ui.add_enabled(false, off).named(tr("properties.comments"));
+            // The worker's two known reasons translate here; a library error stays as is.
+            let why = match why.as_str() {
+                COMMENTS_OFF => tr("properties.comments_off"),
+                COMMENTS_OUTSIDE => tr("properties.comments_outside"),
+                other => other,
+            };
             ui.add(egui::Label::new(RichText::new(why).small().weak()).wrap());
         }
         None => {}
@@ -863,7 +884,7 @@ fn open_with(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Act
     if p.apps.is_empty() {
         // Windows: Explorer's own chooser below.
         if !cfg!(windows) {
-            ui.weak("No applications found for this file");
+            ui.weak(tr("properties.no_apps"));
         }
     } else {
         w.app = w.app.min(p.apps.len() - 1);
@@ -879,7 +900,7 @@ fn open_with(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Act
     ui.horizontal_wrapped(|ui| {
         let app = p.apps.get(w.app).map(|(_, app)| app.clone());
         if let Some(app) = app {
-            if ui.button("Open").clicked() {
+            if ui.button(tr("properties.open")).clicked() {
                 out.push(Action::OpenWithApp {
                     paths: vec![local.clone()],
                     app: app.clone(),
@@ -888,11 +909,8 @@ fn open_with(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Act
             }
             let ext = p.entry.as_ref().map(|e| e.ext.as_str()).unwrap_or_default();
             if !ext.is_empty() {
-                let all = ui.button(format!("Use for all .{ext} files"));
-                if all
-                    .tip("Keel opens these files with this application")
-                    .clicked()
-                {
+                let all = ui.button(tr("properties.use_for_all").replace("{ext}", ext));
+                if all.tip(tr("properties.use_for_all_tip")).clicked() {
                     out.push(Action::OpenWithApp {
                         paths: vec![local.clone()],
                         app,
@@ -902,10 +920,10 @@ fn open_with(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Act
             }
         }
         #[cfg(windows)]
-        if ui.button("Choose app…").clicked() {
+        if ui.button(tr("properties.choose_app")).clicked() {
             out.push(Action::OpenWithSystem(local.clone()));
         }
-        if ui.button("Other…").clicked() {
+        if ui.button(tr("properties.other")).clicked() {
             out.push(Action::OpenWithBrowse {
                 paths: vec![local.clone()],
                 remember: false,
@@ -916,7 +934,7 @@ fn open_with(ui: &mut egui::Ui, w: &mut InfoWindow, p: &Props, out: &mut Vec<Act
 
 fn preview(ui: &mut egui::Ui, s: &mut AppState, p: &Props) {
     let Some(e) = &p.entry else {
-        ui.weak("No preview");
+        ui.weak(tr("properties.no_preview"));
         return;
     };
     let side = ui.available_width().clamp(64.0, 240.0);
@@ -939,20 +957,20 @@ fn sharing(ui: &mut egui::Ui, p: &Props, out: &mut Vec<Action>) {
     let s = match sharing {
         Ok(s) => s,
         Err(e) => {
-            ui.weak(format!("Not readable: {e}"));
+            ui.weak(tr("properties.not_readable").replace("{error}", e));
             return;
         }
     };
     if let Some(owner) = &s.owner {
         ui.horizontal(|ui| {
-            ui.weak("Owner");
+            ui.weak(tr("properties.owner"));
             ui.label(owner);
         });
     }
     if let Some(mode) = s.mode {
         let dir = p.entry.as_ref().is_some_and(|e| e.kind == Kind::Dir);
         ui.horizontal(|ui| {
-            ui.weak("Mode");
+            ui.weak(tr("properties.mode"));
             ui.monospace(format!(
                 "{} ({mode:o})",
                 keel_vfs::sharing::mode_text(mode, dir)
@@ -964,17 +982,17 @@ fn sharing(ui: &mut egui::Ui, p: &Props, out: &mut Vec<Action>) {
         .striped(true)
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
-            ui.strong("Name");
-            ui.strong("Privilege");
+            ui.strong(tr("properties.name"));
+            ui.strong(tr("properties.privilege"));
             ui.end_row();
             for a in &s.entries {
                 ui.label(a.who.as_str());
                 let mut text = match a.deny {
-                    true => format!("Deny: {}", a.access),
+                    true => tr("properties.deny").replace("{access}", &a.access),
                     false => a.access.clone(),
                 };
                 if a.inherited {
-                    text.push_str(" (inherited)");
+                    text = tr("properties.inherited").replace("{access}", &text);
                 }
                 ui.label(text);
                 ui.end_row();
@@ -982,7 +1000,7 @@ fn sharing(ui: &mut egui::Ui, p: &Props, out: &mut Vec<Action>) {
         });
     #[cfg(windows)]
     if let Some(local) = p.entry.as_ref().and_then(|e| e.path.to_local_path()) {
-        if ui.button("Windows Security…").clicked() {
+        if ui.button(tr("properties.windows_security")).clicked() {
             out.push(Action::ShellProperties(local));
         }
     }
@@ -1112,6 +1130,35 @@ mod tests {
         assert!(row(&rows, "Capacity").is_some() && row(&rows, "Size").is_none());
         assert!(gather(&router, &[VPath::local(dir.join("missing"))]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_info_draws_in_spanish() {
+        crate::i18n::set("es");
+        let titles: Vec<_> = [Section::Comments, Section::NameExt, Section::Sharing]
+            .map(Section::title)
+            .into();
+        let title = InfoWindow::new(1, vec![VPath::local("/a"), VPath::local("/b")], false).title();
+        let rows = general_rows(&Props::default(), 2);
+        let ctx = egui::Context::default();
+        let p = Props {
+            comment: Some(Err(COMMENTS_OFF.into())),
+            ..Props::default()
+        };
+        let mut out = Vec::new();
+        let mut win = InfoWindow::new(2, vec![VPath::local("/a")], false);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| comments(ui, &mut win, &p, &mut out));
+        });
+        crate::i18n::set("en");
+        assert_eq!(
+            titles,
+            ["Comentarios", "Nombre y extensión", "Compartir y permisos"]
+        );
+        assert_eq!(title, "Información de 2 elementos");
+        assert_eq!(rows[0].0, "Tipo");
+        assert!(rows.iter().any(|r| r.0 == "Ubicación"));
+        assert_eq!(Section::Comments.title(), "Comments", "English again");
     }
 
     #[test]

@@ -303,7 +303,7 @@ impl Remotes {
                         h.port
                     ));
                     if h.protocol == RemoteProtocol::Ftp {
-                        r.on_hover_text(keel_vfs::FTP_CLEAR_TEXT);
+                        r.on_hover_text(tr("remotes.ftp_clear_text"));
                     }
                     ui.weak(auth_name(h));
                     ui.horizontal(|ui| {
@@ -695,7 +695,7 @@ impl Editor {
                             RemoteProtocol::Ftp => {
                                 ui.colored_label(
                                     ui.visuals().warn_fg_color,
-                                    keel_vfs::FTP_CLEAR_TEXT,
+                                    tr("remotes.ftp_clear_text"),
                                 );
                             }
                             RemoteProtocol::Ftps => {
@@ -1480,8 +1480,12 @@ mod tests {
         assert_eq!(ssh_command(&ftp), None, "no ssh for FTP");
         assert_eq!(home_of(&ftp), VPath::parse("ftp://cam/").unwrap());
         assert!(is_network(&home_of(&ftp)));
-        let rows = crate::sidebar_remotes::rows(&[ftp, ftps], &HashMap::new());
+        let rows = crate::sidebar_remotes::rows(&[ftp.clone(), ftps], &HashMap::new());
         assert_eq!(rows[0].warning, Some(keel_vfs::FTP_CLEAR_TEXT));
+        crate::i18n::set("es");
+        let es = crate::sidebar_remotes::rows(&[ftp], &HashMap::new());
+        crate::i18n::set("en");
+        assert!(es[0].warning.is_some_and(|w| w.starts_with("FTP envía")));
         assert_eq!(rows[1].warning, None, "FTPS is encrypted");
         assert!(!rows[0].ssh && !rows[1].ssh);
         assert_eq!(rows[1].home.scheme, "ftp");
