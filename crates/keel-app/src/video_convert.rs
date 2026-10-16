@@ -4,13 +4,14 @@
 use crate::keys::Action;
 use anyhow::{Context, Result};
 use keel_vfs::{Progress, VPath};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,20 +136,37 @@ fn command(tool: &Path) -> Command {
     cmd
 }
 
-/// Whether this ffmpeg lists the encoder `name`; `-encoders` runs once per process.
+/// `ffmpeg -encoders` output per ffmpeg path, kept only for successful probes.
+static ENCODERS: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// What the cache says about `name` for this ffmpeg; None until it was probed successfully.
+fn known_encoder(ffmpeg: &Path, name: &str) -> Option<bool> {
+    let cache = ENCODERS.lock().unwrap_or_else(|e| e.into_inner());
+    let list = cache.get(ffmpeg)?;
+    Some(list.split_whitespace().any(|word| word == name))
+}
+
+/// Whether this ffmpeg lists the encoder `name`. Runs `-encoders` with keel-core's tool
+/// timeout; only a successful listing is cached, so a failed probe is retried next time.
 fn has_encoder(ffmpeg: &Path, name: &str) -> bool {
-    static ENCODERS: OnceLock<String> = OnceLock::new();
+    if let Some(known) = known_encoder(ffmpeg, name) {
+        return known;
+    }
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-encoders"]);
+    let Ok((status, stdout, _)) = keel_core::run_tool(cmd) else {
+        return false;
+    };
+    let list = String::from_utf8_lossy(&stdout).into_owned();
+    if !status.success() || list.trim().is_empty() {
+        return false;
+    }
+    let found = list.split_whitespace().any(|word| word == name);
     ENCODERS
-        .get_or_init(|| {
-            command(ffmpeg)
-                .args(["-hide_banner", "-encoders"])
-                .stderr(Stdio::null())
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default()
-        })
-        .split_whitespace()
-        .any(|word| word == name)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ffmpeg.to_path_buf(), list);
+    found
 }
 
 /// Whether `format` can be made with this ffmpeg (MP3 needs libmp3lame, often left out).
@@ -170,7 +188,8 @@ pub struct ConvertDialog {
     src: Vec<PathBuf>,
     format: Format,
     max_height: Option<u32>,
-    /// Checked once when the dialog opens; true when ffmpeg is missing (run() reports that).
+    /// From the encoder cache when the dialog opens; true when ffmpeg is missing or not yet
+    /// probed (run() reports a missing encoder).
     mp3: bool,
 }
 
@@ -180,9 +199,21 @@ impl ConvertDialog {
             src,
             format: Format::Mp4,
             max_height: None,
-            mp3: keel_core::find_tool("ffmpeg").is_none_or(|f| can_make(&f, Format::Mp3)),
+            mp3: mp3_known_or_unknown(),
         }
     }
+}
+
+/// False only when the cache says this ffmpeg has no libmp3lame; never probes on the UI
+/// thread, but warms the cache in the background so the next dialog knows.
+fn mp3_known_or_unknown() -> bool {
+    let Some(ffmpeg) = keel_core::find_tool("ffmpeg") else {
+        return true;
+    };
+    known_encoder(&ffmpeg, "libmp3lame").unwrap_or_else(|| {
+        std::thread::spawn(move || has_encoder(&ffmpeg, "libmp3lame"));
+        true
+    })
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option<Action> {
@@ -369,11 +400,13 @@ fn convert(
         }
     }
     let status = child.wait().context("ffmpeg did not finish")?;
-    let errors = errors.join().unwrap_or_default();
+    // After a kill a grandchild (a .cmd shim's ffmpeg) may still hold stderr open: drop
+    // the reader instead of joining it.
     anyhow::ensure!(
         !stopped && !cancel.load(Ordering::Relaxed),
         "operation cancelled"
     );
+    let errors = errors.join().unwrap_or_default();
     if !status.success() {
         let last = errors.lines().rev().find(|l| !l.trim().is_empty());
         anyhow::bail!(
@@ -387,6 +420,58 @@ fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encoder_probe_failure_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_encoder(&dir.path().join("missing"), "libmp3lame"));
+        let good = script(dir.path(), "good", "echo ' A..... libmp3lame  MP3'");
+        assert!(has_encoder(&good, "libmp3lame"));
+        let empty = script(dir.path(), "empty", "true");
+        assert!(!has_encoder(&empty, "libmp3lame"));
+        assert!(has_encoder(&good, "libmp3lame"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_encoder_is_none_until_probed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = script(dir.path(), "ffmpeg", "echo ' A..... libmp3lame  MP3'");
+        assert_eq!(known_encoder(&ffmpeg, "libmp3lame"), None);
+        assert!(has_encoder(&ffmpeg, "libmp3lame"));
+        assert_eq!(known_encoder(&ffmpeg, "libmp3lame"), Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_does_not_wait_for_a_grandchild_holding_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = script(dir.path(), "ffmpeg", "sleep 30 &\nexec sleep 30");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let start = std::time::Instant::now();
+        let err = convert(&ffmpeg, &[], &cancel, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     fn test_clip(dir: &Path) -> Option<PathBuf> {
         sized_clip(dir, "160x120")
