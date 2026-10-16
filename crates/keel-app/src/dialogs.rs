@@ -84,10 +84,12 @@ pub enum Dialog {
         focus: bool,
     },
     /// A file list tab's extra column `index`'s new name; `columns`: the list's columns.
+    /// `add`: a new column (`index == columns.len()`), not a rename.
     ColumnName {
         index: usize,
         columns: Vec<String>,
         text: String,
+        add: bool,
         focus: bool,
     },
     ConvertImage(crate::image_convert::ConvertDialog),
@@ -290,10 +292,15 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
                 index,
                 columns,
                 text,
+                add,
                 focus,
             } => {
                 let old = columns.get(*index).map_or("", String::as_str);
-                ui.label(crate::i18n::tr("dialogs.rename_column_named").replace("{name}", old));
+                ui.label(if *add {
+                    crate::i18n::tr("dialogs.add_column").to_owned()
+                } else {
+                    crate::i18n::tr("dialogs.rename_column_named").replace("{name}", old)
+                });
                 let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
                 let r = crate::a11y::Named::named(r, crate::i18n::tr("dialogs.column_name"));
                 if std::mem::take(focus) {
@@ -308,12 +315,20 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let ok = error.is_none();
-                    let verb = egui::Button::new(crate::i18n::tr("menu.rename"));
+                    let label = if *add {
+                        "menu.add_column_ok"
+                    } else {
+                        "menu.rename"
+                    };
+                    let verb = egui::Button::new(crate::i18n::tr(label));
                     if (ui.add_enabled(ok, verb).clicked() || enter) && ok {
-                        let cmd = crate::filelist_ui::FileListCmd::SetColumnName(
-                            *index,
-                            text.trim().to_owned(),
-                        );
+                        use crate::filelist_ui::FileListCmd;
+                        let name = text.trim().to_owned();
+                        let cmd = if *add {
+                            FileListCmd::NewColumn(name)
+                        } else {
+                            FileListCmd::SetColumnName(*index, name)
+                        };
                         out = Some(Action::FileList(cmd));
                     }
                     cancel |= ui.button(crate::i18n::tr("dialogs.cancel")).clicked();

@@ -930,6 +930,8 @@ pub fn context_menu(
                 }
             });
         }
+        let add_column = Action::FileList(crate::filelist_ui::FileListCmd::AddColumn);
+        item(ui, tr("menu.add_column"), "", add_column);
         let save = Action::FileList(crate::filelist_ui::FileListCmd::Save);
         item(ui, tr("menu.save_list"), "", save);
     }
