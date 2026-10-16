@@ -4276,6 +4276,10 @@ fn walkthrough_opens_sync_folders_from_the_palette() {
     ));
     click_last(&mut h, "Preview");
     assert!(shows(&mut h, 10, "copy  fresh.txt"), "the preview lists it");
+    // The dialog re-centres a frame after the totals line wraps; click where it settles.
+    for _ in 0..3 {
+        h.step();
+    }
     click_last(&mut h, "Close");
     assert!(s(&h).dialog.is_none());
     assert!(!b.join("fresh.txt").exists(), "nothing synced");

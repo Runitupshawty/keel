@@ -6,7 +6,7 @@ sync between them, would do, and writes nothing. `run` carries out a copy (new a
 changed files go across, nothing is deleted) or, with `--mirror`, a mirror whose deletes
 go to the Trash (see [Running](#running)), or, with `--two-way`, a two-way sync that never
 deletes (see [Running two-way](#running-two-way)), or, with `--archive`, a copy that then
-moves the copied SRC files to the Trash (see [Archive](#archive), command line only);
+moves the copied SRC files to the Trash (see [Archive](#archive); the window has it too);
 on-demand cache is not done.
 
 ```sh
@@ -213,21 +213,23 @@ for each SRC file that will go (after all the copy lines), and the summary ends 
 - Folders stay in SRC, even when they end up empty.
 - The run prints `to Trash <path>` for each file moved and a `moved N source files to the
   Trash` line before the totals; `--json` adds `archived`. `--archive` with `--mirror` or
-  `--two-way` is a usage error. Archive runs from the command line only, not from the
-  window. The library call is `folder_sync::apply_archive`; `apply` and `apply_with`
+  `--two-way` is a usage error. The window's **Sync folders…** has it as the Archive
+  mode (see [In the window](#in-the-window)). The library call is `folder_sync::apply_archive`; `apply` and `apply_with`
   refuse an archive preview.
 
 ## In the window
 
 With two panes open, each on a local folder, run **Sync folders…** from the command
 palette (it has no default key). SRC is the active pane's folder and DST the other
-pane's; **Swap** turns them round. Pick Copy, Mirror or Two-way, optionally type names to
+pane's; **Swap** turns them round. Pick Copy, Mirror, Two-way or Archive, optionally type names to
 exclude (separated by spaces or commas, as `--exclude` takes them), and press
 **Preview**. The preview runs in the background (with a Cancel button) and shows the
 totals and up to 1,000 steps. **Sync** runs exactly that preview as a job you can cancel
 from the jobs list; changing the mode, the folders or the excludes clears the preview
-first. A mirror asks "Move N items to the Trash?" before it runs. When the job ends, a
-toast gives the counts and, if any step failed, the first error.
+first. A mirror asks "Move N items to the Trash?" before it runs, and an archive asks
+"Move N source files to the Trash after they are copied?" (the rules of
+[Archive](#archive) apply). When the job ends, a toast gives the counts (with the source
+files moved to the Trash, for an archive) and, if any step failed, the first error.
 
 ## Exit codes
 
