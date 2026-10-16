@@ -24,7 +24,10 @@ everything Everything supports keeps working there.
 > 250,000 matches: index the folder for those. The library
 > search evaluates the full language too when a query uses an operator (`|`, `!`, `< >`) or a
 > function its own syntax does not have (`dupe:`, `startwith:`, `dc:`, ...), over each source's
-> names, paths, sizes and dates; `in:` and `source:` still name a library source. Other library
+> names, paths, sizes and dates; `in:` and `source:` still name a library source, and the library's
+> own filters (`tag:`, `camera:`, `taken:`, `has:gps`, `w:`, `h:`, `duration:`, `modified:`,
+> `content:`) narrow the records first but cannot sit inside `|`, `!` or `< >`. A word with an
+> unknown `key:` (`Re: invoice`, `http://a`) stays a plain library word. Other library
 > queries keep the syntax described in [Library](library.md). The other backends (the NTFS index,
 > folder indexes, Spotlight, locate, ETP) do not use it yet; they move over in a following change.
 
