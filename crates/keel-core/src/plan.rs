@@ -468,7 +468,7 @@ fn preview(lib: &Shared, op: Op) -> Result<Plan> {
             let same = if cfg!(windows) {
                 to.path.to_lowercase() == path.path.to_lowercase()
             } else {
-                to == *path
+                to == *path || same_local_entry(path, &to)
             };
             anyhow::ensure!(same || !exists(lib, &to), "{} already exists", to.display());
             changes.push(Change {
@@ -671,6 +671,23 @@ fn local_only(p: &VPath, what: &str) -> Result<std::path::PathBuf> {
             p.display()
         )
     })
+}
+
+/// True when local `a` and `b` name one entry (same device and inode, links not followed):
+/// a case-only or NFC/NFD-only rename on a case-blind or normalising disk such as APFS.
+#[cfg(unix)]
+fn same_local_entry(a: &VPath, b: &VPath) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &VPath| {
+        let m = std::fs::symlink_metadata(p.to_local_path()?).ok()?;
+        Some((m.dev(), m.ino()))
+    };
+    matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(not(unix))]
+fn same_local_entry(_: &VPath, _: &VPath) -> bool {
+    false
 }
 
 fn check_name(name: &str) -> Result<()> {
