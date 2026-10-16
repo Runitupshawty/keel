@@ -400,6 +400,8 @@ struct Scanning {
 struct Scanned {
     tree: Tree,
     descriptions: HashMap<String, String>,
+    /// A refresh that compacted the tree: old id → new id (NONE for dropped).
+    remap: Option<Vec<NodeId>>,
 }
 
 /// Owner and times read for some rows, on a worker.
@@ -507,7 +509,11 @@ impl DiskUsage {
         crate::worker::spawn("keel-du-scan", move || {
             let result = du::scan(&r, &o, &h).map(|tree| {
                 let descriptions = os::descriptions(tree.exts().iter().map(|e| &**e));
-                Scanned { tree, descriptions }
+                Scanned {
+                    tree,
+                    descriptions,
+                    remap: None,
+                }
             });
             let _ = tx.send(result);
         });
@@ -545,14 +551,21 @@ impl DiskUsage {
             return;
         };
         self.error = None;
-        let mut tree = (*model.tree).clone();
+        let tree = model.tree.clone();
         let handle = ScanHandle::new();
         let (tx, rx) = channel();
         let h = handle.clone();
         crate::worker::spawn("keel-du-refresh", move || {
+            // The deep copy happens here, off the UI thread.
+            let mut tree = Arc::unwrap_or_clone(tree);
             let result = tree.refresh(id, &h).map(|()| {
                 let descriptions = os::descriptions(tree.exts().iter().map(|e| &**e));
-                Scanned { tree, descriptions }
+                let remap = tree.compact_if_sparse();
+                Scanned {
+                    tree,
+                    descriptions,
+                    remap,
+                }
             });
             let _ = tx.send(result);
         });
@@ -708,8 +721,15 @@ impl DiskUsage {
     /// Shows a refreshed tree with the old one's open folders and sort, the cursor back on
     /// the refreshed item (or the nearest folder above it that is still there).
     fn show_refreshed(&mut self, scanned: Scanned, path: &Path, settings: &DuSettings) {
-        // Refresh keeps ids (removed items turn Dead), so the open folders carry over.
-        let old = (self.model.take()).map(|m| (m.expanded, m.sort));
+        // Refresh keeps ids (removed items turn Dead), so the open folders carry over; a
+        // refresh that compacted maps them to their new ids.
+        let mut old = (self.model.take()).map(|m| (m.expanded, m.sort));
+        if let (Some((expanded, _)), Some(remap)) = (&mut old, &scanned.remap) {
+            *expanded = (expanded.iter())
+                .filter_map(|&id| remap.get(id as usize).copied())
+                .filter(|&id| id != du::NONE)
+                .collect();
+        }
         self.show(scanned, self.roots.clone(), settings);
         let Some(model) = &mut self.model else { return };
         if let Some((expanded, sort)) = old {

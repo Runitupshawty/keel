@@ -745,6 +745,7 @@ pub(super) fn scan_with(
         nodes,
         exts,
         links: Vec::new(),
+        singles: Vec::new(),
         roots: infos,
         options: opts.clone(),
         info,
@@ -758,8 +759,11 @@ pub(super) fn scan_with(
 }
 
 /// Groups files by identity: a group of two or more gets an entry in `tree.links`, and
-/// every name but the first in tree order is a duplicate. `cands` are the new candidates;
-/// files already known to be linked are added here.
+/// every name but the first in tree order is a duplicate; a group of one is kept in
+/// `tree.singles`. `cands` are the new candidates; files already known to be linked (or
+/// alone) are added here, so a refreshed name joins the names outside the refresh.
+// shortcut: a file that had one name at scan time and gained a link later is not known as
+// a candidate without stating it again; re-stat outside names if that shows up.
 pub(super) fn link_up(tree: &mut Tree, mut cands: Candidates) {
     for (i, n) in tree.nodes.iter().enumerate() {
         if n.link != 0 && n.kind != NodeKind::Dead {
@@ -768,11 +772,21 @@ pub(super) fn link_up(tree: &mut Tree, mut cands: Candidates) {
             }
         }
     }
+    for &(id, node) in &tree.singles {
+        if tree
+            .nodes
+            .get(node as usize)
+            .is_some_and(|n| n.kind == NodeKind::File)
+        {
+            cands.push((id, node));
+        }
+    }
     for n in &mut tree.nodes {
         n.link = 0;
         n.flags &= !(flag::HARDLINK | flag::HARDLINK_DUP);
     }
     tree.links.clear();
+    tree.singles.clear();
     if !tree.options.count_hard_links_once {
         return;
     }
@@ -784,7 +798,9 @@ pub(super) fn link_up(tree: &mut Tree, mut cands: Candidates) {
         while j < cands.len() && cands[j].0 == cands[i].0 {
             j += 1;
         }
-        if j - i > 1 {
+        if j - i == 1 {
+            tree.singles.push(cands[i]);
+        } else {
             tree.links.push(cands[i].0);
             let link = tree.links.len() as u32;
             for (k, &(_, node)) in cands[i..j].iter().enumerate() {
@@ -863,19 +879,6 @@ pub(super) fn refresh_with(
     let filters = Compiled::new(&opts.filters)?;
     let pool = pool(opts.threads)?;
     handle.start();
-    if node.kind != NodeKind::Root {
-        if let Err(e) = std::fs::symlink_metadata(&path) {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                kill(tree, id, true);
-                finish(tree, handle);
-                return Ok(());
-            }
-        }
-    }
-    if !node.is_container() {
-        return refresh_entry(tree, id, &path, &opts, &filters, handle);
-    }
-    let depth = tree.depth(id);
     // The folders above, for loop detection when links are followed.
     let mut base = Vec::new();
     let mut up = node.parent;
@@ -888,6 +891,32 @@ pub(super) fn refresh_with(
         }
         up = n.parent;
     }
+    if node.kind != NodeKind::Root {
+        let md = match std::fs::symlink_metadata(&path) {
+            Ok(md) => Some(md),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                kill(tree, id, true);
+                finish(tree, handle);
+                return Ok(());
+            }
+            Err(_) => None,
+        };
+        // Walked as it was only when it still is the plain folder the scan saw; anything
+        // else (a link, junction or mount point, a file) is its folder's entry again.
+        let links = flag::SYMLINK | flag::JUNCTION | flag::MOUNT;
+        let plain = node.is_container()
+            && !node.has(links)
+            && md.is_none_or(|md| !not_plain_dir(&md, &path));
+        if !plain {
+            return refresh_entry(tree, id, &path, &opts, &filters, base, &pool, handle);
+        }
+        if node.has(flag::CLOUD | flag::TOO_DEEP) {
+            // Never walked: a cloud folder's listing downloads it, and past MAX_DEPTH stays out.
+            finish(tree, handle);
+            return Ok(());
+        }
+    }
+    let depth = tree.depth(id);
     kill(tree, id, false);
     {
         let n = &mut tree.nodes[id as usize];
@@ -1029,13 +1058,37 @@ fn refresh_device(
     Ok(())
 }
 
-/// A file or a link: its entry in its folder's listing again.
+/// `md` (not followed) is no longer a plain folder on its parent's volume: a link,
+/// junction or mount point now, or not a folder.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn not_plain_dir(md: &std::fs::Metadata, path: &Path) -> bool {
+    // Windows: junctions and mount points are name surrogates, which is_symlink reports.
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let up = path.parent().and_then(|p| std::fs::metadata(p).ok());
+        if up.is_some_and(|up| up.dev() != md.dev()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A file, a link, or a folder that is not the plain folder it was: its entry in its
+/// folder's listing again, with the scan's link options; a folder it leads to now is
+/// walked again. `base`: the identities of the folders above.
+#[allow(clippy::too_many_arguments)]
 fn refresh_entry(
     tree: &mut Tree,
     id: NodeId,
     path: &Path,
     opts: &ScanOptions,
     filters: &Compiled,
+    base: Vec<u128>,
+    pool: &rayon::ThreadPool,
     handle: &ScanHandle,
 ) -> Result<()> {
     let parent = tree.node(id).parent;
@@ -1047,23 +1100,17 @@ fn refresh_entry(
         finish(tree, handle);
         return Ok(());
     };
-    let arena = Arena::new(Vec::new(), Vec::new());
-    let walker = Walker::new(opts, filters, handle, &arena, Vec::new());
+    let depth = tree.depth(parent);
     let mut b = Batch::default();
-    walker.entry(
-        raw,
-        dir,
-        sys::cluster_size(dir),
-        tree.depth(parent),
-        None,
-        &mut b,
-    );
-    tree.info.excluded += walker.excluded.load(Ordering::Relaxed);
-    drop(walker);
-    if b.nodes.first().is_some_and(|n| n.kind == NodeKind::Dir) {
-        // It is a folder now: its folder is listed again.
-        return refresh(tree, parent, handle);
+    {
+        let arena = Arena::new(Vec::new(), Vec::new());
+        let walker = Walker::new(opts, filters, handle, &arena, base.clone());
+        walker.entry(raw, dir, sys::cluster_size(dir), depth, None, &mut b);
+        tree.info.excluded += walker.excluded.load(Ordering::Relaxed);
     }
+    // What it held when it was a folder.
+    kill(tree, id, false);
+    tree.singles.retain(|s| s.1 != id);
     let Some(mut n) = b.nodes.pop() else {
         // Left out by the filters now.
         kill(tree, id, true);
@@ -1077,7 +1124,23 @@ fn refresh_entry(
         tree.exts = x.list;
     }
     tree.nodes[id as usize] = n;
-    let ids = b.ids.iter().map(|&(i, _)| (i, id)).collect();
+    let mut ids: Candidates = b.ids.iter().map(|&(i, _)| (i, id)).collect();
+    if let Some((_, mut job)) = b.subdirs.pop() {
+        // A folder (or a followed link to one): walked again in place.
+        job.node = id;
+        let arena = Arena::new(
+            std::mem::take(&mut tree.nodes),
+            std::mem::take(&mut tree.exts),
+        );
+        let walker = Walker::new(opts, filters, handle, &arena, base);
+        pool.install(|| walker.walk(job, depth + 1, None));
+        tree.info.excluded += walker.excluded.load(Ordering::Relaxed);
+        drop(walker);
+        let (nodes, exts, more) = arena.into_parts();
+        tree.nodes = nodes;
+        tree.exts = exts;
+        ids.extend(more);
+    }
     link_up(tree, ids);
     finish(tree, handle);
     Ok(())

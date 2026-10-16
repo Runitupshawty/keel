@@ -362,6 +362,10 @@ pub struct Tree {
     pub(crate) nodes: Vec<Node>,
     pub(crate) exts: Vec<Box<str>>,
     pub(crate) links: Vec<u128>,
+    /// Hard-link candidates with no other name in the scan (a group of one, e.g. the other
+    /// name was in a folder that could not be read): kept so a refresh that finds another
+    /// name counts the bytes once.
+    pub(crate) singles: Vec<(u128, NodeId)>,
     pub(crate) roots: Vec<RootInfo>,
     pub options: ScanOptions,
     pub info: ScanInfo,
@@ -572,8 +576,23 @@ impl Tree {
         for r in &mut self.roots {
             r.node = remap[r.node as usize];
         }
+        self.singles.retain_mut(|s| {
+            s.1 = remap[s.1 as usize];
+            s.1 != NONE
+        });
         self.nodes = nodes;
         remap
+    }
+
+    /// Dead items (left by refreshes).
+    pub fn dead_count(&self) -> usize {
+        self.len() - self.live()
+    }
+
+    /// [`compact`](Self::compact)s when Dead items are more than half the arena; the old id
+    /// → new id map when it did.
+    pub fn compact_if_sparse(&mut self) -> Option<Vec<NodeId>> {
+        (self.dead_count() * 2 > self.len()).then(|| self.compact())
     }
 
     /// Live ids in an order where parents come first and each folder's children are
