@@ -156,9 +156,9 @@ pub fn isolate_pdf_text(program: PathBuf) {
 
 /// The child's side of `isolate_pdf_text`: when this process was started as
 /// `--pdf-text-child ...`, binds pdfium beside the executable, reads the PDF, writes the
-/// result to stdout and exits; as `--pdf-merge-child <out> <inputs>...` it merges the inputs
-/// into `out` for `merge_pdfs_cancellable` instead, as `--pdf-from-images-child <out>
-/// <inputs>...` it makes a PDF from images for `images_to_pdf_cancellable`, as `--pdf-split-child <input> <out_dir>
+/// result to stdout and exits; as `--pdf-merge-child <out>` it merges the inputs listed on
+/// stdin into `out` for `merge_pdfs_cancellable` instead, as `--pdf-from-images-child <out>`
+/// (inputs on stdin too) it makes a PDF from images for `images_to_pdf_cancellable`, as `--pdf-split-child <input> <out_dir>
 /// [ranges]` it splits for `split_pdf_cancellable`, as `--pdf-images-child <input> <out_dir>
 /// <dpi> [ranges]` it renders pages for `pdf_to_images_cancellable`, as `--pdf-rotate-child <input> <out>
 /// <degrees> [pages]` it rotates for `rotate_pdf_cancellable`, as `--pdf-remove-pages-child
@@ -169,10 +169,10 @@ pub fn pdf_text_child() {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref() == Some(MERGE_ARG.as_ref()) {
-        merge_child(false, args.map(PathBuf::from).collect());
+        merge_child(false, args.collect());
     }
     if first.as_deref() == Some(FROM_IMAGES_ARG.as_ref()) {
-        merge_child(true, args.map(PathBuf::from).collect());
+        merge_child(true, args.collect());
     }
     if first.as_deref() == Some(SPLIT_ARG.as_ref()) {
         split_child(None, args.collect());
@@ -238,8 +238,9 @@ pub fn pdf_text_child() {
 }
 
 /// Calls `on_gone` on a thread once `r` hits EOF or an error. The edit children pass their
-/// stdin, a pipe the parent holds and never writes to, so a child ends when its parent is gone
-/// instead of renaming into a hidden partial nobody removes.
+/// stdin, a pipe the parent holds open (after any input list), and `on_gone` removes the
+/// child's own `.keel-partial-` file and exits, so a child whose parent is gone neither
+/// renames into place nor leaves a partial behind.
 fn exit_when_parent_gone(
     r: impl std::io::Read + Send + 'static,
     on_gone: impl FnOnce() + Send + 'static,
@@ -258,16 +259,27 @@ fn exit_when_parent_gone(
     });
 }
 
-/// The merge child, or the images-to-PDF child when `from_images`: `args` is `<out>
-/// <inputs>...`. Exit codes: 0 made (the page count on stdout), 2 failed (the reason), 6 the
-/// parent is gone, 64 bad arguments. No watchdog: a merge may run long, and the parent kills
-/// it on cancel.
-fn merge_child(from_images: bool, args: Vec<PathBuf>) -> ! {
+/// An edit child's `on_gone`: its own half-written partial removed, then exit 6.
+fn gone() {
+    crate::pdf_edit::remove_owned_partial();
+    std::process::exit(6);
+}
+
+/// The merge child, or the images-to-PDF child when `from_images`: `args` is `<out>`, and
+/// stdin lists the inputs (`read_paths`; no argv limit). Exit codes: 0 made (the page count
+/// on stdout), 2 failed (the reason), 6 the parent is gone, 64 bad arguments or input list.
+/// No watchdog: a merge may run long, and the parent kills it on cancel.
+fn merge_child(from_images: bool, args: Vec<std::ffi::OsString>) -> ! {
     use std::io::Write;
-    let Some((out, inputs)) = args.split_first().filter(|(_, inputs)| !inputs.is_empty()) else {
+    let [out] = &args[..] else {
         std::process::exit(64);
     };
-    exit_when_parent_gone(std::io::stdin(), || std::process::exit(6));
+    let out = Path::new(out);
+    let mut stdin = std::io::stdin();
+    let Ok(inputs) = crate::pdf_edit::read_paths(&mut stdin) else {
+        std::process::exit(64);
+    };
+    exit_when_parent_gone(stdin, gone);
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
@@ -276,9 +288,9 @@ fn merge_child(from_images: bool, args: Vec<PathBuf>) -> ! {
         init(dir);
     }
     let made = if from_images {
-        crate::images_to_pdf(inputs, out)
+        crate::images_to_pdf(&inputs, out)
     } else {
-        crate::pdf_edit::merge_pdfs(inputs, out)
+        crate::pdf_edit::merge_pdfs(&inputs, out)
     };
     let (code, text) = match made {
         Ok(pages) => (0, pages.to_string()),
@@ -304,7 +316,7 @@ fn split_child(dpi: Option<u32>, args: Vec<std::ffi::OsString>) -> ! {
         },
         _ => std::process::exit(64),
     };
-    exit_when_parent_gone(std::io::stdin(), || std::process::exit(6));
+    exit_when_parent_gone(std::io::stdin(), gone);
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
@@ -351,7 +363,7 @@ fn pages_child(rotate: bool, args: Vec<std::ffi::OsString>) -> ! {
     let Some((degrees, pages)) = job else {
         std::process::exit(64);
     };
-    exit_when_parent_gone(std::io::stdin(), || std::process::exit(6));
+    exit_when_parent_gone(std::io::stdin(), gone);
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
