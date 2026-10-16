@@ -5,6 +5,7 @@
 //! files in a library source take one, and a file only an icon.
 
 use crate::a11y::Named;
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::library::LibCmd;
 use egui::{Color32, Id, Rect};
@@ -22,11 +23,6 @@ pub const EMOJI: [&str; 40] = [
     "💻", "🎓", "🔧", "📦", "📒", "💰", "📈", "✈", "🌍", "🌳", "🐱", "🐶", "🎨", "🎁", "🔒", "☁",
     "⚙", "📊", "📅", "👪", "🌴", "🚗", "🍕", "⚽",
 ];
-
-/// Why a folder outside the library cannot be styled.
-pub const NOT_IN_LIBRARY: &str = "Add the folder's drive to the library to style it";
-/// The library is off.
-pub const LIBRARY_OFF: &str = "Turn the library on (Settings → Library) to style folders";
 
 /// Styles by `key` of the folder's real path.
 pub type Styles = Arc<HashMap<String, FolderStyle>>;
@@ -88,15 +84,17 @@ pub fn theme_names(dir: bool) -> Vec<String> {
 pub fn icon_error(icon: &str, theme_names: &[String], dir: bool) -> Option<String> {
     if let Some(name) = icon.strip_prefix(keel_core::THEME_ICON) {
         if !keel_core::valid_theme_icon(icon) || !theme_names.iter().any(|n| n == name) {
-            let what = if dir { "folder" } else { "file" };
-            return Some(match theme_names.is_empty() {
-                true => format!("No icon theme with {what} icons is installed"),
-                false => format!("The icon theme has no {what} icon named {name:?}"),
-            });
+            let key = match (theme_names.is_empty(), dir) {
+                (true, true) => "folder_style.no_theme_folder",
+                (true, false) => "folder_style.no_theme_file",
+                (false, true) => "folder_style.no_folder_icon",
+                (false, false) => "folder_style.no_file_icon",
+            };
+            return Some(tr(key).replace("{name}", &format!("{name:?}")));
         }
         return None;
     }
-    (!keel_core::valid_emoji(icon)).then(|| "Type one emoji".into())
+    (!keel_core::valid_emoji(icon)).then(|| tr("folder_style.one_emoji").into())
 }
 
 fn color32(hex: &str) -> Color32 {
@@ -117,8 +115,8 @@ pub fn menu(ui: &mut egui::Ui, path: &VPath, dir: bool, out: &mut Vec<Action>) {
     let s = shared(ui.ctx());
     let located = s.open.then(|| crate::library::locate(&s.sources, path));
     let why = match located {
-        None => Some(LIBRARY_OFF),
-        Some(None) => Some(NOT_IN_LIBRARY),
+        None => Some(tr("folder_style.library_off")),
+        Some(None) => Some(tr("folder_style.not_in_library")),
         Some(Some(_)) => None,
     };
     let mut push = |ui: &mut egui::Ui, action: Action| {
@@ -126,7 +124,7 @@ pub fn menu(ui: &mut egui::Ui, path: &VPath, dir: bool, out: &mut Vec<Action>) {
         ui.close_menu();
     };
     if dir {
-        ui.menu_button("Folder color", |ui| {
+        ui.menu_button(tr("folder_style.folder_color"), |ui| {
             if let Some(why) = why {
                 ui.weak(why);
                 return;
@@ -139,12 +137,20 @@ pub fn menu(ui: &mut egui::Ui, path: &VPath, dir: bool, out: &mut Vec<Action>) {
                 }
             }
             ui.separator();
-            if ui.button("Clear").named("Clear color").clicked() {
+            if ui
+                .button(tr("folder_style.clear"))
+                .named(tr("folder_style.clear_color"))
+                .clicked()
+            {
                 push(ui, cmd(path, Some(None), None));
             }
         });
     }
-    let title = if dir { "Folder icon" } else { "File icon" };
+    let title = tr(if dir {
+        "folder_style.folder_icon"
+    } else {
+        "folder_style.file_icon"
+    });
     ui.menu_button(title, |ui| {
         if let Some(why) = why {
             ui.weak(why);
@@ -161,13 +167,13 @@ pub fn menu(ui: &mut egui::Ui, path: &VPath, dir: bool, out: &mut Vec<Action>) {
                 }
             }
         });
-        if ui.button("Type an emoji…").clicked() {
+        if ui.button(tr("folder_style.type_emoji")).clicked() {
             let path = path.clone();
             push(ui, Action::Library(LibCmd::TypeFolderIcon { path, dir }));
         }
         let names = theme_names(dir);
         if !names.is_empty() {
-            ui.menu_button("Icon theme", |ui| {
+            ui.menu_button(tr("folder_style.icon_theme"), |ui| {
                 // A theme maps thousands of file names: only the rows in view are drawn.
                 let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
                 egui::ScrollArea::vertical().max_height(360.0).show_rows(
@@ -195,7 +201,11 @@ pub fn menu(ui: &mut egui::Ui, path: &VPath, dir: bool, out: &mut Vec<Action>) {
             });
         }
         ui.separator();
-        if ui.button("Clear").named("Clear icon").clicked() {
+        if ui
+            .button(tr("folder_style.clear"))
+            .named(tr("folder_style.clear_icon"))
+            .clicked()
+        {
             push(ui, cmd(path, None, Some(None)));
         }
     });
@@ -315,6 +325,31 @@ pub fn dot(ui: &mut egui::Ui, style: Option<&FolderStyle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_menus_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("es");
+        let path = VPath::parse("mem://t/Work").unwrap();
+        let mut h = egui_kittest::Harness::new_ui(|ui| {
+            menu(ui, &path, true, &mut Vec::new());
+        });
+        assert!(h.query_by_label("Icono de carpeta").is_some());
+        h.get_by_label("Color de carpeta").click();
+        h.run();
+        // The library is off in a bare window: the menu says how to turn it on.
+        assert!(h.query_by_label_contains("Activa la biblioteca").is_some());
+        assert!(h.query_by_label("Folder color").is_none());
+        assert_eq!(
+            icon_error("a", &[], true).as_deref(),
+            Some("Escribe un solo emoji")
+        );
+        assert_eq!(
+            icon_error("theme:x", &["src".to_owned()], false).as_deref(),
+            Some("El tema de iconos no tiene ningún icono de archivo llamado \"x\"")
+        );
+        crate::i18n::set("en");
+    }
 
     #[test]
     fn typed_icons_are_checked() {

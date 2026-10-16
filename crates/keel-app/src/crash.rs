@@ -3,6 +3,7 @@
 //! comes up at start for a crash file not offered yet, and when a frame panicked (the app
 //! catches it in `App::update`, resets the panes and keeps running).
 
+use crate::i18n::tr;
 use std::path::{Path, PathBuf};
 
 /// GitHub's new-issue page; the dialog fills in the title, a template and the version.
@@ -21,6 +22,7 @@ pub fn dir() -> Option<PathBuf> {
 /// What the dialog shows.
 #[derive(Debug, PartialEq)]
 pub struct Prompt {
+    /// The heading's `tr` key: the start dialog is made before the language is set.
     pub title: &'static str,
     /// None when the report could not be written.
     pub file: Option<PathBuf>,
@@ -38,7 +40,7 @@ impl Prompt {
             .map_err(|e| tracing::warn!("{}: {e}", file.display()))
             .ok()?;
         Some(Self {
-            title: "Keel crashed last time",
+            title: "crash.start_title",
             file: Some(file),
             text,
         })
@@ -46,13 +48,13 @@ impl Prompt {
 
     /// After a frame panicked: this run's report (offered now, so not again at start).
     pub fn this_run() -> Self {
-        let (file, text) = keel_api::crash::last()
-            .unwrap_or_else(|| (None, "No crash report could be written.".to_owned()));
+        let (file, text) =
+            keel_api::crash::last().unwrap_or_else(|| (None, tr("crash.no_report").to_owned()));
         if let Some((file, dir)) = file.as_deref().and_then(|f| Some((f, f.parent()?))) {
             keel_api::crash::mark_seen(dir, file);
         }
         Self {
-            title: "Keel hit a bug and reset the panes",
+            title: "crash.reset_title",
             file,
             text,
         }
@@ -100,43 +102,38 @@ pub fn modal(ctx: &egui::Context, prompt: &mut Option<Prompt>, ask: &mut bool) {
     let mut close = false;
     let r = egui::Modal::new(egui::Id::new("keel-crash")).show(ctx, |ui| {
         ui.set_max_width(480.0);
-        ui.heading(p.title);
-        ui.label(
-            "A report was saved on this computer. It has the Keel version, the system, where \
-             the error happened and the last log lines. Your user name, server names and \
-             e-mail addresses are taken out, but file and folder names can appear: read it \
-             before you post it. Nothing is sent unless you send it.",
-        );
+        ui.heading(tr(p.title));
+        ui.label(tr("crash.saved"));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             if let Some(file) = &p.file {
                 if ui
-                    .button("Show report")
+                    .button(tr("crash.show_report"))
                     .on_hover_text(file.display().to_string())
                     .clicked()
                 {
                     open(file);
                 }
             }
-            if ui.button("Copy for a bug report").clicked() {
+            if ui.button(tr("crash.copy")).clicked() {
                 ui.ctx().copy_text(p.text.clone());
             }
             if ui
-                .button("Open an issue")
-                .on_hover_text("GitHub's new-issue page with the Keel version filled in")
+                .button(tr("crash.open_issue"))
+                .on_hover_text(tr("crash.open_issue_tip"))
                 .clicked()
             {
                 open(issue_url(env!("CARGO_PKG_VERSION")));
             }
             if ui
-                .button("Don't ask again")
-                .on_hover_text("No dialog at start for later crashes")
+                .button(tr("crash.dont_ask"))
+                .on_hover_text(tr("crash.dont_ask_tip"))
                 .clicked()
             {
                 *ask = false;
                 close = true;
             }
-            if ui.button("Close").clicked() {
+            if ui.button(tr("crash.close")).clicked() {
                 close = true;
             }
         });
@@ -149,6 +146,26 @@ pub fn modal(ctx: &egui::Context, prompt: &mut Option<Prompt>, ask: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_crash_dialog_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("es");
+        let h = egui_kittest::Harness::new_state(
+            |ctx, (p, ask): &mut (Option<Prompt>, bool)| modal(ctx, p, ask),
+            (Some(Prompt::this_run()), true),
+        );
+        for label in [
+            "Keel encontró un error y restableció los paneles",
+            "Copiar para un informe de error",
+            "Abrir una incidencia",
+            "Cerrar",
+        ] {
+            assert!(h.query_by_label(label).is_some(), "{label}");
+        }
+        assert!(h.query_by_label("Open an issue").is_none());
+        crate::i18n::set("en");
+    }
 
     #[test]
     fn the_start_dialog_offers_each_crash_file_once() {

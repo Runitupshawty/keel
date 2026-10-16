@@ -6,6 +6,7 @@
 //! Offline, rate limited (HTTP 403) or an unexpected answer: nothing is shown and the
 //! check runs again a day later. `keel --check-update` checks once on the command line.
 
+use crate::i18n::tr;
 use crossbeam_channel::{Receiver, TryRecvError};
 use std::path::{Path, PathBuf};
 
@@ -311,24 +312,24 @@ impl Updates {
         };
         egui::TopBottomPanel::top("keel-update").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("Keel {} is available", r.version));
-                if ui.button("What's new").clicked() {
+                ui.strong(tr("update_banner.available").replace("{version}", &r.version));
+                if ui.button(tr("update_banner.whats_new")).clicked() {
                     open_page(&r.page);
                 }
                 if ui
-                    .button("Install")
-                    .on_hover_text("Download and install it the way the README describes")
+                    .button(tr("update_banner.install"))
+                    .on_hover_text(tr("update_banner.install_tip"))
                     .clicked()
                 {
                     self.install(ctx, &r);
                 }
-                if ui.button("Skip this version").clicked() {
+                if ui.button(tr("update_banner.skip")).clicked() {
                     s.skip = r.version.clone();
                     self.banner = None;
                 }
                 if ui
                     .small_button("×")
-                    .on_hover_text("Hide until the next start")
+                    .on_hover_text(tr("update_banner.hide_tip"))
                     .clicked()
                 {
                     self.banner = None;
@@ -336,9 +337,9 @@ impl Updates {
             });
             if self.hint {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("To install, run in a terminal:");
+                    ui.label(tr("update_banner.run_hint"));
                     ui.code(ONE_LINER);
-                    if ui.small_button("Copy").clicked() {
+                    if ui.small_button(tr("update_banner.copy")).clicked() {
                         ui.ctx().copy_text(ONE_LINER.to_owned());
                     }
                 });
@@ -380,6 +381,28 @@ fn open_page(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_update_banner_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("es");
+        let updates = Updates {
+            banner: Some(Release {
+                version: "9.9.9".into(),
+                page: "https://example.invalid".into(),
+            }),
+            ..Default::default()
+        };
+        let h = egui_kittest::Harness::new_state(
+            |ctx, (u, s): &mut (Updates, UpdateSettings)| u.banner(ctx, s),
+            (updates, UpdateSettings::default()),
+        );
+        for label in ["Keel 9.9.9 está disponible", "Novedades", "Instalar"] {
+            assert!(h.query_by_label(label).is_some(), "{label}");
+        }
+        assert!(h.query_by_label("Install").is_none());
+        crate::i18n::set("en");
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
 

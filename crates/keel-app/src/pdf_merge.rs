@@ -1,6 +1,7 @@
 //! Merge PDFs from the file list: the pages of the selected PDFs, in the order shown, into
 //! a new PDF beside the first one, never replacing an existing file.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use anyhow::{Context, Result};
 use keel_vfs::{Progress, VPath};
@@ -29,17 +30,20 @@ impl MergeDialog {
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut MergeDialog, cancel: &mut bool) -> Option<Action> {
-    ui.strong("Merge PDFs");
-    ui.label("Pages are joined in this order:");
+    ui.strong(tr("pdf_merge.title"));
+    ui.label(tr("pdf_merge.order"));
     let mut swap = None;
     let last = d.src.len().saturating_sub(1);
     for (i, path) in d.src.iter().enumerate() {
         ui.horizontal(|ui| {
-            if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
+            if ui
+                .add_enabled(i > 0, egui::Button::new(tr("pdf_merge.up")))
+                .clicked()
+            {
                 swap = Some(i - 1);
             }
             if ui
-                .add_enabled(i < last, egui::Button::new("Down"))
+                .add_enabled(i < last, egui::Button::new(tr("pdf_merge.down")))
                 .clicked()
             {
                 swap = Some(i);
@@ -51,13 +55,13 @@ pub fn ui(ui: &mut egui::Ui, d: &mut MergeDialog, cancel: &mut bool) -> Option<A
         d.src.swap(i, i + 1);
     }
     ui.horizontal(|ui| {
-        ui.label("Name:");
+        ui.label(tr("pdf_merge.name"));
         ui.text_edit_singleline(&mut d.name);
     });
-    ui.weak("Saved beside the first PDF. Existing files are kept.");
+    ui.weak(tr("pdf_merge.note"));
     let mut out = None;
     ui.horizontal(|ui| {
-        let go = ui.button("Merge");
+        let go = ui.button(tr("pdf_merge.merge"));
         crate::a11y::first_focus(&go);
         if go.clicked() {
             out = Some(Action::MergePdfsInto {
@@ -65,7 +69,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut MergeDialog, cancel: &mut bool) -> Option<A
                 name: d.name.clone(),
             });
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("pdf_merge.cancel")).clicked();
     });
     out
 }
@@ -165,6 +169,26 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_merge_dialog_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let shows = |lang: &str, labels: [&str; 3]| {
+            crate::i18n::set(lang);
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, d: &mut MergeDialog| {
+                    super::ui(ui, d, &mut false);
+                },
+                MergeDialog::new(vec!["a.pdf".into(), "b.pdf".into()]),
+            );
+            labels.map(|l| h.query_by_label(l).is_some())
+        };
+        let es = ["Combinar PDF", "Nombre:", "Cancelar"];
+        let en = ["Merge PDFs", "Name:", "Cancel"];
+        assert_eq!(shows("es", es), [true; 3]);
+        assert_eq!(shows("es", en), [false; 3]);
+        assert_eq!(shows("en", en), [true; 3]);
+    }
 
     fn quiet(_: Progress) {}
 

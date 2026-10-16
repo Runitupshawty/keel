@@ -1358,7 +1358,7 @@ mod tests {
         // Later frames run normally; Close dismisses the dialog.
         harness.run_steps(3);
         let report = harness.state().report.as_ref().expect("report dialog");
-        assert_eq!(report.title, "Keel hit a bug and reset the panes");
+        assert_eq!(report.title, "crash.reset_title");
         egui_kittest::kittest::Queryable::get_by_label(&harness, "Close").click();
         harness.run_steps(2);
         assert!(!harness.state().crashed);
