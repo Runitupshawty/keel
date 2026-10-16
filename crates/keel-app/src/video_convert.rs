@@ -116,6 +116,10 @@ pub fn parse_time(text: &str) -> Result<Option<u64>, String> {
             .and_then(|s| s.checked_add(n))
             .ok_or_else(bad)?;
     }
+    // ffmpeg keeps times as i64 microseconds; anything larger fails every file.
+    if secs > i64::MAX as u64 / 1_000_000 {
+        return Err(bad());
+    }
     let ms: u64 = format!("{frac:0<3}").parse().unwrap_or(0);
     secs.checked_mul(1000)
         .and_then(|s| s.checked_add(ms))
@@ -392,59 +396,93 @@ pub fn run(
         total_items: src.len(),
         ..Progress::default()
     };
+    let mut failures = Vec::new();
     for path in src {
         anyhow::ensure!(!cancelled(), "operation cancelled");
-        anyhow::ensure!(
-            supported(&VPath::local(path)),
-            "Unsupported local video or audio file: {}",
-            path.display()
-        );
-        // A FIFO or device named like media would block ffprobe and ffmpeg.
-        anyhow::ensure!(
-            std::fs::metadata(path).is_ok_and(|m| m.is_file()),
-            "Unsupported local video or audio file: {}",
-            path.display()
-        );
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let output = reserve_output(path, format)
-            .with_context(|| format!("Could not create the output for {}", path.display()))?;
-        progress.current = format!("Converting {name}");
-        report(progress.clone());
-        let probed = duration(path);
-        let start = trim.start_ms.unwrap_or(0) as f64 / 1000.0;
-        // The trimmed length, which ffmpeg's out_time counts up to.
-        let total = probed.map(|d| {
-            let end = trim.end_ms.map_or(d, |e| d.min(e as f64 / 1000.0));
-            (end - start).max(0.001)
-        });
-        // Cancel pressed while ffprobe ran: skip ffmpeg, clean up like any other failure.
-        let result = if cancelled() {
-            Err(anyhow::anyhow!("operation cancelled"))
-        } else if probed.is_some_and(|d| start >= d) {
-            Err(anyhow::anyhow!("the trim starts after the end of the file"))
-        } else {
+        let mut output = None;
+        let result = (|| -> Result<()> {
+            anyhow::ensure!(
+                supported(&VPath::local(path)),
+                "Unsupported local video or audio file: {}",
+                path.display()
+            );
+            // A FIFO or device named like media would block ffprobe and ffmpeg.
+            anyhow::ensure!(
+                std::fs::metadata(path).is_ok_and(|m| m.is_file()),
+                "Unsupported local video or audio file: {}",
+                path.display()
+            );
+            let out =
+                output.insert(reserve_output(path, format).with_context(|| {
+                    format!("Could not create the output for {}", path.display())
+                })?);
+            progress.current = format!("Converting {name}");
+            report(progress.clone());
+            let probed = duration(path);
+            let start = trim.start_ms.unwrap_or(0) as f64 / 1000.0;
+            // The trimmed length, which ffmpeg's out_time counts up to.
+            let total = probed.map(|d| {
+                let end = trim.end_ms.map_or(d, |e| d.min(e as f64 / 1000.0));
+                (end - start).max(0.001)
+            });
+            // Cancel pressed while ffprobe ran: skip ffmpeg, clean up like any other failure.
+            anyhow::ensure!(!cancelled(), "operation cancelled");
+            let late = || anyhow::anyhow!("the trim starts after the end of the file");
+            if probed.is_some_and(|d| start >= d) {
+                return Err(late());
+            }
+            let mut reached = 0u64;
             convert(
                 &ffmpeg,
-                &args(x264, format, max_height, trim, path, &output),
+                &args(x264, format, max_height, trim, path, out),
                 cancel,
                 |us| {
+                    reached = reached.max(us);
                     if let Some(total) = total {
                         let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
                         progress.current = format!("Converting {name} ({percent:.0}%)");
                         report(progress.clone());
                     }
                 },
-            )
-        };
+            )?;
+            // Without ffprobe the duration is unknown, and ffmpeg exits 0 with an empty file.
+            if trimmed_nothing(trim, reached) {
+                return Err(late());
+            }
+            Ok(())
+        })();
         if let Err(e) = result {
-            let _ = std::fs::remove_file(&output);
-            return Err(e).with_context(|| format!("Could not convert {}", path.display()));
+            if let Some(out) = &output {
+                let _ = std::fs::remove_file(out);
+            }
+            if cancelled() {
+                return Err(e).with_context(|| format!("Could not convert {}", path.display()));
+            }
+            failures.push(format!("{name}: {e:#}"));
+            continue;
         }
         progress.done_items += 1;
         progress.current = format!("Converted {name}");
         report(progress.clone());
     }
+    if !failures.is_empty() {
+        let mut shown = failures[..failures.len().min(5)].join("; ");
+        if failures.len() > 5 {
+            shown += &format!("; and {} more", failures.len() - 5);
+        }
+        anyhow::bail!(
+            "Could not convert {} of {} files: {shown}",
+            failures.len(),
+            src.len()
+        );
+    }
     Ok(())
+}
+
+/// A trim that starts somewhere ffmpeg never got to: it wrote no media at all.
+fn trimmed_nothing(trim: Trim, reached_us: u64) -> bool {
+    trim.start_ms.is_some() && reached_us == 0
 }
 
 /// Creates the first free `stem[ - converted N].ext` beside `path` with `create_new`, so
@@ -720,7 +758,16 @@ mod tests {
         assert_eq!(parse_time(""), Ok(None));
         assert_eq!(parse_time("  "), Ok(None));
         for bad in [
-            "1:75", "abc", "-3", "1:2:3:4", "1.2345", "1:", ":5", "5.", "1.5:00",
+            "99999999999999",
+            "1:75",
+            "abc",
+            "-3",
+            "1:2:3:4",
+            "1.2345",
+            "1:",
+            ":5",
+            "5.",
+            "1.5:00",
         ] {
             assert!(parse_time(bad).is_err(), "{bad}");
         }
@@ -822,6 +869,75 @@ mod tests {
         .unwrap_err();
         assert!(format!("{error:#}").contains("starts after the end of the file"));
         assert!(!dir.path().join("clip.m4a").exists());
+    }
+
+    #[test]
+    fn a_start_past_the_end_fails_even_without_a_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let ffmpeg = keel_core::find_tool("ffmpeg").unwrap();
+        // What run() sees when ffprobe gives no duration: ffmpeg's own progress only.
+        let reached = |start_ms| {
+            let trim = Trim {
+                start_ms: Some(start_ms),
+                end_ms: None,
+            };
+            let out = reserve_output(&clip, Format::M4a).unwrap();
+            let mut reached = 0u64;
+            let a = args(false, Format::M4a, None, trim, &clip, &out);
+            convert(&ffmpeg, &a, &AtomicBool::new(false), |us| {
+                reached = reached.max(us)
+            })
+            .unwrap();
+            std::fs::remove_file(out).unwrap();
+            trimmed_nothing(trim, reached)
+        };
+        assert!(reached(5_000));
+        assert!(!reached(400));
+        assert!(!trimmed_nothing(Trim::default(), 0));
+    }
+
+    #[test]
+    fn one_failed_file_does_not_stop_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let broken = dir.path().join("broken.mp4");
+        std::fs::write(&broken, b"not a video").unwrap();
+        let mut src = vec![broken];
+        for i in 0..6 {
+            let folder = dir.path().join(format!("folder {i}.mp4"));
+            std::fs::create_dir(&folder).unwrap();
+            src.push(folder);
+        }
+        src.push(clip);
+        let reports = std::cell::RefCell::new(Vec::new());
+        let error = run(
+            &src,
+            Format::M4a,
+            None,
+            Trim::default(),
+            &|p| reports.borrow_mut().push(p),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("Could not convert 7 of 8 files: broken.mp4: "),
+            "{message}"
+        );
+        assert!(message.ends_with("; and 2 more"), "{message}");
+        assert_eq!(reports.borrow().last().unwrap().done_items, 1);
+        assert!(
+            std::fs::metadata(dir.path().join("clip.m4a"))
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert!(!dir.path().join("broken.m4a").exists());
     }
 
     #[test]
