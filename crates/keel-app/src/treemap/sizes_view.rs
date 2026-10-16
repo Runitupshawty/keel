@@ -8,6 +8,7 @@ use super::panel::options_ui;
 use super::tree::{NodeId, Tree};
 use super::widget::{Chart, TreemapView};
 use super::Options;
+use crate::i18n::tr;
 use crate::library::LibraryUi;
 use crate::sizes::Sizes;
 use crate::tab::Tab;
@@ -105,7 +106,7 @@ fn descend(
         }
     }
     if bytes > sum {
-        let label = format!("Files in {}", at.name());
+        let label = tr("sizes_view.files_in").replace("{name}", at.name());
         // Same id as the folder: picking it picks the folder.
         tree.add(node, id_of(at), bytes - sum, FILES, &label);
     }
@@ -193,22 +194,33 @@ pub fn ui(ui: &mut egui::Ui, pane: usize, tab: &mut Tab, lib: &LibraryUi, sizes:
     let mut opts_changed = false;
     ui.horizontal(|ui| {
         if ui
-            .selectable_label(show == Show::Table, "Table")
-            .on_hover_text("The list, biggest first")
+            .selectable_label(show == Show::Table, tr("sizes_view.table"))
+            .on_hover_text(tr("sizes_view.table_tip"))
             .clicked()
         {
             show = Show::Table;
         }
-        for (c, tip) in [
+        for (c, name, tip) in [
+            // The names are the Disk usage view's.
             (
                 Chart::Treemap,
-                "Each file a rectangle by its size, inside its folder's (double-click zooms in, Backspace out)",
+                "disk_usage.chart_treemap",
+                "sizes_view.treemap_tip",
             ),
-            (Chart::Sunburst, "Folders as rings around this folder"),
-            (Chart::Flame, "Folders as rows below this folder"),
+            (
+                Chart::Sunburst,
+                "disk_usage.chart_sunburst",
+                "sizes_view.sunburst_tip",
+            ),
+            (
+                Chart::Flame,
+                "disk_usage.chart_flame",
+                "sizes_view.flame_tip",
+            ),
         ] {
+            let tip = tr(tip);
             if ui
-                .selectable_label(show == Show::Chart(c), c.name())
+                .selectable_label(show == Show::Chart(c), tr(name))
                 .on_hover_text(tip)
                 .clicked()
             {
@@ -219,11 +231,13 @@ pub fn ui(ui: &mut egui::Ui, pane: usize, tab: &mut Tab, lib: &LibraryUi, sizes:
             return;
         }
         ui.separator();
-        ui.menu_button("Options", |ui| opts_changed |= options_ui(ui, &mut opts));
+        ui.menu_button(tr("sizes_view.options"), |ui| {
+            opts_changed |= options_ui(ui, &mut opts)
+        });
         if st.view.root != 0 {
             if ui
-                .button("⏶ Zoom out")
-                .on_hover_text("Backspace or the mouse's back button")
+                .button(format!("⏶ {}", tr("sizes_view.zoom_out")))
+                .on_hover_text(tr("sizes_view.zoom_out_tip"))
                 .clicked()
             {
                 st.view.zoom_out();
@@ -308,4 +322,28 @@ fn rebuild(ctx: &egui::Context, st: &mut State, tab: &Tab, lib: &LibraryUi, size
     }
     st.built = Some((tab.dir.clone(), key));
     st.built_at = Some(Instant::now());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_view_texts_in_spanish() {
+        crate::i18n::set("es");
+        let got = [
+            tr("sizes_view.files_in").replace("{name}", "fotos"),
+            tr("sizes_view.table_tip").to_owned(),
+            tr("disk_usage.chart_treemap").to_owned(),
+        ];
+        crate::i18n::set("en");
+        assert_eq!(
+            got,
+            [
+                "Archivos en fotos",
+                "La lista, de mayor a menor",
+                "Mapa de árbol"
+            ]
+        );
+    }
 }

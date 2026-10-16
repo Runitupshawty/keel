@@ -9,6 +9,7 @@
 //! Ctrl+Alt, so a Ctrl+Alt hotkey takes an AltGr character from every app. A hotkey needs
 //! at least one modifier besides Shift (Shift+K alone would take capital K).
 
+use crate::i18n::tr;
 use global_hotkey::hotkey::{HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use parking_lot::Mutex;
@@ -37,21 +38,19 @@ impl Kind {
     /// The Settings row's label ("Global hotkey" is the Show one, as before).
     pub fn label(self) -> &'static str {
         match self {
-            Kind::Show => "Global hotkey",
-            Kind::NewWindow => "New window hotkey",
-            Kind::Toggle => "Toggle window hotkey",
-            Kind::Quick => "Quick Search hotkey",
+            Kind::Show => tr("hotkey.show"),
+            Kind::NewWindow => tr("hotkey.new_window"),
+            Kind::Toggle => tr("hotkey.toggle"),
+            Kind::Quick => tr("hotkey.quick"),
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
-            Kind::Show => "Brings Keel to the front from any app, e.g. Ctrl+Shift+Alt+K.",
-            Kind::NewWindow => "Opens another Keel window from any app, e.g. Ctrl+Shift+Alt+N.",
-            Kind::Toggle => {
-                "Shows Keel from any app, or minimizes it when it is in front, e.g. Ctrl+Shift+Alt+J."
-            }
-            Kind::Quick => "Opens the Quick Search window from any app, e.g. Ctrl+Shift+Alt+Space.",
+            Kind::Show => tr("hotkey.show_tip"),
+            Kind::NewWindow => tr("hotkey.new_window_tip"),
+            Kind::Toggle => tr("hotkey.toggle_tip"),
+            Kind::Quick => tr("hotkey.quick_tip"),
         }
     }
 
@@ -102,19 +101,19 @@ pub struct Hotkey {
     quiet: bool,
 }
 
-/// The hotkey in `text` ("" = none), or why it is not one.
+/// The hotkey in `text` ("" = none), or why it is not one. Translated: the only caller
+/// (`Hotkey::sync`) runs on the UI thread and toasts the error; it is never stored in
+/// config. The library's own error (`{error}`) stays English.
 pub fn parse(text: &str) -> Result<Option<HotKey>, String> {
     let t = text.trim();
     if t.is_empty() {
         return Ok(None);
     }
-    let key = t
-        .parse::<HotKey>()
-        .map_err(|e| format!("Global hotkey \"{t}\": {e}"))?;
+    let key = t.parse::<HotKey>().map_err(|e| {
+        (tr("hotkey.parse_error").replace("{text}", t)).replace("{error}", &e.to_string())
+    })?;
     if (key.mods - Modifiers::SHIFT).is_empty() {
-        return Err(format!(
-            "Global hotkey \"{t}\": add Ctrl, Alt or the Windows/Command key"
-        ));
+        return Err(tr("hotkey.needs_modifier").replace("{text}", t));
     }
     Ok(Some(key))
 }
@@ -202,12 +201,8 @@ pub fn field(ui: &mut egui::Ui, kind: Kind, hotkey: &mut String) -> egui::Respon
         .data_mut(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| hotkey.clone());
     let r = ui
-        .add(egui::TextEdit::singleline(&mut draft).hint_text("off"))
-        .on_hover_text(format!(
-            "{} Needs Ctrl, Alt or Win besides Shift; avoid Ctrl+Alt alone (it is AltGr on \
-             many layouts). Empty = off.",
-            kind.hint()
-        ));
+        .add(egui::TextEdit::singleline(&mut draft).hint_text(tr("hotkey.off")))
+        .on_hover_text(format!("{} {}", kind.hint(), tr("hotkey.field_tip")));
     if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, draft));
     } else {
@@ -243,6 +238,27 @@ mod tests {
         for good in ["Ctrl+K", "Alt+Shift+K", "Super+K", "Ctrl+Shift+Alt+K"] {
             assert!(parse(good).unwrap().is_some(), "{good}");
         }
+    }
+
+    #[test]
+    fn hotkey_rows_in_spanish() {
+        crate::i18n::set("es");
+        let labels: Vec<&str> = Kind::ALL.iter().map(|k| k.label()).collect();
+        let err = parse("Shift+K").unwrap_err();
+        crate::i18n::set("en");
+        assert_eq!(
+            labels,
+            [
+                "Atajo global",
+                "Atajo de nueva ventana",
+                "Atajo para alternar la ventana",
+                "Atajo de búsqueda rápida"
+            ]
+        );
+        assert_eq!(
+            err,
+            "Atajo global \"Shift+K\": añade Ctrl, Alt o la tecla Windows/Comando"
+        );
     }
 
     #[test]

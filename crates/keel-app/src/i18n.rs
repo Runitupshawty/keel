@@ -199,7 +199,10 @@ mod tests {
                 // keymap.rs: command ids ("tab.new") look like keys.
                 let command = commands.iter().any(|c| c.id == key)
                     || crate::keymap::PLATFORM_ONLY_COMMANDS.contains(&key);
-                if tables.contains(&c[1]) && &c[1] != "language" && !command {
+                // color_theme.rs: VS Code color ids such as panel.background look like keys.
+                let vscode =
+                    path.file_stem().is_some_and(|s| s == "color_theme") && &c[1] != "color_theme";
+                if tables.contains(&c[1]) && &c[1] != "language" && !command && !vscode {
                     used += 1;
                     assert!(
                         langs()[0].strings.contains_key(key),
