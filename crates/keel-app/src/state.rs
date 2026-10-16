@@ -2589,6 +2589,17 @@ impl AppState {
                 if paths.is_empty() || from.as_ref().is_some_and(|(_, dir)| *dir == dst) {
                     return;
                 }
+                if self.tab(p).filelist.is_some() {
+                    // A drop on a file list adds rows; it never copies or moves files.
+                    let local: Vec<_> = paths.iter().filter_map(VPath::to_local_path).collect();
+                    if local.len() < paths.len() {
+                        self.toasts.error(tr("menu.add_local_only"));
+                    }
+                    if !local.is_empty() {
+                        self.add_paths(p, local);
+                    }
+                    return;
+                }
                 if self.tab(p).is_search() && self.tab(p).dir == dst {
                     return self.toasts.error(tr("state.drop_on_folder"));
                 }

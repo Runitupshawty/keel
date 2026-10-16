@@ -254,7 +254,38 @@ pub fn dialog_ui(ui: &mut egui::Ui, d: &mut ExportDialog, cancel: &mut bool) -> 
     out
 }
 
+/// `paths` read from disk on this (worker) thread and sent to pane `p` as rows for `list`.
+fn send_added(
+    p: usize,
+    list: Arc<FileListSearcher>,
+    paths: &[PathBuf],
+    tx: &crossbeam_channel::Sender<Msg>,
+    ctx: &egui::Context,
+) {
+    let (entries, failed) = disk_entries(paths);
+    let msg = FileListMsg::Add {
+        pane: p,
+        list,
+        entries,
+        failed,
+    };
+    worker::send(tx, ctx, Msg::FileList(msg));
+}
+
 impl AppState {
+    /// Adds `paths` as rows of pane `p`'s file list, like Add files… (dropped files).
+    pub fn add_paths(&mut self, p: usize, paths: Vec<PathBuf>) {
+        let Some(list) = self.tab(p).filelist.clone() else {
+            return self.toasts.error(tr("menu.not_a_list"));
+        };
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        if !worker::spawn("keel-filelist-add", move || {
+            send_added(p, list, &paths, &tx, &ctx)
+        }) {
+            self.toasts.error(tr("menu.add_failed"));
+        }
+    }
+
     pub fn filelist_cmd(&mut self, p: usize, cmd: FileListCmd) {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         match cmd {
@@ -362,17 +393,9 @@ impl AppState {
                         }
                         d.pick_files()
                     });
-                    let Some(paths) = picked else {
-                        return;
-                    };
-                    let (entries, failed) = disk_entries(&paths);
-                    let msg = FileListMsg::Add {
-                        pane: p,
-                        list,
-                        entries,
-                        failed,
-                    };
-                    worker::send(&tx, &ctx, Msg::FileList(msg));
+                    if let Some(paths) = picked {
+                        send_added(p, list, &paths, &tx, &ctx);
+                    }
                 });
             }
             FileListCmd::Import => {
@@ -1347,6 +1370,78 @@ mod tests {
         }));
         searched(state);
         state.tab(0).filelist.as_ref().unwrap().list().entries.len()
+    }
+
+    /// A `files.txt` list of one path opened as tab 0, and two files dropped on it from
+    /// another folder (as from another app); the list's length after the add arrives.
+    fn dropped(d: &Dir) -> (AppState, Vec<PathBuf>, usize) {
+        let (mut state, _) = opened_text(d, "files.txt", "/nowhere/old.bin\n");
+        let src = d.0.join("src");
+        std::fs::create_dir(&src).unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin"].iter().map(|n| src.join(n)).collect();
+        for p in &paths {
+            std::fs::write(p, b"12345").unwrap();
+        }
+        let dst = state.tab(0).dir.clone();
+        let drop = Action::Drop {
+            paths: paths.iter().map(VPath::local).collect(),
+            from: None,
+            dst,
+        };
+        state.run(0, drop);
+        loaded(&mut state);
+        searched(&mut state);
+        let n = state.tab(0).filelist.as_ref().unwrap().list().entries.len();
+        (state, paths, n)
+    }
+
+    #[test]
+    fn dropping_files_on_a_file_list_tab_adds_them() {
+        let d = Dir::new("drop");
+        let (state, _, n) = dropped(&d);
+        assert_eq!(n, 3);
+        assert!(state.tab(0).filelist_edited);
+        assert_eq!(last_toast(&state).0, "Added 2 rows to the list");
+    }
+
+    #[test]
+    fn a_drop_on_a_file_list_tab_never_copies_files() {
+        let d = Dir::new("drop-nocopy");
+        let (mut state, paths, _) = dropped(&d);
+        while let Ok(msg) = state.rx.recv_timeout(Duration::from_millis(300)) {
+            let plan = matches!(msg, Msg::Planned { .. } | Msg::PlanFailed { .. });
+            assert!(!plan, "a transfer was planned");
+            state.apply(msg);
+        }
+        for p in &paths {
+            assert!(!d.0.join(p.file_name().unwrap()).exists());
+            assert!(p.exists());
+        }
+    }
+
+    #[test]
+    fn remote_drops_on_a_file_list_tab_are_refused() {
+        let d = Dir::new("drop-remote");
+        let (mut state, _) = opened_text(&d, "files.txt", "/nowhere/old.bin\n");
+        let dst = state.tab(0).dir.clone();
+        let remote = VPath::parse("sftp://host/home/a.bin").unwrap();
+        state.run(
+            0,
+            Action::Drop {
+                paths: vec![remote],
+                from: None,
+                dst,
+            },
+        );
+        let (text, level) = last_toast(&state);
+        assert_eq!(text, tr("menu.add_local_only"));
+        assert_eq!(level, crate::toast::Level::Error);
+        no_filelist_msg(&mut state);
+        assert_eq!(
+            state.tab(0).filelist.as_ref().unwrap().list().entries.len(),
+            1
+        );
+        assert!(!state.tab(0).filelist_edited);
     }
 
     #[test]
