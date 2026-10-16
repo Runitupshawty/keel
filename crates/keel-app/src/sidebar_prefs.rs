@@ -125,6 +125,16 @@ pub enum Section {
 }
 
 impl Section {
+    /// The default order, top to bottom.
+    pub const ALL: [Section; 6] = [
+        Section::Favorites,
+        Section::Locations,
+        Section::Library,
+        Section::Collections,
+        Section::Bookmarks,
+        Section::Tags,
+    ];
+
     pub fn title(self) -> &'static str {
         match self {
             Section::Favorites => "Favorites",
@@ -147,6 +157,10 @@ pub struct SidebarSettings {
     /// Sections collapsed with their header's Hide.
     #[serde(deserialize_with = "lenient")]
     pub hidden: Vec<Section>,
+    /// The sections' order (right-click a header: Move section up / down); empty = the
+    /// default order.
+    #[serde(deserialize_with = "lenient")]
+    pub order: Vec<Section>,
     /// The active Space's name; "" = the default Favorites list.
     pub space: String,
     /// The Spaces not shown now (the default list, named "", is here while another is
@@ -155,13 +169,17 @@ pub struct SidebarSettings {
     pub spaces: Vec<Space>,
 }
 
-/// A named Favorites list (Backlog 7, Spaces). The active one's rows are in
-/// `SidebarSettings::favorites`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// A named Favorites list with its own layout (Backlog 7, Spaces). The active one's rows,
+/// collapsed sections and order are in `SidebarSettings`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Space {
     pub name: String,
     #[serde(default, deserialize_with = "lenient")]
     pub favorites: Vec<Favorite>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub hidden: Vec<Section>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub order: Vec<Section>,
 }
 
 impl Default for SidebarSettings {
@@ -169,6 +187,7 @@ impl Default for SidebarSettings {
         Self {
             favorites: seeds(),
             hidden: Vec::new(),
+            order: Vec::new(),
             space: String::new(),
             spaces: Vec::new(),
         }
@@ -290,15 +309,13 @@ impl SidebarSettings {
         if name == self.space {
             return false;
         }
-        let favorites = match self.spaces.iter().position(|sp| sp.name == name) {
-            Some(i) => self.spaces.remove(i).favorites,
-            None if name.is_empty() => Vec::new(),
+        let incoming = match self.spaces.iter().position(|sp| sp.name == name) {
+            Some(i) => self.spaces.remove(i),
+            None if name.is_empty() => Space::default(),
             None => return false,
         };
-        self.spaces.push(Space {
-            name: std::mem::take(&mut self.space),
-            favorites: std::mem::replace(&mut self.favorites, favorites),
-        });
+        let outgoing = self.take_space(incoming);
+        self.spaces.push(outgoing);
         self.space = name.to_owned();
         true
     }
@@ -314,7 +331,7 @@ impl SidebarSettings {
         self.normalize();
         self.spaces.push(Space {
             name: name.clone(),
-            favorites: Vec::new(),
+            ..Space::default()
         });
         self.switch_to(&name);
         name
@@ -351,9 +368,44 @@ impl SidebarSettings {
         }
         self.normalize();
         let i = self.spaces.iter().position(|sp| sp.name.is_empty());
-        self.favorites = i.map_or_else(Vec::new, |i| self.spaces.remove(i).favorites);
-        self.space.clear();
+        let default = i.map_or_else(Space::default, |i| self.spaces.remove(i));
+        self.take_space(default);
         true
+    }
+
+    /// Shows `sp`'s name, rows and layout; returns the one shown before.
+    fn take_space(&mut self, sp: Space) -> Space {
+        Space {
+            name: std::mem::replace(&mut self.space, sp.name),
+            favorites: std::mem::replace(&mut self.favorites, sp.favorites),
+            hidden: std::mem::replace(&mut self.hidden, sp.hidden),
+            order: std::mem::replace(&mut self.order, sp.order),
+        }
+    }
+
+    /// Every section once, in the user's order: the stored order without repeats, then
+    /// the sections it leaves out in the default order.
+    pub fn section_order(&self) -> Vec<Section> {
+        let mut order: Vec<Section> = Vec::new();
+        for s in self.order.iter().chain(Section::ALL.iter()) {
+            if !order.contains(s) {
+                order.push(*s);
+            }
+        }
+        order
+    }
+
+    /// Swaps `s` with the section above (`up`) or below it; nothing at either end.
+    pub fn move_section(&mut self, s: Section, up: bool) {
+        let mut order = self.section_order();
+        let Some(i) = order.iter().position(|o| *o == s) else {
+            return;
+        };
+        let j = if up { i.checked_sub(1) } else { Some(i + 1) };
+        if let Some(j) = j.filter(|j| *j < order.len()) {
+            order.swap(i, j);
+            self.order = order;
+        }
     }
 
     pub fn is_hidden(&self, s: Section) -> bool {
@@ -391,6 +443,8 @@ pub enum SidebarCmd {
     Move { from: usize, to: usize },
     /// A section header's Hide / Show.
     Toggle(Section),
+    /// A section header's Move section up / down.
+    MoveSection { section: Section, up: bool },
     /// Favorites back to the seeds.
     ResetFavorites,
     /// A new, empty Space, shown at once.
@@ -615,6 +669,7 @@ mod tests {
         s.spaces.push(Space {
             name: "Space 2".into(),
             favorites: seeds(),
+            ..Space::default()
         });
         assert_eq!(s.space_names(), ["", "Space 1", "Space 2", "Work"]);
         assert!(s.switch_to("Work"));
@@ -663,6 +718,80 @@ mod tests {
         assert!(old.sidebar.spaces.is_empty());
         assert_eq!(labels(&old.sidebar), ["Home"]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn section_order_drops_duplicates_and_appends_missing() {
+        let mut s = SidebarSettings::default();
+        assert_eq!(s.section_order(), Section::ALL);
+        s.order = vec![Section::Tags, Section::Library, Section::Tags];
+        use Section::*;
+        assert_eq!(
+            s.section_order(),
+            [Tags, Library, Favorites, Locations, Collections, Bookmarks]
+        );
+    }
+
+    #[test]
+    fn moving_a_section_changes_the_order_and_stops_at_the_ends() {
+        use Section::*;
+        let mut s = SidebarSettings::default();
+        s.move_section(Favorites, true);
+        s.move_section(Tags, false);
+        assert!(s.order.is_empty(), "nothing moves past an end");
+        s.move_section(Library, true);
+        assert_eq!(
+            s.section_order(),
+            [Favorites, Library, Locations, Collections, Bookmarks, Tags]
+        );
+        s.move_section(Favorites, false);
+        assert_eq!(
+            s.order,
+            [Library, Favorites, Locations, Collections, Bookmarks, Tags]
+        );
+    }
+
+    #[test]
+    fn each_space_keeps_its_own_order_and_collapsed_sections() {
+        use Section::*;
+        let mut s = SidebarSettings::default();
+        s.new_space();
+        s.toggle(Locations);
+        s.move_section(Library, true);
+        let space1 = s.section_order();
+        assert_eq!(space1[..3], [Favorites, Library, Locations]);
+        assert!(s.switch_to(""));
+        assert!(!s.is_hidden(Locations));
+        assert_eq!(s.section_order(), Section::ALL);
+        s.toggle(Tags);
+        assert!(s.switch_to("Space 1"));
+        assert!(s.is_hidden(Locations) && !s.is_hidden(Tags));
+        assert_eq!(s.section_order(), space1);
+        // A new Space starts with the default layout; deleting it shows the default
+        // list's own.
+        s.new_space();
+        assert!(s.hidden.is_empty() && s.order.is_empty());
+        s.toggle(Bookmarks);
+        assert!(s.delete_space());
+        assert_eq!(s.hidden, [Tags]);
+        assert_eq!(s.section_order(), Section::ALL);
+    }
+
+    #[test]
+    fn old_sidebar_config_without_order_or_space_layout_loads() {
+        let text = "[sidebar]\nhidden = [\"tags\"]\nspace = \"Work\"\n\
+                    [[sidebar.favorites]]\nplace = \"home\"\n\
+                    [[sidebar.spaces]]\nname = \"\"\n\
+                    [[sidebar.spaces.favorites]]\nplace = \"desktop\"\n";
+        let (s, dropped) = crate::settings::parse_lenient(text).unwrap();
+        assert!(dropped.is_empty());
+        let mut s = s.sidebar;
+        assert_eq!(s.section_order(), Section::ALL);
+        assert_eq!(s.hidden, [Section::Tags]);
+        assert!(s.switch_to(""));
+        assert_eq!(labels(&s), ["Desktop"]);
+        assert!(s.hidden.is_empty());
+        assert_eq!(s.section_order(), Section::ALL);
     }
 
     #[test]

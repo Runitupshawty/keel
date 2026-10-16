@@ -179,6 +179,8 @@ rename_space = "Rename Space…"
 delete_space = "Delete Space"
 space_name_taken = "Another Space already has that name"
 space_name_invalid = "A Space name needs 1 to 64 characters, with no spaces at either end"
+move_section_up = "Move section up"
+move_section_down = "Move section down"
 
 [settings]
 title = "Settings"
