@@ -167,7 +167,7 @@ pub struct Node {
     /// When each device's last `NetEvent::Request` went out.
     request_events: Mutex<std::collections::HashMap<PeerId, std::time::Instant>>,
     /// Spacedrop: incoming offers by device and drop id.
-    pub(crate) drops: Mutex<crate::spacedrop::Drops>,
+    pub(crate) drops: Arc<Mutex<crate::spacedrop::Drops>>,
     /// Library sync: who it is on with, pulls under way, each device's budget.
     pub(crate) sync: Mutex<crate::sync::SyncState>,
     /// Wakes the sync loop (a device connected, or sync was turned on).
@@ -236,7 +236,7 @@ impl Node {
             pairing: tokio::sync::Mutex::new(None),
             subscribers: Mutex::new(Vec::new()),
             request_events: Mutex::default(),
-            drops: Mutex::default(),
+            drops: Arc::default(),
             sync: Mutex::default(),
             sync_wake: Arc::default(),
         });
