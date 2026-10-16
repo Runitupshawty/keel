@@ -105,6 +105,35 @@ impl std::error::Error for Refused {}
 /// What a sync from `src` to `dst` would do. Reads both trees; writes nothing. A
 /// [`Refused`] error means the folders themselves are unusable.
 pub fn preview(src: &Path, dst: &Path, mode: Mode, cancel: &AtomicBool) -> anyhow::Result<Preview> {
+    preview_excluding(src, dst, mode, &[], cancel)
+}
+
+/// Names compared without case here, as the file system does by default.
+const CASE_BLIND: bool = cfg!(any(windows, target_os = "macos"));
+
+/// [`preview`], leaving out every entry whose name (on either side, at any depth) matches
+/// one of `exclude` (`*` any run, `?` one character): no step, not walked, and never
+/// deleted by a mirror. Empty patterns are ignored; a pattern with a path separator is
+/// [`Refused`].
+pub fn preview_excluding(
+    src: &Path,
+    dst: &Path,
+    mode: Mode,
+    exclude: &[String],
+    cancel: &AtomicBool,
+) -> anyhow::Result<Preview> {
+    let mut patterns = Vec::new();
+    for x in exclude.iter().filter(|x| !x.is_empty()) {
+        if x.contains(['/', '\\']) {
+            return Err(Refused(format!("--exclude matches names, not paths: {x}")).into());
+        }
+        let x = if CASE_BLIND {
+            x.to_lowercase()
+        } else {
+            x.clone()
+        };
+        patterns.push(x.chars().collect());
+    }
     let folder = |p: &Path| -> anyhow::Result<PathBuf> {
         let c = fs::canonicalize(p).map_err(|e| Refused(format!("{}: {e}", p.display())))?;
         if !c.is_dir() {
@@ -123,6 +152,7 @@ pub fn preview(src: &Path, dst: &Path, mode: Mode, cancel: &AtomicBool) -> anyho
     let mut w = Walk {
         mode,
         cancel,
+        exclude: patterns,
         out: Preview::default(),
     };
     w.both(&s, &d, Path::new(""))?;
@@ -188,6 +218,7 @@ const OTHER_SPELLING: &str = "the destination has this name in another spelling"
 struct Walk<'a> {
     mode: Mode,
     cancel: &'a AtomicBool,
+    exclude: Vec<Vec<char>>,
     out: Preview,
 }
 
@@ -206,6 +237,21 @@ impl Walk<'_> {
             return Err(anyhow!("operation cancelled"));
         }
         Ok(())
+    }
+
+    fn excluded(&self, name: &OsStr) -> bool {
+        if self.exclude.is_empty() {
+            return false;
+        }
+        let name = name.to_string_lossy();
+        let name: Vec<char> = if CASE_BLIND {
+            name.to_lowercase().chars().collect()
+        } else {
+            name.chars().collect()
+        };
+        self.exclude
+            .iter()
+            .any(|p| crate::du::filter::glob(p, &name))
     }
 
     fn skip(&mut self, rel: PathBuf, why: impl Into<String>) {
@@ -229,6 +275,9 @@ impl Walk<'_> {
         let mut other = BTreeSet::new();
         for (name, st) in &s {
             self.check()?;
+            if self.excluded(name) {
+                continue;
+            }
             let r = rel.join(name);
             let (sp, dp) = (src.join(name), dst.join(name));
             let st = match st {
@@ -279,6 +328,9 @@ impl Walk<'_> {
         if self.mode == Mode::Mirror {
             for (name, dt) in d.iter().filter(|(n, _)| !s.contains_key(*n)) {
                 self.check()?;
+                if self.excluded(name) {
+                    continue;
+                }
                 // Already listed once, under the source's spelling.
                 if !other.is_empty()
                     && fs::symlink_metadata(dst.join(name))
@@ -312,6 +364,9 @@ impl Walk<'_> {
         };
         for (name, st) in s {
             self.check()?;
+            if self.excluded(&name) {
+                continue;
+            }
             let r = rel.join(&name);
             match st {
                 Err(e) => self.skip(r, e.to_string()),
@@ -1224,5 +1279,69 @@ mod tests {
         assert_eq!(errors(&a), [("a.txt".into(), "no Trash here".into())]);
         assert_eq!((a.deleted, a.copied), (1, 1));
         assert_eq!(names(&d), ["a.txt", "z.txt"]);
+    }
+
+    fn run_excluding(src: &Path, dst: &Path, mode: Mode, x: &[&str]) -> anyhow::Result<Preview> {
+        let x: Vec<String> = x.iter().map(|x| x.to_string()).collect();
+        preview_excluding(src, dst, mode, &x, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn excluded_names_are_not_copied_or_walked() {
+        let (_t, s, d) = pair();
+        put(&s, "keep.txt", "k", 100);
+        put(&s, "skip.tmp", "s", 100);
+        put(&s, "node_modules/x.js", "x", 100);
+        put(&s, "sub/deep.tmp", "d", 100);
+        let plan = run_excluding(&s, &d, Mode::Copy, &["*.tmp", "", "node_modules"]).unwrap();
+        let rels: Vec<_> = plan.steps.iter().map(|s| s.rel().to_owned()).collect();
+        assert_eq!(rels, [p("keep.txt"), p("sub")]);
+        let a = apply(&s, &d, &plan, &AtomicBool::new(false)).unwrap();
+        assert_eq!(a.copied, 1);
+        assert!(d.join("keep.txt").exists());
+        assert!(!d.join("skip.tmp").exists() && !d.join("node_modules").exists());
+    }
+
+    #[test]
+    fn mirror_never_deletes_excluded_names() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "a", 100);
+        put(&d, "a.txt", "a", 100);
+        put(&d, "extra.log", "e", 100);
+        put(&d, "cache.tmp", "c", 100);
+        put(&d, "sub/old.tmp", "o", 100);
+        put(&s, "sub/new.txt", "n", 100);
+        let plan = run_excluding(&s, &d, Mode::Mirror, &["*.tmp"]).unwrap();
+        let deletes: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| matches!(s, Step::Delete { .. }))
+            .map(|s| s.rel().to_owned())
+            .collect();
+        assert_eq!(deletes, [p("extra.log")]);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn exclude_ignores_case_on_case_blind_platforms() {
+        let (_t, s, d) = pair();
+        put(&s, "a.tmp", "a", 100);
+        put(&s, "b.txt", "b", 100);
+        let plan = run_excluding(&s, &d, Mode::Copy, &["*.TMP"]).unwrap();
+        let rels: Vec<_> = plan.steps.iter().map(|s| s.rel().to_owned()).collect();
+        assert_eq!(rels, [p("b.txt")]);
+    }
+
+    #[test]
+    fn exclude_with_a_path_is_refused() {
+        let (_t, s, d) = pair();
+        for x in ["a/b", "a\\b"] {
+            let e = run_excluding(&s, &d, Mode::Copy, &[x]).unwrap_err();
+            assert!(e.downcast_ref::<Refused>().is_some(), "{e}");
+            assert_eq!(
+                e.to_string(),
+                format!("--exclude matches names, not paths: {x}")
+            );
+        }
     }
 }

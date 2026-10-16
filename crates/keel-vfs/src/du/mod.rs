@@ -32,7 +32,7 @@ pub mod export;
 #[cfg(test)]
 mod export_tests;
 mod file;
-mod filter;
+pub(crate) mod filter;
 pub mod mtp;
 pub mod report;
 mod sys;

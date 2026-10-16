@@ -151,7 +151,7 @@ pub(super) fn name_key(name: &str) -> String {
 }
 
 /// `*` matches any run of characters, `?` one; everything else itself.
-pub(super) fn glob(p: &[char], s: &[char]) -> bool {
+pub(crate) fn glob(p: &[char], s: &[char]) -> bool {
     let (mut pi, mut si) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while si < s.len() {

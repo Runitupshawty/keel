@@ -2,7 +2,8 @@
 //! mirror between two local folders would do, through `keel_vfs::folder_sync`; nothing is
 //! written. `keel folder-sync run <SRC> <DST>` runs the copy (new and changed files, never
 //! a delete); with `--mirror` it also replaces newer DST files and moves what SRC lacks to
-//! the Trash, never deleting for good. Names are shown with control characters escaped.
+//! the Trash, never deleting for good. `--exclude PATTERN` (repeatable) leaves out
+//! matching names on both sides. Names are shown with control characters escaped.
 
 use crate::cli::FolderSyncCmd;
 use crate::commands::{FAILED, OK, USAGE};
@@ -14,17 +15,22 @@ use std::sync::atomic::AtomicBool;
 
 pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
     let no = AtomicBool::new(false);
-    let (src, dst, mode, apply) = match cmd {
-        FolderSyncCmd::Preview { src, dst, mirror } => {
-            let mode = if mirror { Mode::Mirror } else { Mode::Copy };
-            (src, dst, mode, false)
-        }
-        FolderSyncCmd::Run { src, dst, mirror } => {
-            let mode = if mirror { Mode::Mirror } else { Mode::Copy };
-            (src, dst, mode, true)
-        }
+    let (src, dst, mirror, exclude, apply) = match cmd {
+        FolderSyncCmd::Preview {
+            src,
+            dst,
+            mirror,
+            exclude,
+        } => (src, dst, mirror, exclude, false),
+        FolderSyncCmd::Run {
+            src,
+            dst,
+            mirror,
+            exclude,
+        } => (src, dst, mirror, exclude, true),
     };
-    let done = folder_sync::preview(&src, &dst, mode, &no).and_then(|p| {
+    let mode = if mirror { Mode::Mirror } else { Mode::Copy };
+    let done = folder_sync::preview_excluding(&src, &dst, mode, &exclude, &no).and_then(|p| {
         let applied = match (apply, mode) {
             (false, _) => None,
             (true, Mode::Copy) => Some(folder_sync::apply(&src, &dst, &p, &no)?),
