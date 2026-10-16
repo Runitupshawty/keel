@@ -159,11 +159,7 @@ pub fn preview_excluding(
         if x.contains(['/', '\\']) {
             return Err(Refused(format!("--exclude matches names, not paths: {x}")).into());
         }
-        let x = if CASE_BLIND {
-            x.to_lowercase()
-        } else {
-            x.clone()
-        };
+        let x = if CASE_BLIND { fold(x) } else { x.clone() };
         patterns.push(x.chars().collect());
     }
     let folder = |p: &Path| -> anyhow::Result<PathBuf> {
@@ -196,7 +192,9 @@ const BOTH_SIDES: &str = "changed on both sides";
 
 /// Merges copy-mode previews `a` (SRC to DST) and `b` (DST to SRC) into a two-way one. A
 /// keep-newer step is dropped (it is the other side's update); an update on both sides
-/// (sizes differ, times within [`SLACK`]) becomes one [`BOTH_SIDES`] skip.
+/// (sizes differ, times within [`SLACK`]) becomes one [`BOTH_SIDES`] skip. A conflict both
+/// passes report (same rel, or [`OTHER_SPELLING`] under a folded-equal name) is listed
+/// once, as `a` (SRC's side) words it.
 fn two_way(a: Preview, b: Preview) -> Preview {
     let ups = |p: &Preview| -> BTreeSet<PathBuf> {
         p.steps
@@ -206,15 +204,29 @@ fn two_way(a: Preview, b: Preview) -> Preview {
             .collect()
     };
     let both: BTreeSet<PathBuf> = ups(&a).intersection(&ups(&b)).cloned().collect();
-    let mut steps = Vec::new();
+    let spelling = |rel: &Path| {
+        let name = rel.file_name().unwrap_or_default().to_string_lossy();
+        (rel.parent().map(Path::to_owned), fold(&name))
+    };
+    let mut a_skips = BTreeSet::new();
+    let mut a_spellings = BTreeSet::new();
     for s in &a.steps {
+        if let Step::Skip { rel, why } = s {
+            a_skips.insert(rel.clone());
+            if why == OTHER_SPELLING {
+                a_spellings.insert(spelling(rel));
+            }
+        }
+    }
+    let mut steps = Vec::new();
+    for s in a.steps {
         steps.push(match s {
             Step::KeepNewer { .. } => continue,
-            Step::Update { rel, .. } if both.contains(rel) => Step::Skip {
-                rel: rel.clone(),
+            Step::Update { rel, .. } if both.contains(&rel) => Step::Skip {
+                rel,
                 why: BOTH_SIDES.into(),
             },
-            s => s.clone(),
+            s => s,
         });
     }
     for s in b.steps {
@@ -233,7 +245,12 @@ fn two_way(a: Preview, b: Preview) -> Preview {
                 dst_modified,
             },
             Step::MakeFolder { rel } => Step::MakeFolderBack { rel },
-            Step::Skip { .. } if a.steps.contains(&s) => continue,
+            Step::Skip { ref rel, .. } if a_skips.contains(rel) => continue,
+            Step::Skip { ref rel, ref why }
+                if why == OTHER_SPELLING && a_spellings.contains(&spelling(rel)) =>
+            {
+                continue
+            }
             Step::Skip { .. } => s,
             // Copy mode makes no other steps; a keep-newer is `a`'s update.
             _ => continue,
@@ -304,6 +321,40 @@ fn ident(_m: &Metadata, name: &OsStr) -> Ident {
     name.to_string_lossy().to_lowercase()
 }
 
+/// A name as a case-blind disk compares it: lowercased, accents dropped.
+/// shortcut: folds accents away entirely (résumé matches resume) so exclusion over-matches,
+/// never under-matches; upgrade to real NFC normalization if a normalization crate is ever allowed.
+fn fold(s: &str) -> String {
+    s.chars()
+        .filter(|c| !is_combining(*c))
+        .map(strip_accent)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+// `is_combining`, `LATIN1`, `LATIN_EXT_A` and `strip_accent` are copied from keel-query's text.rs.
+fn is_combining(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+}
+
+/// Base letters of U+00C0..U+017F (`.` = no plain base letter, kept as is).
+const LATIN1: &[u8; 64] = b"AAAAAA.CEEEEIIIIDNOOOOO.OUUUUY..aaaaaa.ceeeeiiiidnooooo.ouuuuy.y";
+const LATIN_EXT_A: &[u8; 128] = b"AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIi..JjKk.LlLlLlLlLlNnNnNn...OoOoOo..RrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZz.";
+
+fn strip_accent(c: char) -> char {
+    let cp = c as u32;
+    let base = match cp {
+        0xc0..=0xff => LATIN1[(cp - 0xc0) as usize],
+        0x100..=0x17f => LATIN_EXT_A[(cp - 0x100) as usize],
+        _ => b'.',
+    };
+    if base == b'.' {
+        c
+    } else {
+        base as char
+    }
+}
+
 /// Not a regular file, folder or link: a FIFO, socket or device.
 fn special(t: &FileType) -> bool {
     !t.is_file() && !t.is_dir() && !t.is_symlink()
@@ -354,7 +405,7 @@ impl Walk<'_> {
         }
         let name = name.to_string_lossy();
         let name: Vec<char> = if CASE_BLIND {
-            name.to_lowercase().chars().collect()
+            fold(&name).chars().collect()
         } else {
             name.chars().collect()
         };
@@ -1649,6 +1700,71 @@ mod tests {
         let rels: Vec<_> = got.steps.iter().map(|s| s.rel().to_owned()).collect();
         assert!(rels.contains(&p("extra.txt")) && rels.contains(&p("gone/old.txt")));
         assert!(rels.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn two_way_lists_a_folder_file_conflict_once() {
+        let (_t, s, d) = pair();
+        fs::create_dir(s.join("x")).unwrap();
+        put(&d, "x", "file", 100);
+        let got = run(&s, &d, Mode::TwoWay);
+        assert_eq!(
+            got.steps,
+            vec![Step::Skip {
+                rel: p("x"),
+                why: "a file in the destination has this folder's name".into()
+            }]
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn two_way_lists_another_spelling_once() {
+        let (_t, s, d) = pair();
+        put(&s, "Foo.txt", "a", 100);
+        put(&d, "foo.txt", "b", 100);
+        if !d.join("FOO.txt").exists() {
+            return; // a case-sensitive temp volume makes no other-spelling skip
+        }
+        let got = run(&s, &d, Mode::TwoWay);
+        assert_eq!(
+            got.steps,
+            vec![Step::Skip {
+                rel: p("Foo.txt"),
+                why: OTHER_SPELLING.into()
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_way_keeps_a_link_skip_once() {
+        let (_t, s, d) = pair();
+        std::os::unix::fs::symlink("nowhere", s.join("l")).unwrap();
+        std::os::unix::fs::symlink("nowhere", d.join("l")).unwrap();
+        let got = run(&s, &d, Mode::TwoWay);
+        assert_eq!(
+            got.steps,
+            vec![Step::Skip {
+                rel: p("l"),
+                why: "link".into()
+            }]
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn exclude_matches_nfd_names_with_an_nfc_pattern() {
+        let (_t, s, d) = pair();
+        put(&d, "Re\u{301}sume\u{301}.pdf", "cv", 100);
+        let x = ["R\u{e9}sum\u{e9}*"];
+        let plan = run_excluding(&s, &d, Mode::Mirror, &x).unwrap();
+        assert!(!plan.steps.iter().any(|s| matches!(s, Step::Delete { .. })));
+        let plan = run_excluding(&s, &d, Mode::TwoWay, &x).unwrap();
+        assert!(!plan
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::CopyBack { .. })));
     }
 
     #[test]
