@@ -55,6 +55,9 @@ pub enum FileListCmd {
     RenameColumn(usize),
     /// Name the active file list tab's extra column at this index.
     SetColumnName(usize, String),
+    /// Swap the active file list tab's extra column at this index with its right (true) or
+    /// left (false) neighbour.
+    MoveColumn(usize, bool),
     /// Ask for the name of a new, empty extra column for the active file list tab's list.
     AddColumn,
     /// Append an empty extra column with this name to the active file list tab's list.
@@ -499,6 +502,20 @@ impl AppState {
                 self.toasts
                     .info(tr("menu.removed_column").replace("{name}", &name));
             }
+            FileListCmd::MoveColumn(i, right) => {
+                let Some(old) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                match move_column(old.list(), i, right) {
+                    Ok(list) => {
+                        let name = list.columns[if right { i + 1 } else { i - 1 }].clone();
+                        replace_list(self.tab_mut(p), list);
+                        self.toasts
+                            .info(tr("menu.moved_column").replace("{name}", &name));
+                    }
+                    Err(key) => self.toasts.error(tr(key)),
+                }
+            }
             FileListCmd::RenameColumn(i) => {
                 let Some(list) = self.tab(p).filelist.clone() else {
                     return self.toasts.error(tr("menu.not_a_list"));
@@ -859,6 +876,39 @@ fn drop_column(list: &FileList, i: usize) -> FileList {
         kind: list.kind,
         lossy: list.lossy.clone(),
     }
+}
+
+/// `list` with its extra column `i` swapped with its right (`right`) or left neighbour, in the
+/// header and every row; kind and lossiness kept.
+fn move_column(list: &FileList, i: usize, right: bool) -> Result<FileList, &'static str> {
+    let j = if right {
+        i.checked_add(1)
+    } else {
+        i.checked_sub(1)
+    };
+    let Some(j) = j.filter(|&j| i < list.columns.len() && j < list.columns.len()) else {
+        return Err("menu.no_such_column");
+    };
+    let mut columns = list.columns.clone();
+    columns.swap(i, j);
+    let entries = (list.entries.iter())
+        .map(|e| {
+            let mut e = e.clone();
+            // A short row holding one of the two values is padded so it moves with its column.
+            if e.extra.len() > i.min(j) {
+                e.extra
+                    .resize(e.extra.len().max(i.max(j) + 1), String::new());
+                e.extra.swap(i, j);
+            }
+            e
+        })
+        .collect();
+    Ok(FileList {
+        columns,
+        entries,
+        kind: list.kind,
+        lossy: list.lossy.clone(),
+    })
 }
 
 /// Header names keel-search's file list reader takes as a row's own value (path, name, size,
@@ -2538,6 +2588,81 @@ mod tests {
         assert_eq!(out.entries[1].extra, ["two"]);
         assert_eq!(out.kind, list.kind);
         assert_eq!(out.lossy.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn move_column_swaps_header_and_values_and_marks_the_list_edited() {
+        let d = Dir::new("mv-col");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        state.run(0, Action::FileList(FileListCmd::MoveColumn(0, true)));
+        assert_eq!(last_toast(&state).0, "Moved the column Comment");
+        let tab = state.tab(0);
+        assert!(tab.filelist_edited);
+        let list = tab.filelist.as_ref().unwrap().list();
+        assert_eq!(list.columns, ["Owner", "Comment"]);
+        let extra: Vec<_> = list.entries.iter().map(|e| e.extra.clone()).collect();
+        assert_eq!(extra, [["ann", "one"], ["bob", "two"]]);
+        state.run(0, Action::FileList(FileListCmd::MoveColumn(1, false)));
+        let list = state.tab(0).filelist.as_ref().unwrap().list();
+        assert_eq!(list.columns, ["Comment", "Owner"]);
+        assert_eq!(list.entries[0].extra, ["one", "ann"]);
+    }
+
+    #[test]
+    fn move_column_pads_short_rows_so_values_stay_in_their_column() {
+        let text = "Filename,A,B,C\n/nowhere/a.txt,a1,b1,c1\n";
+        let mut list =
+            keel_search::filelist::read(text.as_bytes(), ListKind::Csv, &Limits::default())
+                .unwrap();
+        list.lossy = Some("why".into());
+        let row = list.entries[0].clone();
+        list.entries = vec![row.clone(), row.clone(), row];
+        list.entries[1].extra.truncate(1); // only A
+        list.entries[2].extra.truncate(2); // A and B
+        let out = move_column(&list, 1, true).unwrap();
+        assert_eq!(out.columns, ["A", "C", "B"]);
+        assert_eq!(out.entries[0].extra, ["a1", "c1", "b1"]);
+        // Neither B nor C: unchanged.
+        assert_eq!(out.entries[1].extra, ["a1"]);
+        // B only: padded, so b1 stays under B.
+        assert_eq!(out.entries[2].extra, ["a1", "", "b1"]);
+        assert_eq!((out.kind, out.lossy.as_deref()), (list.kind, Some("why")));
+        let out = move_column(&list, 1, false).unwrap();
+        assert_eq!(out.columns, ["B", "A", "C"]);
+        assert_eq!(out.entries[1].extra, ["", "a1"]);
+    }
+
+    #[test]
+    fn move_column_past_either_end_changes_nothing() {
+        let d = Dir::new("mv-col-range");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        let before = state.tab(0).filelist.clone().unwrap();
+        for (i, right) in [
+            (0, false),
+            (1, true),
+            (5, true),
+            (5, false),
+            (usize::MAX, true),
+        ] {
+            assert!(move_column(before.list(), i, right).is_err());
+            state.run(0, Action::FileList(FileListCmd::MoveColumn(i, right)));
+            assert_eq!(last_toast(&state).1, crate::toast::Level::Error);
+        }
+        let tab = state.tab(0);
+        assert!(!tab.filelist_edited);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    #[test]
+    fn moved_columns_save_and_read_back_in_the_new_order() {
+        let d = Dir::new("mv-col-save");
+        let (mut state, path) = opened_text(&d, "owners.csv", OWNERS);
+        state.run(0, Action::FileList(FileListCmd::MoveColumn(1, false)));
+        saved(&mut state);
+        let list = read_file(&path, &Limits::default()).unwrap();
+        assert_eq!(list.columns, ["Owner", "Comment"]);
+        assert_eq!(list.entries[0].extra, ["ann", "one"]);
+        assert_eq!(list.entries[1].extra, ["bob", "two"]);
     }
 
     #[test]
