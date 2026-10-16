@@ -1,12 +1,54 @@
-//! A file list as a search backend: the same query syntax as Keel's indexes (substring,
-//! `*` / `?` wildcards, `regex:`, `folder:`, `in:`), matched against the listed names,
-//! with the list's own sizes and dates. Nothing on disk is read.
+//! A file list as a search backend: Everything's search language (`keel-query`: wildcards,
+//! `regex:`, `size:`, `dm:`, `ext:`, `attrib:`, `!`, `|`, `< >`, `dupe:`, ...), evaluated
+//! against the list's own names, paths, sizes, dates and attributes. Nothing on disk is read.
 
-use crate::walkindex::{compile, eq_case};
+use keel_query::{DateProp, Props, Timestamp};
+
+use crate::walkindex::{eq_case, within_prefix};
 use crate::{Hit, Query, Searcher};
 
-use super::time::system_from_filetime;
-use super::FileList;
+use super::time::{system_from_filetime, unix_ms_from_filetime};
+use super::{Entry, FileList};
+
+/// A list row as keel-query sees it.
+struct Row<'a>(&'a Entry);
+
+impl Props for Row<'_> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn path(&self) -> &str {
+        &self.0.path
+    }
+    fn is_dir(&self) -> bool {
+        self.0.is_dir
+    }
+    fn size(&self) -> Option<u64> {
+        if self.0.is_dir {
+            None
+        } else {
+            self.0.size
+        }
+    }
+    fn allocated(&self) -> Option<u64> {
+        None
+    }
+    fn date(&self, which: DateProp) -> Option<Timestamp> {
+        match which {
+            DateProp::Modified => self.0.modified.map(unix_ms_from_filetime),
+            DateProp::Created => self.0.created.map(unix_ms_from_filetime),
+            _ => None,
+        }
+    }
+    fn attributes(&self) -> Option<u32> {
+        let dir_or_file = if self.0.is_dir {
+            keel_query::attr::DIRECTORY
+        } else {
+            keel_query::attr::ARCHIVE
+        };
+        Some(self.0.attributes.unwrap_or(dir_or_file))
+    }
+}
 
 /// Searches the entries of one file list.
 pub struct FileListSearcher {
@@ -50,39 +92,49 @@ impl FileListSearcher {
 }
 
 impl Searcher for FileListSearcher {
-    /// Every entry whose name matches, ranked like the index (exact name, then name
-    /// prefix, then the rest; by path within each); an empty query lists everything.
+    /// Every entry the query matches, ranked like the index (exact name, then name prefix,
+    /// then the rest; by path within each); an empty query lists everything.
     fn query(&self, q: &Query) -> anyhow::Result<Vec<Hit>> {
-        let m = compile(q)?;
+        let opts = keel_query::Options {
+            match_case: q.match_case,
+            match_diacritics: q.match_diacritics,
+            match_whole_words: q.whole_word,
+            match_path: q.match_path,
+            regex: q.regex,
+            whole_filename_wildcards: q.whole_filename_wildcards,
+            ..keel_query::Options::default()
+        };
+        let parsed = keel_query::parse(&q.text, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
         let max = self.cap.unwrap_or(q.max) as usize;
         if max == 0 {
             return Ok(Vec::new());
         }
+        let within = q.within.as_deref().map(within_prefix);
+        // The rows to search and their indexes in the list.
+        let (idx, rows): (Vec<usize>, Vec<Row>) = (self.list.entries.iter().enumerate())
+            .filter(|(_, e)| !q.folders_only || e.is_dir)
+            .filter(|(_, e)| {
+                (within.as_ref())
+                    .is_none_or(|w| e.path.replace('\\', "/").to_lowercase().starts_with(w))
+            })
+            .map(|(i, e)| (i, Row(e)))
+            .unzip();
+        // Exact name, then name prefix, only for one plain term (else path order).
+        let text = q.text.trim();
+        let literal = (!q.regex
+            && !text.is_empty()
+            && !text.contains(|c: char| c.is_whitespace() || ":|!<>*?\"".contains(c)))
+        .then_some(text);
         let mut found: Vec<(u8, usize)> = Vec::new();
-        for (i, e) in self.list.entries.iter().enumerate() {
-            if m.folders_only && !e.is_dir {
-                continue;
-            }
+        for pos in parsed.select(&rows, None)? {
+            let (i, e) = (idx[pos], rows[pos].0);
             let name = e.name();
-            if !m.scan.iter().chain(&m.rest).all(|re| re.is_match(name)) {
-                continue;
-            }
-            // Match path: every term against the full path instead (the terms are then
-            // not in `scan` / `rest`).
-            if !m.path.iter().all(|re| re.is_match(&e.path)) {
-                continue;
-            }
-            if let Some(within) = &m.within {
-                if !e.path.replace('\\', "/").to_lowercase().starts_with(within) {
-                    continue;
-                }
-            }
-            let quality = match &m.literal {
-                Some(lit) if eq_case(name, lit, m.match_case) => 0,
+            let quality = match literal {
+                Some(lit) if eq_case(name, lit, q.match_case) => 0,
                 Some(lit)
                     if name
                         .get(..lit.len())
-                        .is_some_and(|head| eq_case(head, lit, m.match_case)) =>
+                        .is_some_and(|head| eq_case(head, lit, q.match_case)) =>
                 {
                     1
                 }
