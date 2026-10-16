@@ -346,6 +346,14 @@ impl SidebarSettings {
         names
     }
 
+    /// The Space after the active one in `space_names` order, wrapping to the first; None
+    /// when there is only one.
+    pub fn next_space(&self) -> Option<String> {
+        let names = self.space_names();
+        let i = names.iter().position(|n| *n == self.space).unwrap_or(0);
+        (names.len() > 1).then(|| names[(i + 1) % names.len()].clone())
+    }
+
     /// Shows Space `name` ("" = the default list); false when it is unknown or already
     /// shown. A missing default list comes back empty.
     pub fn switch_to(&mut self, name: &str) -> bool {
@@ -500,6 +508,8 @@ pub enum SidebarCmd {
     NewSpace,
     /// Shows this Space ("" = the default Favorites).
     SwitchSpace(String),
+    /// Shows the Space after the active one in `space_names` order, wrapping.
+    NextSpace,
     /// Renames the active Space.
     RenameSpace(String),
     /// Deletes the active Space and shows the default Favorites.
@@ -544,6 +554,20 @@ mod tests {
 
     fn labels(s: &SidebarSettings) -> Vec<String> {
         s.favorites.iter().map(Favorite::label).collect()
+    }
+
+    #[test]
+    fn next_space_follows_menu_order_and_wraps() {
+        let mut s = SidebarSettings::default();
+        assert_eq!(s.next_space(), None, "only the default list");
+        s.new_space();
+        s.new_space();
+        assert_eq!(s.space, "Space 2");
+        assert_eq!(s.next_space(), Some(String::new()), "wraps to the first");
+        s.switch_to("");
+        assert_eq!(s.next_space().as_deref(), Some("Space 1"));
+        s.switch_to("Space 1");
+        assert_eq!(s.next_space().as_deref(), Some("Space 2"));
     }
 
     #[test]

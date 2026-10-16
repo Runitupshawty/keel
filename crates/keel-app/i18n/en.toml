@@ -2654,6 +2654,10 @@ rename = "Rename collection: {name}…"
 delete = "Delete collection: {name}…"
 new = "New collection…"
 
+[palette_spaces]
+switch_to = "Switch to Space: {name}"
+new = "New Space"
+
 [cloud_toasts]
 connected = "Connected to {label}"
 sign_in_expired = "{label}: the sign-in expired or was revoked"
