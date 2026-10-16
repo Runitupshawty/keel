@@ -147,6 +147,21 @@ pub struct SidebarSettings {
     /// Sections collapsed with their header's Hide.
     #[serde(deserialize_with = "lenient")]
     pub hidden: Vec<Section>,
+    /// The active Space's name; "" = the default Favorites list.
+    pub space: String,
+    /// The Spaces not shown now (the default list, named "", is here while another is
+    /// active).
+    #[serde(deserialize_with = "lenient")]
+    pub spaces: Vec<Space>,
+}
+
+/// A named Favorites list (Backlog 7, Spaces). The active one's rows are in
+/// `SidebarSettings::favorites`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Space {
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub favorites: Vec<Favorite>,
 }
 
 impl Default for SidebarSettings {
@@ -154,6 +169,8 @@ impl Default for SidebarSettings {
         Self {
             favorites: seeds(),
             hidden: Vec::new(),
+            space: String::new(),
+            spaces: Vec::new(),
         }
     }
 }
@@ -240,6 +257,105 @@ impl SidebarSettings {
         at
     }
 
+    /// Drops stored Spaces that repeat the active one's name or an earlier one's (a
+    /// hand-edited config), so each name is one list.
+    fn normalize(&mut self) {
+        let mut seen = vec![self.space.to_lowercase()];
+        self.spaces.retain(|sp| {
+            let key = sp.name.to_lowercase();
+            let new = !seen.contains(&key);
+            seen.push(key);
+            new
+        });
+    }
+
+    /// Every Space's name: "" (the default Favorites) first, then the rest sorted
+    /// case-insensitively, the active one included.
+    pub fn space_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = (self.spaces.iter().map(|sp| &sp.name))
+            .chain([&self.space])
+            .filter(|n| !n.is_empty())
+            .cloned()
+            .collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup_by_key(|n| n.to_lowercase());
+        names.insert(0, String::new());
+        names
+    }
+
+    /// Shows Space `name` ("" = the default list); false when it is unknown or already
+    /// shown. A missing default list comes back empty.
+    pub fn switch_to(&mut self, name: &str) -> bool {
+        self.normalize();
+        if name == self.space {
+            return false;
+        }
+        let favorites = match self.spaces.iter().position(|sp| sp.name == name) {
+            Some(i) => self.spaces.remove(i).favorites,
+            None if name.is_empty() => Vec::new(),
+            None => return false,
+        };
+        self.spaces.push(Space {
+            name: std::mem::take(&mut self.space),
+            favorites: std::mem::replace(&mut self.favorites, favorites),
+        });
+        self.space = name.to_owned();
+        true
+    }
+
+    /// A new, empty Space named "Space N" (the first N free), shown at once. Returns its
+    /// name.
+    pub fn new_space(&mut self) -> String {
+        let taken = self.space_names();
+        let name = (1..)
+            .map(|n| format!("Space {n}"))
+            .find(|n| !taken.iter().any(|t| t.eq_ignore_ascii_case(n)))
+            .expect("a free number");
+        self.normalize();
+        self.spaces.push(Space {
+            name: name.clone(),
+            favorites: Vec::new(),
+        });
+        self.switch_to(&name);
+        name
+    }
+
+    /// Why `name` cannot be the active Space's new name (an i18n key), or Ok.
+    pub fn check_space_name(&self, name: &str) -> Result<(), &'static str> {
+        if self.space.is_empty()
+            || name.is_empty()
+            || name != name.trim()
+            || name.chars().count() > 64
+        {
+            return Err("sidebar.space_name_invalid");
+        }
+        let lower = name.to_lowercase();
+        if (self.spaces.iter()).any(|sp| sp.name.to_lowercase() == lower) {
+            return Err("sidebar.space_name_taken");
+        }
+        Ok(())
+    }
+
+    /// Renames the active Space (never the default list); Err is an i18n key.
+    pub fn rename_space(&mut self, name: &str) -> Result<(), &'static str> {
+        self.normalize();
+        self.check_space_name(name)?;
+        self.space = name.to_owned();
+        Ok(())
+    }
+
+    /// Deletes the active Space (never the default list) and shows the default list.
+    pub fn delete_space(&mut self) -> bool {
+        if self.space.is_empty() {
+            return false;
+        }
+        self.normalize();
+        let i = self.spaces.iter().position(|sp| sp.name.is_empty());
+        self.favorites = i.map_or_else(Vec::new, |i| self.spaces.remove(i).favorites);
+        self.space.clear();
+        true
+    }
+
     pub fn is_hidden(&self, s: Section) -> bool {
         self.hidden.contains(&s)
     }
@@ -277,6 +393,14 @@ pub enum SidebarCmd {
     Toggle(Section),
     /// Favorites back to the seeds.
     ResetFavorites,
+    /// A new, empty Space, shown at once.
+    NewSpace,
+    /// Shows this Space ("" = the default Favorites).
+    SwitchSpace(String),
+    /// Renames the active Space.
+    RenameSpace(String),
+    /// Deletes the active Space and shows the default Favorites.
+    DeleteSpace,
     /// Eject the removable drive `name` (`"E:"`, or its mount point).
     Eject(String),
 }
@@ -341,7 +465,7 @@ mod tests {
                     place: Place::Documents,
                 },
             ],
-            hidden: Vec::new(),
+            ..SidebarSettings::default()
         };
         let work = VPath::local(root.join("Work"));
         let photos = VPath::local(root.join("Photos"));
@@ -435,6 +559,110 @@ mod tests {
         // No [sidebar] at all: the seeds.
         let (s, _) = crate::settings::parse_lenient("theme = \"light\"\n").unwrap();
         assert_eq!(s.sidebar, SidebarSettings::default());
+    }
+
+    #[test]
+    fn spaces_switch_keep_each_list() {
+        let root = temp("spaces");
+        let places = places(&root);
+        let mut s = SidebarSettings::default();
+        let work = VPath::local(root.join("Work"));
+        let photos = VPath::local(root.join("Photos"));
+        s.pin(work, None, &places);
+        let seeded = s.favorites.clone();
+        assert_eq!(s.new_space(), "Space 1");
+        assert_eq!(s.space, "Space 1");
+        assert!(s.favorites.is_empty(), "a new Space starts empty");
+        s.pin(photos, None, &places);
+        assert_eq!(labels(&s), ["Photos"]);
+        assert_eq!(s.space_names(), ["", "Space 1"]);
+        assert!(s.switch_to(""));
+        assert_eq!(s.favorites, seeded);
+        assert!(!s.switch_to(""), "already shown");
+        assert!(!s.switch_to("Nope"), "unknown");
+        assert!(s.switch_to("Space 1"));
+        assert_eq!(labels(&s), ["Photos"]);
+        assert_eq!(s.new_space(), "Space 2");
+        assert!(s.switch_to(""));
+        assert_eq!(s.favorites, seeded);
+        assert_eq!(s.space_names(), ["", "Space 1", "Space 2"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn space_names_are_unique_and_bounded() {
+        let mut s = SidebarSettings::default();
+        assert_eq!(s.rename_space("Work"), Err("sidebar.space_name_invalid"));
+        s.new_space();
+        s.new_space();
+        assert_eq!(s.space, "Space 2");
+        assert_eq!(s.rename_space("SPACE 1"), Err("sidebar.space_name_taken"));
+        assert_eq!(s.rename_space(""), Err("sidebar.space_name_invalid"));
+        assert_eq!(s.rename_space(" Work"), Err("sidebar.space_name_invalid"));
+        let long = "x".repeat(65);
+        assert_eq!(s.rename_space(&long), Err("sidebar.space_name_invalid"));
+        assert_eq!(s.rename_space(&long[..64]), Ok(()));
+        assert_eq!(s.rename_space("work"), Ok(()));
+        assert_eq!(
+            s.rename_space("Work"),
+            Ok(()),
+            "its own name in another case"
+        );
+        assert_eq!(s.space_names(), ["", "Space 1", "Work"]);
+        // "Space 2" is free again; "space 1" is taken in any case.
+        assert_eq!(s.new_space(), "Space 2");
+        // A hand-edited config repeating the active name keeps one list per name.
+        s.spaces.push(Space {
+            name: "Space 2".into(),
+            favorites: seeds(),
+        });
+        assert_eq!(s.space_names(), ["", "Space 1", "Space 2", "Work"]);
+        assert!(s.switch_to("Work"));
+        assert_eq!(s.spaces.iter().filter(|sp| sp.name == "Space 2").count(), 1);
+    }
+
+    #[test]
+    fn deleting_a_space_returns_to_favorites() {
+        let mut s = SidebarSettings::default();
+        assert!(!s.delete_space(), "the default list stays");
+        s.new_space();
+        s.favorites.push(Favorite::Place { place: Place::Home });
+        assert!(s.delete_space());
+        assert_eq!(s.space, "");
+        assert_eq!(s.favorites, seeds());
+        assert!(s.spaces.is_empty());
+        assert_eq!(s.space_names(), [""]);
+    }
+
+    #[test]
+    fn spaces_persist_in_the_profile() {
+        let root = temp("spaces-persist");
+        let path = root.join("config.toml");
+        let mut settings = Settings::default();
+        let s = &mut settings.sidebar;
+        s.new_space();
+        s.favorites
+            .push(Favorite::folder(VPath::local(root.join("Work"))));
+        s.rename_space("Work").unwrap();
+        s.new_space();
+        settings.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (loaded, dropped) = crate::settings::parse_lenient(&text).unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(loaded.sidebar, settings.sidebar);
+        let mut s = loaded.sidebar;
+        assert_eq!(s.space, "Space 1");
+        assert!(s.switch_to("Work"));
+        assert_eq!(labels(&s), ["Work"]);
+        assert!(s.switch_to(""));
+        assert_eq!(s.favorites, seeds());
+        // A config from before Spaces: the default list, no others.
+        let old = "[sidebar]\n[[sidebar.favorites]]\nplace = \"home\"\n";
+        let (old, _) = crate::settings::parse_lenient(old).unwrap();
+        assert_eq!(old.sidebar.space, "");
+        assert!(old.sidebar.spaces.is_empty());
+        assert_eq!(labels(&old.sidebar), ["Home"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -173,6 +173,12 @@ starting = "starting…"
 add_server = "Add server or cloud…"
 add_host = "Add SFTP or FTP host…"
 add_cloud = "Add cloud account…"
+spaces = "Spaces"
+new_space = "New Space"
+rename_space = "Rename Space…"
+delete_space = "Delete Space"
+space_name_taken = "Another Space already has that name"
+space_name_invalid = "A Space name needs 1 to 64 characters, with no spaces at either end"
 
 [settings]
 title = "Settings"

@@ -184,6 +184,8 @@ impl Sidebar {
                 menu_item(ui, tr("sidebar.restore_favorites"), out, || {
                     SidebarCmd::ResetFavorites
                 });
+                ui.separator();
+                spaces_menu(ui, prefs, out);
             };
             if header(ui, Section::Favorites, prefs, theme, out, fav_menu) {
                 self.favorites(ui, prefs, current, out);
@@ -545,7 +547,10 @@ fn header(
     menu: impl FnOnce(&mut egui::Ui, &mut Vec<Action>),
 ) -> bool {
     let open = !prefs.is_hidden(section);
-    let title = section_title(section);
+    let title = match section {
+        Section::Favorites if !prefs.space.is_empty() => prefs.space.as_str(),
+        _ => section_title(section),
+    };
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), HEADER_H));
     // The id is the English title: the same in every language.
     let r = ui.interact(
@@ -599,6 +604,62 @@ fn menu_item(
         out.push(Action::Sidebar(cmd()));
         ui.close_menu();
     }
+}
+
+/// The Favorites header's Spaces entries: switch, New Space, and for a named Space
+/// Rename (a field in the menu; Enter commits) and Delete.
+fn spaces_menu(ui: &mut egui::Ui, prefs: &SidebarSettings, out: &mut Vec<Action>) {
+    ui.menu_button(tr("sidebar.spaces"), |ui| {
+        for name in prefs.space_names() {
+            let label = match name.as_str() {
+                "" => tr("sidebar.favorites"),
+                n => n,
+            };
+            if ui.selectable_label(name == prefs.space, label).clicked() {
+                out.push(Action::Sidebar(SidebarCmd::SwitchSpace(name.clone())));
+                ui.close_menu();
+            }
+        }
+    });
+    menu_item(ui, tr("sidebar.new_space"), out, || SidebarCmd::NewSpace);
+    if prefs.space.is_empty() {
+        return;
+    }
+    ui.menu_button(tr("sidebar.rename_space"), |ui| {
+        // The draft lives in egui's memory, keyed by the name being changed.
+        let id = Id::new(("sidebar-space-rename", &prefs.space));
+        let mut text = ui.data(|d| d.get_temp::<String>(id));
+        let text = text.get_or_insert_with(|| prefs.space.clone());
+        let r = ui.add(
+            egui::TextEdit::singleline(text)
+                .desired_width(180.0)
+                .char_limit(64),
+        );
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, tr("sidebar.rename_space"))
+        });
+        let check = match *text == prefs.space {
+            true => Ok(()),
+            false => prefs.check_space_name(text),
+        };
+        if let Err(key) = check {
+            ui.colored_label(ui.visuals().error_fg_color, tr(key));
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter && check.is_ok() {
+            if *text != prefs.space {
+                out.push(Action::Sidebar(SidebarCmd::RenameSpace(text.clone())));
+            }
+            ui.data_mut(|d| d.remove::<String>(id));
+            ui.close_menu();
+        } else {
+            let text = text.clone();
+            ui.data_mut(|d| d.insert_temp(id, text));
+        }
+    });
+    menu_item(ui, tr("sidebar.delete_space"), out, || {
+        SidebarCmd::DeleteSpace
+    });
 }
 
 /// Add an SFTP / FTP host or a cloud account (Settings → Remotes / Cloud).
@@ -869,6 +930,20 @@ impl AppState {
             SidebarCmd::ResetFavorites => {
                 self.settings.sidebar.favorites = crate::sidebar_prefs::seeds();
             }
+            SidebarCmd::NewSpace => {
+                self.settings.sidebar.new_space();
+            }
+            SidebarCmd::SwitchSpace(name) => {
+                self.settings.sidebar.switch_to(&name);
+            }
+            SidebarCmd::RenameSpace(name) => {
+                if let Err(key) = self.settings.sidebar.rename_space(&name) {
+                    self.toasts.error(tr(key));
+                }
+            }
+            SidebarCmd::DeleteSpace => {
+                self.settings.sidebar.delete_space();
+            }
             SidebarCmd::Eject(name) => {
                 self.toasts.info(format!("Ejecting {name}…"));
                 if !spawn_eject(name, self.tx.clone(), self.ctx.clone()) {
@@ -1026,6 +1101,33 @@ mod tests {
         assert!(s.settings.sidebar.is_hidden(Section::Locations));
         cmd(&mut s, SidebarCmd::ResetFavorites);
         assert_eq!(s.settings.sidebar.favorites, crate::sidebar_prefs::seeds());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// New Space from the Favorites header's menu: an empty list, shown at once; the
+    /// other commands switch, rename and delete it.
+    #[test]
+    fn new_space_from_the_menu_command_starts_empty() {
+        let tmp = std::env::temp_dir().join(format!("keel-sidebar-space-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut s = state(&tmp);
+        let cmd = |s: &mut AppState, c: SidebarCmd| s.run(0, Action::Sidebar(c));
+        let home = s.settings.sidebar.favorites.clone();
+        cmd(&mut s, SidebarCmd::NewSpace);
+        assert_eq!(s.settings.sidebar.space, "Space 1");
+        assert!(s.settings.sidebar.favorites.is_empty());
+        cmd(&mut s, SidebarCmd::RenameSpace("Work".into()));
+        assert_eq!(s.settings.sidebar.space, "Work");
+        cmd(&mut s, SidebarCmd::RenameSpace(String::new()));
+        assert_eq!(s.settings.sidebar.space, "Work", "refused, with a toast");
+        assert!(!s.toasts.list.is_empty());
+        cmd(&mut s, SidebarCmd::SwitchSpace(String::new()));
+        assert_eq!(s.settings.sidebar.favorites, home);
+        cmd(&mut s, SidebarCmd::SwitchSpace("Work".into()));
+        cmd(&mut s, SidebarCmd::DeleteSpace);
+        assert_eq!(s.settings.sidebar.space, "");
+        assert_eq!(s.settings.sidebar.favorites, home);
+        assert_eq!(s.settings.sidebar.space_names(), [""]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
