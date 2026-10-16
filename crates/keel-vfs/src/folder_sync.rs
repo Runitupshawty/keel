@@ -214,6 +214,18 @@ fn special(t: &FileType) -> bool {
 
 const SPECIAL: &str = "not a regular file";
 const OTHER_SPELLING: &str = "the destination has this name in another spelling";
+const HARD_LINK: &str = "a hard link to an entry listed under another spelling";
+
+/// A file with more than one name (folders always count their subfolders' `..`).
+#[cfg(unix)]
+fn hard_linked(m: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    !m.is_dir() && m.nlink() > 1
+}
+#[cfg(not(unix))]
+fn hard_linked(_m: &Metadata) -> bool {
+    false
+}
 
 struct Walk<'a> {
     mode: Mode,
@@ -331,14 +343,20 @@ impl Walk<'_> {
                 if self.excluded(name) {
                     continue;
                 }
-                // Already listed once, under the source's spelling.
-                if !other.is_empty()
-                    && fs::symlink_metadata(dst.join(name))
-                        .is_ok_and(|m| other.contains(&ident(&m, name)))
-                {
-                    continue;
-                }
                 let r = rel.join(name);
+                // Already listed once, under the source's spelling. A hard link shares that
+                // identity under its own name: report it, never delete it, never hide it.
+                if !other.is_empty() {
+                    if let Some(m) = fs::symlink_metadata(dst.join(name))
+                        .ok()
+                        .filter(|m| other.contains(&ident(m, name)))
+                    {
+                        if hard_linked(&m) {
+                            self.skip(r, HARD_LINK);
+                        }
+                        continue;
+                    }
+                }
                 match dt {
                     Err(e) => self.skip(r, e.to_string()),
                     Ok(t) if t.is_symlink() => self.skip(r, "link"),
@@ -563,16 +581,13 @@ fn real_dirs(root: &Path, rel: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Makes a folder the preview found missing. Something already there, even a folder, is a
+/// failure: on a case-blind DST it may be `A/` just made for SRC's `a/`, and writing `a/...`
+/// into it would merge two folders.
 fn make_folder(p: &Path) -> anyhow::Result<()> {
     match fs::create_dir(p) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if fs::symlink_metadata(p)?.is_dir() {
-                Ok(())
-            } else {
-                Err(anyhow!(
-                    "something that is not a folder appeared since the preview"
-                ))
-            }
+            Err(anyhow!("something appeared at this name since the preview"))
         }
         r => Ok(r?),
     }
@@ -961,6 +976,43 @@ mod tests {
     #[test]
     fn mirror_never_deletes_a_name_the_source_has_in_another_normalization() {
         other_spelling("caf\u{e9}.txt", "cafe\u{301}.txt");
+    }
+
+    #[test]
+    fn make_folder_fails_when_the_folder_appeared_since_the_preview() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        fs::create_dir(&a).unwrap();
+        let e = make_folder(&a).unwrap_err();
+        assert!(e.to_string().contains("appeared"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mirror_reports_a_hard_link_the_source_lacks() {
+        let (t, s, d) = pair();
+        fs::write(t.path().join("a"), "").unwrap();
+        if !t.path().join("A").exists() {
+            // The temp volume tells case apart: no other spelling to find.
+            return;
+        }
+        put(&s, "Y.txt", "src", 100);
+        put(&d, "y.txt", "dst", 100);
+        fs::hard_link(d.join("y.txt"), d.join("z.txt")).unwrap();
+        let steps = run(&s, &d, Mode::Mirror).steps;
+        assert!(
+            steps.contains(&Step::Skip {
+                rel: p("z.txt"),
+                why: HARD_LINK.into()
+            }),
+            "{steps:?}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, Step::Delete { rel, .. } if rel == &p("z.txt"))),
+            "{steps:?}"
+        );
     }
 
     fn names(root: &Path) -> Vec<String> {

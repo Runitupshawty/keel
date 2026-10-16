@@ -35,7 +35,7 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             (false, _) => None,
             (true, Mode::Copy) => Some(folder_sync::apply(&src, &dst, &p, &no)?),
             (true, Mode::Mirror) => Some(folder_sync::apply_with(&src, &dst, &p, &no, &|p| {
-                keel_vfs::local::trash(&keel_vfs::VPath::local(p)).map(|_| ())
+                keel_vfs::local::trash_local(p).map(|_| ())
             })?),
         };
         Ok((p, applied))

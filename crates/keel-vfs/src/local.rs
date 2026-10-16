@@ -127,6 +127,13 @@ pub fn trash(p: &VPath) -> Result<Option<PathBuf>> {
     trash_path(&local(p)?).with_context(|| format!("{TRASH_FAILED}: {}", p.display()))
 }
 
+/// [`trash`] for a plain local path, kept byte for byte: a name that is not UTF-8 never
+/// goes through a lossy [`VPath`] that could point at a different file.
+pub fn trash_local(path: &Path) -> Result<Option<PathBuf>> {
+    trash_path(&std::path::absolute(path)?)
+        .with_context(|| format!("{TRASH_FAILED}: {}", path.display()))
+}
+
 /// Deletes local `p` for good: a folder with everything in it, a link itself (never what
 /// it points to). Only for places with no Recycle Bin or Trash (WSL folders), after the
 /// user was told it is permanent.
@@ -723,5 +730,24 @@ mod delete_tests {
             keep.join("sub").join("b.txt").exists(),
             "a junction's target stays"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod trash_local_tests {
+    use super::trash_local;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn trash_local_keeps_a_name_that_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join(OsStr::from_bytes(b"x\xff"));
+        let lossy = dir.path().join("x\u{fffd}");
+        std::fs::write(&raw, b"go").unwrap();
+        std::fs::write(&lossy, b"keep me").unwrap();
+        // CI may have no Trash, so an error is fine; the lossy spelling must never be hit.
+        let _ = trash_local(&raw);
+        assert!(lossy.exists(), "the U+FFFD sibling must survive");
     }
 }
