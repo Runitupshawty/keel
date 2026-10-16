@@ -904,3 +904,121 @@ fn plain_text_drops_controls_and_caps_length() {
     assert_eq!(plain_text("ééééé", 3), "ééé…");
     assert_eq!(plain_text("abc", 3), "abc");
 }
+
+fn tag_op(uid: &str, name: &str, parent: Option<&str>) -> SyncOp {
+    SyncOp::Tag {
+        uid: uid.into(),
+        name: name.into(),
+        color: None,
+        parent: parent.map(Into::into),
+    }
+}
+
+fn exec(lib: &Library, sql: &str) {
+    lib.shared.db.get().unwrap().execute(sql, []).unwrap();
+}
+
+#[test]
+fn a_failed_apply_is_retried_on_the_next_pull() {
+    let b = device("devb", &[]);
+    let page = page_of(vec![entry(1, 1, tag_op("boom1", "Boom", None))]);
+    exec(
+        &b.lib,
+        "CREATE TRIGGER no_boom BEFORE INSERT ON tag WHEN NEW.name = 'Boom'
+         BEGIN SELECT RAISE(ABORT, 'boom'); END",
+    );
+    assert!(b.lib.sync_apply("deva", &page).is_err());
+    assert_eq!(b.lib.sync_since("deva").unwrap(), 0);
+    exec(&b.lib, "DROP TRIGGER no_boom");
+    let done = b.lib.sync_apply("deva", &page).unwrap();
+    assert_eq!((done.applied, done.stale), (1, 0), "{done:?}");
+    assert!(b.tag("Boom").is_some());
+}
+
+#[test]
+fn a_child_received_before_its_parent_never_aliases_a_local_top_level_tag() {
+    let b = device("devb", &[]);
+    let red = Some("#e5484d");
+    let work = b.lib.create_tag("Work", red, None).unwrap();
+    let child = tag_op("work1", "Work", Some("proj1"));
+    b.lib
+        .sync_apply("deva", &page_of(vec![entry(1, 1, child)]))
+        .unwrap();
+    let projects = tag_op("proj1", "Projects", None);
+    b.lib
+        .sync_apply("deva", &page_of(vec![entry(2, 2, projects)]))
+        .unwrap();
+    let tags = b.lib.tags().unwrap();
+    let mine = tags.iter().find(|t| t.id == work).unwrap();
+    assert_eq!(
+        (mine.color.as_deref(), mine.parent),
+        (red, None),
+        "{tags:?}"
+    );
+    let projects = b.tag("Projects").unwrap().id;
+    let theirs = tags.iter().find(|t| t.parent == Some(projects)).unwrap();
+    assert_eq!(theirs.name, "Work");
+    assert_ne!(theirs.id, work);
+}
+
+#[test]
+fn a_received_favorites_named_tag_gets_a_free_name() {
+    let b = device("devb", &[]);
+    let fav = tag_op("fav1", "favorites", None);
+    b.lib
+        .sync_apply("deva", &page_of(vec![entry(1, 1, fav)]))
+        .unwrap();
+    assert!(b.tag("favorites (2)").is_some(), "{:?}", b.lib.tags());
+}
+
+#[test]
+fn local_tag_names_follow_the_received_name_rule() {
+    let b = device("devb", &[]);
+    assert!(b.lib.create_tag(&"a".repeat(300), None, None).is_err());
+    assert!(b.lib.create_tag("a\u{202e}b", None, None).is_err());
+    let ok = b.lib.create_tag("Fine", None, None).unwrap();
+    assert!(b.lib.rename_tag(ok, &"b".repeat(257)).is_err());
+}
+
+#[test]
+fn free_name_stays_within_the_name_limit() {
+    let b = device("devb", &[]);
+    // 256 bytes; the cut for " (2)" falls inside an 'é'.
+    let long = format!("a{}b", "é".repeat(127));
+    assert_eq!(long.len(), 256);
+    b.lib.create_tag(&long, None, None).unwrap();
+    let free = b.lib.free_name(&long, None, None).unwrap();
+    assert!(free.len() <= 256 && free != long, "{free}");
+    assert!(valid_tag_name(&free), "{free}");
+}
+
+#[test]
+fn an_epoch_change_resets_the_seq_before_saving_the_epoch() {
+    let b = device("devb", &[]);
+    {
+        let a = device("deva", &[]);
+        for name in ["One", "Two", "Three"] {
+            a.lib.create_tag(name, None, None).unwrap();
+        }
+        b.pull(&a);
+    }
+    let a = device("deva", &[]);
+    a.lib.create_tag("Fresh", None, None).unwrap();
+    let page = a.lib.sync_page(3, SYNC_PAGE).unwrap();
+    exec(
+        &b.lib,
+        "CREATE TRIGGER no_reset BEFORE UPDATE ON sync_peer WHEN NEW.seq = 0
+         BEGIN SELECT RAISE(ABORT, 'no reset'); END",
+    );
+    assert!(b.lib.sync_apply("deva", &page).is_err());
+    // The new log is never saved with the old position.
+    let saved = b.lib.shared.db.meta("sync_epoch:deva").unwrap();
+    assert!(
+        saved.as_deref() != Some(page.epoch.as_str()) || b.lib.sync_since("deva").unwrap() == 0
+    );
+    exec(&b.lib, "DROP TRIGGER no_reset");
+    assert!(b.lib.sync_apply("deva", &page).unwrap().restart);
+    assert_eq!(b.lib.sync_since("deva").unwrap(), 0);
+    b.pull(&a);
+    assert!(b.tag("Fresh").is_some());
+}
