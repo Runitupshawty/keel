@@ -838,3 +838,67 @@ fn window_scan_follows_links_when_asked() {
     assert!(size(true) >= 5000);
     assert!(size(false) < 5000);
 }
+
+/// A name pattern is matched against a bare entry name, so one naming a path is refused.
+#[test]
+fn a_name_pattern_with_a_path_separator_is_refused() {
+    crate::i18n::set("en");
+    let filters = |names: &str| {
+        DuSettings {
+            exclude_names: names.into(),
+            ..DuSettings::default()
+        }
+        .scan_filters()
+    };
+    for bad in ["node_modules/", "a/b"] {
+        let e = filters(&format!("*.tmp; {bad}")).unwrap_err();
+        assert!(e.contains(&format!("\"{bad}\"")), "{e}");
+    }
+    let f = filters("node_modules, *.tmp").unwrap();
+    assert_eq!(f.exclude_names, ["node_modules", "*.tmp"]);
+}
+
+/// A start refused for a bad filter shows the error, keeps the drive choice and scans
+/// nothing.
+#[test]
+fn a_refused_start_keeps_the_drive_picker() {
+    crate::i18n::set("en");
+    let (dir, _) = fixture();
+    let ctx = egui::Context::default();
+    let settings = DuSettings {
+        min_size: "lots".into(),
+        ..DuSettings::default()
+    };
+    let mut du = DiskUsage::default();
+    du.command(DuCmd::Open, &[]);
+    du.poll(&ctx, &settings);
+    du.start(vec![Root::Path(dir.path().into())]);
+    assert!(du.picker.is_some());
+    assert!(du.error.as_deref().is_some_and(|e| e.contains("lots")));
+    assert!(du.scanning().is_none() && du.model.is_none());
+}
+
+/// Fixing a filter clears the error it raised, but not an error from elsewhere.
+#[test]
+fn fixing_a_filter_clears_its_error() {
+    crate::i18n::set("en");
+    let ctx = egui::Context::default();
+    let mut settings = DuSettings {
+        min_size: "lots".into(),
+        ..DuSettings::default()
+    };
+    let mut du = DiskUsage::default();
+    du.poll(&ctx, &settings);
+    du.start(vec![Root::Path("/nowhere".into())]);
+    assert!(du.error.is_some());
+    settings.min_size = "1MB".into();
+    du.poll(&ctx, &settings);
+    assert!(du.error.is_none());
+
+    settings.min_size = "lots".into();
+    du.poll(&ctx, &settings);
+    du.error = Some("The scan stopped".into());
+    settings.min_size.clear();
+    du.poll(&ctx, &settings);
+    assert_eq!(du.error.as_deref(), Some("The scan stopped"));
+}

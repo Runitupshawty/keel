@@ -1122,7 +1122,7 @@ follow_mount_points_tip = "Also walk into other drives mounted in a folder. Appl
 exclude_links = "Leave links out"
 exclude_links_tip = "Symbolic links, junctions and mount points are not listed at all. Applies to the next scan."
 exclude_names = "Leave out names"
-exclude_names_tip = "Files and folders whose names match any of these patterns, separated by ; or , (* is any run of characters, ? one). A folder left out takes what is in it. Applies to the next scan."
+exclude_names_tip = "Files and folders whose names match any of these patterns, separated by ; or , (* is any run of characters, ? one). A folder left out takes what is in it. Applies to the next scan. Names are compared as typed, so an accented name copied from an old Mac disk may need its pattern typed with the same accents, or with * in place of the accented letter."
 min_size = "Smallest file size"
 min_size_tip = "Files smaller than this are left out, such as 1MB or 500KB; empty keeps every file. Applies to the next scan."
 exclude_hidden = "Leave out hidden items"
@@ -1130,6 +1130,7 @@ exclude_hidden_tip = "Hidden files and folders are not walked, listed or counted
 exclude_system = "Leave out system items"
 exclude_system_tip = "Files and folders with the system attribute are not walked, listed or counted. Applies to the next scan."
 bad_min_size = "Smallest file size: \"{text}\" is not a size (try 1MB). Nothing is scanned until it is fixed."
+bad_name = "\"{text}\" names a path; leave out names only (for example node_modules). Nothing is scanned until it is fixed."
 
 [trash_ui]
 delete = "Delete permanently"

@@ -229,12 +229,19 @@ impl DuSettings {
             let bad = || tr("settings.disk_usage_page.bad_min_size").replace("{text}", min);
             Some(du::analysis::parse_size(min).ok_or_else(bad)?)
         };
+        // shortcut: name patterns are not Unicode-normalized (no normalization crate allowed), upgrade if one is
+        let exclude_names: Vec<String> = (self.exclude_names.split([';', ',']))
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .collect();
+        // A pattern is matched against a bare entry name, so one naming a path never matches.
+        let path = |n: &&String| n.contains(['/', std::path::MAIN_SEPARATOR]);
+        if let Some(n) = exclude_names.iter().find(path) {
+            return Err(tr("settings.disk_usage_page.bad_name").replace("{text}", n));
+        }
         let f = du::Filters {
-            exclude_names: (self.exclude_names.split([';', ',']))
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(String::from)
-                .collect(),
+            exclude_names,
             min_size,
             exclude_hidden: self.exclude_hidden,
             exclude_system: self.exclude_system,
@@ -430,12 +437,13 @@ impl DiskUsage {
         self.open = true;
         self.keys = true;
         self.raise = true;
-        self.picker = None;
-        if roots.is_empty() {
-            return;
-        }
+        // A refused start keeps the drive picker, so the choice survives fixing the filter.
         if let Some(e) = &self.bad_filters {
             self.error = Some(e.clone());
+            return;
+        }
+        self.picker = None;
+        if roots.is_empty() {
             return;
         }
         if let Some(old) = self.scan.take() {
@@ -512,7 +520,12 @@ impl DiskUsage {
     /// every frame; repaints while a scan runs.
     pub fn poll(&mut self, ctx: &egui::Context, settings: &DuSettings) {
         self.options = settings.scan_options();
-        self.bad_filters = settings.scan_filters().err();
+        let bad = settings.scan_filters().err();
+        // A fixed filter takes its error with it; a scan's error stays.
+        if bad.is_none() && self.bad_filters.is_some() && self.error == self.bad_filters {
+            self.error = None;
+        }
+        self.bad_filters = bad;
         if let Some(s) = &self.scan {
             match s.rx.try_recv() {
                 Ok(result) => {
