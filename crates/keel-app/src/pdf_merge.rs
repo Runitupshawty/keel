@@ -77,10 +77,11 @@ pub fn ui(ui: &mut egui::Ui, d: &mut MergeDialog, cancel: &mut bool) -> Option<A
 /// `name` as a file name ending in `.pdf`; empty names and paths are refused.
 pub(crate) fn output_name(name: &str) -> Result<String> {
     let name = name.trim();
-    anyhow::ensure!(!name.is_empty(), "Enter a name for the merged PDF");
+    anyhow::ensure!(!name.is_empty(), "{}", tr("tool_jobs.name_empty"));
     anyhow::ensure!(
         !name.contains(['/', '\\']) && name != "." && name != "..",
-        "The name cannot contain / or \\: {name}"
+        "{}",
+        tr("tool_jobs.name_slash").replace("{name}", name)
     );
     let name = if name.to_ascii_lowercase().ends_with(".pdf") {
         name.to_owned()
@@ -92,7 +93,8 @@ pub(crate) fn output_name(name: &str) -> Result<String> {
     const MAX: usize = 255 - 28 - 3;
     anyhow::ensure!(
         name.len() <= MAX,
-        "The name is too long (at most {MAX} bytes)"
+        "{}",
+        tr("tool_jobs.name_too_long").replace("{max}", &MAX.to_string())
     );
     Ok(name)
 }
@@ -123,25 +125,28 @@ pub fn run(
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    anyhow::ensure!(src.len() >= 2, "Select two or more PDFs to merge");
+    anyhow::ensure!(src.len() >= 2, "{}", tr("tool_jobs.merge_need_two"));
     for path in src {
         anyhow::ensure!(
             is_pdf(&VPath::local(path)),
-            "Not a local PDF: {}",
-            path.display()
+            "{}",
+            tr("tool_jobs.not_local_pdf").replace("{path}", &path.display().to_string())
         );
     }
     let name = output_name(out_name)?;
     let dir = src[0]
         .parent()
-        .context("The first PDF has no folder")?
+        .context(tr("tool_jobs.first_pdf_no_folder"))?
         .to_path_buf();
-    let out = reserve(&dir, &name)
-        .with_context(|| format!("Could not create {name} in {}", dir.display()))?;
+    let out = reserve(&dir, &name).with_context(|| {
+        tr("tool_jobs.could_not_create_in")
+            .replace("{name}", &name)
+            .replace("{dir}", &dir.display().to_string())
+    })?;
     let file = out.file_name().unwrap_or_default().to_string_lossy();
     report(Progress {
         total_items: 1,
-        current: format!("Merging into {file}"),
+        current: tr("tool_jobs.merging").replace("{file}", &file),
         ..Progress::default()
     });
     let partial = dir.join(format!(".{file}.keel-partial"));
@@ -155,12 +160,12 @@ pub fn run(
     if let Err(e) = result {
         let _ = std::fs::remove_file(&partial);
         let _ = std::fs::remove_file(&out);
-        return Err(e.context(format!("Could not merge into {file}")));
+        return Err(e.context(tr("tool_jobs.merge_failed").replace("{file}", &file)));
     }
     report(Progress {
         total_items: 1,
         done_items: 1,
-        current: format!("Merged into {file}"),
+        current: tr("tool_jobs.merged").replace("{file}", &file),
         ..Progress::default()
     });
     Ok(out)

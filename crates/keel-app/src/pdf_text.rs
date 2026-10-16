@@ -142,10 +142,10 @@ pub fn run(
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     anyhow::ensure!(
         is_pdf(&VPath::local(src)),
-        "Not a local PDF: {}",
-        src.display()
+        "{}",
+        tr("tool_jobs.not_local_pdf").replace("{path}", &src.display().to_string())
     );
-    let dir = src.parent().context("The PDF has no folder")?;
+    let dir = src.parent().context(tr("tool_jobs.no_folder"))?;
     let stem = cut_stem(
         &src.file_stem()
             .map_or("document".into(), |s| s.to_string_lossy()),
@@ -153,7 +153,7 @@ pub fn run(
     let partial = partial_name(dir, &stem);
     report(Progress {
         total_items: 1,
-        current: format!("Writing {stem}.txt"),
+        current: tr("tool_jobs.writing").replace("{file}", &format!("{stem}.txt")),
         ..Progress::default()
     });
     let result = keel_preview::pdf_to_text_cancellable(src, pages, &partial, cancel)
@@ -161,8 +161,9 @@ pub fn run(
         .and_then(|count| {
             // Cancelled after the text was written: still leave nothing behind.
             anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-            let out = publish(&partial, dir, &stem)
-                .with_context(|| format!("Could not save the text in {}", dir.display()))?;
+            let out = publish(&partial, dir, &stem).with_context(|| {
+                tr("tool_jobs.text_save_failed").replace("{dir}", &dir.display().to_string())
+            })?;
             Ok((out, count))
         });
     match result {
@@ -171,7 +172,7 @@ pub fn run(
             report(Progress {
                 total_items: 1,
                 done_items: 1,
-                current: format!("Wrote {file}"),
+                current: tr("tool_jobs.wrote").replace("{file}", &file),
                 ..Progress::default()
             });
             Ok((out, count))
@@ -179,7 +180,7 @@ pub fn run(
         Err(e) => {
             // Only the partial is ours; a published name is never removed.
             let _ = std::fs::remove_file(&partial);
-            Err(e.context(format!("Could not write {stem}.txt")))
+            Err(e.context(tr("tool_jobs.write_failed").replace("{file}", &format!("{stem}.txt"))))
         }
     }
 }

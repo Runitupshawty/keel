@@ -886,7 +886,9 @@ impl Jobs {
         });
         let ctx = self.ctx.clone();
         let ran = running.clone();
+        let lang = crate::i18n::current();
         let started = spawn("keel-job", move || {
+            crate::i18n::set(lang);
             let last = Cell::new(None::<Instant>);
             // The newest report held back by the throttle; sent before JobDone so the
             // final counts (skipped items) always arrive.
@@ -1872,6 +1874,28 @@ mod tests {
             fill(&note, &[("{count}", "2"), ("{name}", "b.pdf")])
         });
         assert_eq!(filled.join().unwrap(), "Se extrajeron 2 páginas en b.pdf");
+    }
+
+    #[test]
+    fn a_job_thread_speaks_the_language_of_the_thread_that_started_it() {
+        let said = |lang: &str| {
+            crate::i18n::set(lang);
+            let mut jobs = Jobs::new(egui::Context::default());
+            let (tx, rx) = crossbeam_channel::unbounded();
+            jobs.spawn("say".into(), tx, |_, _| {
+                let text = crate::i18n::tr("tool_jobs.no_folder");
+                anyhow::bail!("{} {text}", crate::i18n::current())
+            });
+            loop {
+                if let Msg::JobDone { result, .. } =
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap()
+                {
+                    break result.unwrap_err().to_string();
+                }
+            }
+        };
+        assert_eq!(said("es"), "es El PDF no tiene carpeta");
+        assert_eq!(said("en"), "en The PDF has no folder");
     }
 
     #[test]

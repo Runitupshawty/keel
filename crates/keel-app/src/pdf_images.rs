@@ -110,21 +110,22 @@ pub fn run(
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     anyhow::ensure!(
         is_pdf(&VPath::local(src)),
-        "Not a local PDF: {}",
-        src.display()
+        "{}",
+        tr("tool_jobs.not_local_pdf").replace("{path}", &src.display().to_string())
     );
-    let dir = src.parent().context("The PDF has no folder")?;
+    let dir = src.parent().context(tr("tool_jobs.no_folder"))?;
     // Cut like pdf_to_images cuts the image names, so the folder fits and clean_up knows them.
     let stem = keel_preview::part_stem(
         &src.file_stem()
             .map_or("document".into(), |s| s.to_string_lossy()),
     );
-    let folder = reserve(dir, &stem)
-        .with_context(|| format!("Could not create a folder in {}", dir.display()))?;
+    let folder = reserve(dir, &stem).with_context(|| {
+        tr("tool_jobs.folder_failed").replace("{dir}", &dir.display().to_string())
+    })?;
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
     report(Progress {
         total_items: 1,
-        current: format!("Saving pages into {name}"),
+        current: tr("tool_jobs.saving_pages").replace("{name}", &name),
         ..Progress::default()
     });
     let result = keel_preview::pdf_to_images_cancellable(src, ranges, &folder, dpi, cancel)
@@ -139,7 +140,7 @@ pub fn run(
             report(Progress {
                 total_items: 1,
                 done_items: 1,
-                current: format!("Saved pages into {name}"),
+                current: tr("tool_jobs.saved_pages").replace("{name}", &name),
                 ..Progress::default()
             });
             Ok((folder, count))
