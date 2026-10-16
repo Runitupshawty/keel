@@ -894,6 +894,10 @@ pub fn context_menu(
         });
         let add = Action::FileList(crate::filelist_ui::FileListCmd::AddFiles);
         item(ui, tr("menu.add_to_list"), "", add);
+        let import = Action::FileList(crate::filelist_ui::FileListCmd::Import);
+        item(ui, tr("menu.import_list"), "", import);
+        let missing = Action::FileList(crate::filelist_ui::FileListCmd::RemoveMissing);
+        item(ui, tr("menu.remove_missing"), "", missing);
         let save = Action::FileList(crate::filelist_ui::FileListCmd::Save);
         item(ui, tr("menu.save_list"), "", save);
     }
