@@ -45,6 +45,10 @@ pub enum FileListCmd {
     Import,
     /// Drop the active file list tab's rows whose local file no longer exists.
     RemoveMissing,
+    /// Drop the later rows of the active file list tab's list that repeat an earlier path.
+    RemoveDuplicates,
+    /// Read the active file list tab's rows' sizes, dates and attributes from disk again.
+    Update,
 }
 
 pub enum FileListMsg {
@@ -85,6 +89,15 @@ pub enum FileListMsg {
         pane: usize,
         list: Arc<FileListSearcher>,
         missing: Vec<String>,
+    },
+    /// `list`'s entries read again from disk (`changed`: rows whose values changed;
+    /// `missing`: local files that could not be read, their rows kept as they were).
+    Updated {
+        pane: usize,
+        list: Arc<FileListSearcher>,
+        entries: Vec<filelist::Entry>,
+        changed: usize,
+        missing: usize,
     },
 }
 
@@ -382,6 +395,29 @@ impl AppState {
                     worker::send(&tx, &ctx, Msg::FileList(msg));
                 });
             }
+            FileListCmd::RemoveDuplicates => match remove_duplicates(self.tab_mut(p)) {
+                Ok(0) => self.toasts.info(tr("menu.no_duplicates")),
+                Ok(n) => self
+                    .toasts
+                    .info(tr("menu.removed_duplicates").replace("{n}", &n.to_string())),
+                Err(key) => self.toasts.error(tr(key)),
+            },
+            FileListCmd::Update => {
+                let Some(list) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                worker::spawn("keel-filelist-update", move || {
+                    let (entries, changed, missing) = reread(list.list());
+                    let msg = FileListMsg::Updated {
+                        pane: p,
+                        list,
+                        entries,
+                        changed,
+                        missing,
+                    };
+                    worker::send(&tx, &ctx, Msg::FileList(msg));
+                });
+            }
         }
     }
 
@@ -499,6 +535,25 @@ impl AppState {
                         .info(tr("menu.removed_missing").replace("{n}", &n.to_string()));
                 }
             }
+            FileListMsg::Updated {
+                pane,
+                list,
+                entries,
+                changed,
+                missing,
+            } => {
+                let Some(tab) = self.list_tab(pane, &list) else {
+                    return self.toasts.info(tr("menu.update_dropped"));
+                };
+                if changed > 0 {
+                    set_entries(tab, entries);
+                }
+                let mut text = tr("menu.updated_rows").replace("{n}", &changed.to_string());
+                if missing > 0 {
+                    text += &tr("menu.updated_missing").replace("{missing}", &missing.to_string());
+                }
+                self.toasts.info(text);
+            }
         }
     }
 
@@ -570,6 +625,17 @@ fn drop_rows(tab: &mut Tab, gone: &std::collections::HashSet<String>) -> usize {
         .cloned()
         .collect();
     let n = list.entries.len() - entries.len();
+    set_entries(tab, entries);
+    n
+}
+
+/// Replaces the entries of `tab`'s file list (columns, kind and lossiness kept), marks it
+/// edited and searches it again.
+fn set_entries(tab: &mut Tab, entries: Vec<filelist::Entry>) {
+    let Some(old) = tab.filelist.clone() else {
+        return;
+    };
+    let list = old.list();
     let list = FileList {
         columns: list.columns.clone(),
         entries,
@@ -583,7 +649,70 @@ fn drop_rows(tab: &mut Tab, gone: &std::collections::HashSet<String>) -> usize {
     if let TabKind::Search { due, .. } = &mut tab.kind {
         *due = Some(Instant::now());
     }
-    n
+}
+
+/// The key two rows share when they name the same file: the display form, ignoring case
+/// on Windows (as `keel_search::is_under`). macOS compares exactly: its volumes can be
+/// case-sensitive.
+fn same_file_key(path: &str) -> String {
+    let key = VPath::local(path).display();
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+/// Drops the rows of `tab`'s file list whose path an earlier row has (the first row per
+/// path is kept) and searches it again: how many went, or the i18n key of why not. Nothing
+/// changes when no row repeats.
+fn remove_duplicates(tab: &mut Tab) -> Result<usize, &'static str> {
+    let Some(list) = tab.filelist.clone() else {
+        return Err("menu.not_a_list");
+    };
+    let mut seen = std::collections::HashSet::new();
+    let entries: Vec<_> = (list.list().entries.iter())
+        .filter(|e| seen.insert(same_file_key(&e.path)))
+        .cloned()
+        .collect();
+    let n = list.list().entries.len() - entries.len();
+    if n > 0 {
+        set_entries(tab, entries);
+    }
+    Ok(n)
+}
+
+/// `list`'s entries with size, dates, attributes and the folder flag read again from disk
+/// (as `disk_entry` reads them; path and extra values kept), how many rows changed, and how
+/// many local files could not be read (their rows are kept as they were). A path that is
+/// not local and absolute is kept and not counted, as `missing_paths` does.
+fn reread(list: &FileList) -> (Vec<filelist::Entry>, usize, usize) {
+    let (mut changed, mut missing) = (0, 0);
+    let entries = (list.entries.iter())
+        .map(|old| {
+            let path = VPath::local(&old.path);
+            let Some(local) = path.to_local_path().filter(|p| p.is_absolute()) else {
+                return old.clone();
+            };
+            let Some(disk) = disk_entry(&local) else {
+                missing += 1;
+                return old.clone();
+            };
+            let new = filelist::Entry {
+                path: old.path.clone(),
+                is_dir: disk.is_dir,
+                size: disk.size,
+                modified: disk.modified,
+                // A file system without creation times keeps the listed one.
+                created: disk.created.or(old.created),
+                attributes: disk.attributes,
+                extra: old.extra.clone(),
+            };
+            changed += usize::from(new != *old);
+            new
+        })
+        .collect();
+    (entries, changed, missing)
 }
 
 /// `imported`'s entries with their extra values moved to `columns` (matched by header
@@ -643,19 +772,7 @@ fn add_rows(tab: &mut Tab, entries: Vec<filelist::Entry>) -> usize {
     }
     let mut entries = list.entries.clone();
     entries.extend(new);
-    let list = FileList {
-        columns: list.columns.clone(),
-        entries,
-        kind: list.kind,
-        lossy: list.lossy.clone(),
-    };
-    tab.filelist = Some(Arc::new(
-        FileListSearcher::new(old.label(), list).with_cap(LIST_HITS),
-    ));
-    tab.filelist_edited = true;
-    if let TabKind::Search { due, .. } = &mut tab.kind {
-        *due = Some(Instant::now());
-    }
+    set_entries(tab, entries);
     n
 }
 
@@ -1536,6 +1653,137 @@ mod tests {
         assert_eq!(
             last_toast(&state).0,
             "The list changed during the check; nothing was removed"
+        );
+    }
+
+    #[test]
+    fn remove_duplicates_keeps_the_first_row_per_path() {
+        let d = Dir::new("dups");
+        let text = "Filename,Size,Tag\n/nowhere/a.txt,1,first\n/nowhere/b.txt,2,b\n/nowhere/a.txt,1,second\n";
+        let (mut state, path) = opened_text(&d, "dups.efu", text);
+        state.run(0, Action::FileList(FileListCmd::RemoveDuplicates));
+        assert_eq!(last_toast(&state).0, "Removed 1 duplicate rows");
+        searched(&mut state);
+        let tab = state.tab_mut(0);
+        assert!(tab.filelist_edited);
+        assert_eq!(tab.visible(false).len(), 2);
+        let list = tab.filelist.as_ref().unwrap().list();
+        let rows: Vec<(&str, &[String])> = (list.entries.iter())
+            .map(|e| (e.name(), e.extra.as_slice()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a.txt", &["first".to_owned()][..]),
+                ("b.txt", &["b".to_owned()][..])
+            ]
+        );
+        saved(&mut state);
+        let list = read_file(&path, &Limits::default()).unwrap();
+        assert_eq!(list.entries.len(), 2);
+        assert_eq!(list.entries[0].extra, ["first"]);
+    }
+
+    #[test]
+    fn remove_duplicates_without_duplicates_changes_nothing() {
+        let d = Dir::new("no-dups");
+        let (mut state, _) = opened(&d);
+        let before = state.tab(0).filelist.clone().unwrap();
+        state.run(0, Action::FileList(FileListCmd::RemoveDuplicates));
+        assert_eq!(last_toast(&state).0, "No duplicate rows");
+        let tab = state.tab(0);
+        assert!(!tab.filelist_edited);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    /// `files` (path, size, modified) as an EFU with a `Tag` column ("keep").
+    fn tagged_efu(files: &[(&Path, u64, u64)]) -> String {
+        let mut text = "Filename,Size,Date Modified,Tag\n".to_owned();
+        for (path, size, modified) in files {
+            text += &format!("\"{}\",{size},{modified},keep\n", path.display());
+        }
+        text
+    }
+
+    /// 1970-01-01 as a FILETIME.
+    const EPOCH: u64 = 116_444_736_000_000_000;
+
+    #[test]
+    fn update_rereads_size_and_dates_from_disk() {
+        let d = Dir::new("update");
+        let file = d.0.join("grew.txt");
+        std::fs::write(&file, b"1").unwrap();
+        let (mut state, _) = opened_text(&d, "list.efu", &tagged_efu(&[(&file, 1, EPOCH)]));
+        std::fs::write(&file, b"1234567890").unwrap();
+        state.run(0, Action::FileList(FileListCmd::Update));
+        loaded(&mut state);
+        assert_eq!(last_toast(&state).0, "Updated 1 rows");
+        let tab = state.tab(0);
+        assert!(tab.filelist_edited);
+        let row = &tab.filelist.as_ref().unwrap().list().entries[0];
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(row.size, Some(10));
+        assert_eq!(row.modified, filetime_from_system(modified));
+        assert_ne!(row.modified, Some(EPOCH));
+        assert_eq!(row.path, file.display().to_string());
+        assert_eq!(row.extra, ["keep"]);
+        assert!(!row.is_dir);
+
+        // Read again with nothing changed: the list is the same one.
+        let list = tab.filelist.clone().unwrap();
+        state.tab_mut(0).filelist_edited = false;
+        state.run(0, Action::FileList(FileListCmd::Update));
+        loaded(&mut state);
+        assert_eq!(last_toast(&state).0, "Updated 0 rows");
+        assert!(!state.tab(0).filelist_edited);
+        assert!(Arc::ptr_eq(state.tab(0).filelist.as_ref().unwrap(), &list));
+    }
+
+    #[test]
+    fn update_leaves_missing_files_unchanged_and_counts_them() {
+        let d = Dir::new("update-missing");
+        let (file, gone) = (d.0.join("a.txt"), d.0.join("gone.txt"));
+        std::fs::write(&file, b"abc").unwrap();
+        let mut text = tagged_efu(&[(&file, 1, EPOCH), (&gone, 7, EPOCH)]);
+        // Not a local absolute path: kept as it is and not counted.
+        text += "relative/x.txt,9,,keep\n";
+        let (mut state, _) = opened_text(&d, "list.efu", &text);
+        let before = state.tab(0).filelist.as_ref().unwrap().list().clone();
+        state.run(0, Action::FileList(FileListCmd::Update));
+        loaded(&mut state);
+        assert_eq!(
+            last_toast(&state).0,
+            "Updated 1 rows; 1 files were not found"
+        );
+        let tab = state.tab(0);
+        assert!(tab.filelist_edited);
+        let after = tab.filelist.as_ref().unwrap().list();
+        assert_eq!(after.entries[0].size, Some(3));
+        assert_eq!(after.entries[1], before.entries[1]);
+        assert_eq!(after.entries[2], before.entries[2]);
+    }
+
+    #[test]
+    fn update_is_dropped_when_the_list_changed_meanwhile() {
+        let d = Dir::new("update-stale");
+        let (mut state, _) = opened(&d);
+        let stale = state.tab(0).filelist.clone().unwrap();
+        let (entries, changed, missing) = reread(stale.list());
+        remove_notes(&mut state);
+        state.apply(Msg::FileList(FileListMsg::Updated {
+            pane: 0,
+            list: stale,
+            entries,
+            changed: changed.max(1),
+            missing,
+        }));
+        assert_eq!(
+            state.tab(0).filelist.as_ref().unwrap().list().entries.len(),
+            2
+        );
+        assert_eq!(
+            last_toast(&state).0,
+            "The list changed while it was read; nothing was updated"
         );
     }
 }
