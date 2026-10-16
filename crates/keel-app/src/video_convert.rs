@@ -2,6 +2,7 @@
 //! existing path.
 
 use crate::i18n::tr;
+use crate::image_convert::Crop;
 use crate::keys::Action;
 use anyhow::{Context, Result};
 use keel_vfs::{Progress, VPath};
@@ -223,6 +224,33 @@ pub struct Edit {
     pub mute: bool,
     /// Bring the sound to a common loudness; only formats that re-encode sound take it.
     pub even_volume: bool,
+    /// A centred cut to a shape; only formats that re-encode the picture take it.
+    pub crop: Crop,
+}
+
+/// Whether `format` re-encodes the picture, so the crop applies to it (MKV only copies).
+pub fn takes_crop(format: Format) -> bool {
+    matches!(
+        format,
+        Format::Mp4 | Format::Webm | Format::Gif | Format::Png
+    )
+}
+
+/// The ffmpeg crop put after the turn, with its trailing comma: the largest centred rect of
+/// the shape, its long side along the turned picture's long side (as Convert image does).
+fn crop_filter(crop: Crop) -> String {
+    let (l, s) = match crop {
+        Crop::None => return String::new(),
+        Crop::Square => (1, 1),
+        Crop::FourThree => (4, 3),
+        Crop::ThreeTwo => (3, 2),
+        Crop::SixteenNine => (16, 9),
+    };
+    // Quoted so the commas stay inside the expressions; multiply first so whole sizes stay exact.
+    format!(
+        "crop=w='if(gte(iw,ih),min(iw,ih*{l}/{s}),min(iw,ih*{s}/{l}))':\
+         h='if(gte(iw,ih),min(ih,iw*{s}/{l}),min(ih,iw*{l}/{s}))',"
+    )
 }
 
 /// Whether `format` re-encodes the sound, so "Even out the volume" applies to it.
@@ -246,7 +274,7 @@ fn secs(ms: u64) -> String {
 /// The ffmpeg command line; `-y` writes over `output`, which `reserve_output` created empty.
 /// `max_height` caps an MP4's, WebM's or GIF's height (keeping its shape); audio formats ignore it.
 /// The trim's start seeks the input (`-ss` before `-i`), its end limits the output's length.
-/// The edit's turn comes before the scale, so sizes stay even after a 90° swap.
+/// The edit's turn comes before the crop and the scale, so sizes stay even after a 90° swap.
 /// `remux` is the input's ffprobe stream list, used only by MKV; empty when unknown.
 #[allow(clippy::too_many_arguments)]
 pub fn args(
@@ -274,7 +302,12 @@ pub fn args(
     if format == Format::Png {
         // PNG takes any size: no even rounding, and no filter at all when nothing changes.
         let scale = max_height.map(|h| format!("scale=-1:'min({h},ih)'"));
-        let vf = format!("{}{}", edit.turn.filter(), scale.unwrap_or_default());
+        let vf = format!(
+            "{}{}{}",
+            edit.turn.filter(),
+            crop_filter(edit.crop),
+            scale.unwrap_or_default()
+        );
         let vf = vf.trim_end_matches(',');
         if !vf.is_empty() {
             a.extend(["-vf".into(), vf.into()]);
@@ -285,7 +318,7 @@ pub fn args(
             None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
             Some(h) => format!("scale=-2:'min({h},trunc(ih/2)*2)'"),
         };
-        let scale = format!("{}{scale}", edit.turn.filter());
+        let scale = format!("{}{}{scale}", edit.turn.filter(), crop_filter(edit.crop));
         a.push("-vf".into());
         a.push(if format == Format::Gif {
             // One palette made from the whole clip keeps GIF colours close to the original.
@@ -697,10 +730,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
     // MKV copies the streams: size, turn and quality would need re-encoding.
     if d.format == Format::Mkv {
         ui.checkbox(&mut d.edit.mute, tr("video_convert.mute"));
-    } else if matches!(
-        d.format,
-        Format::Mp4 | Format::Webm | Format::Gif | Format::Png
-    ) {
+    } else if takes_crop(d.format) {
         let size = |h: Option<u32>| {
             h.map_or(tr("video_convert.original_size").into(), |h| {
                 format!("{h}p")
@@ -720,6 +750,28 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             .show_ui(ui, |ui| {
                 for t in [Turn::None, Turn::Right, Turn::Left, Turn::Half] {
                     ui.selectable_value(&mut d.edit.turn, t, t.label());
+                }
+            });
+        let crop_label = |c: Crop| {
+            tr(match c {
+                Crop::None => "image_convert.crop_none",
+                Crop::Square => "image_convert.crop_square",
+                Crop::FourThree => "image_convert.crop_4_3",
+                Crop::ThreeTwo => "image_convert.crop_3_2",
+                Crop::SixteenNine => "image_convert.crop_16_9",
+            })
+        };
+        egui::ComboBox::from_label(tr("image_convert.crop"))
+            .selected_text(crop_label(d.edit.crop))
+            .show_ui(ui, |ui| {
+                for c in [
+                    Crop::None,
+                    Crop::Square,
+                    Crop::FourThree,
+                    Crop::ThreeTwo,
+                    Crop::SixteenNine,
+                ] {
+                    ui.selectable_value(&mut d.edit.crop, c, crop_label(c));
                 }
             });
         let encodes = !matches!(d.format, Format::Gif | Format::Png);
@@ -788,7 +840,14 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 format: d.format,
                 max_height: d.max_height,
                 trim,
-                edit: d.edit,
+                edit: Edit {
+                    crop: if takes_crop(d.format) {
+                        d.edit.crop
+                    } else {
+                        Crop::None
+                    },
+                    ..d.edit
+                },
             });
         }
         *cancel |= ui.button(tr("video_convert.cancel")).clicked();
@@ -2803,6 +2862,7 @@ mod tests {
             quality: Quality::Better,
             mute: false,
             even_volume: true,
+            crop: Crop::Square,
         };
         let a = strings(args(
             true,
@@ -3269,5 +3329,159 @@ mod tests {
         crate::i18n::set("en");
         assert_eq!(spanish, "El fin debe ser posterior al inicio");
         assert_eq!(go(), "The end must be after the start");
+    }
+
+    #[test]
+    fn crop_filter_comes_after_the_turn_and_before_the_scale() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out.mp4"));
+        let vf = |edit| {
+            let a = strings(args(
+                true,
+                Format::Mp4,
+                None,
+                Trim::default(),
+                edit,
+                i,
+                o,
+                &[],
+            ));
+            a[a.iter().position(|s| s == "-vf").unwrap() + 1].clone()
+        };
+        let square = Edit {
+            turn: Turn::Right,
+            crop: Crop::Square,
+            ..Edit::default()
+        };
+        assert_eq!(
+            vf(square),
+            "transpose=1,crop=w='if(gte(iw,ih),min(iw,ih*1/1),min(iw,ih*1/1))':\
+             h='if(gte(iw,ih),min(ih,iw*1/1),min(ih,iw*1/1))',\
+             scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        );
+        assert_eq!(vf(Edit::default()), "scale=trunc(iw/2)*2:trunc(ih/2)*2");
+    }
+
+    #[test]
+    fn mkv_and_audio_formats_never_crop() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let edit = Edit {
+            crop: Crop::SixteenNine,
+            ..Edit::default()
+        };
+        for format in [
+            Format::Mkv,
+            Format::Mp3,
+            Format::M4a,
+            Format::Flac,
+            Format::Wav,
+        ] {
+            let a = strings(args(true, format, None, Trim::default(), edit, i, o, &[]));
+            assert!(!a.iter().any(|s| s.contains("crop=")), "{format:?}: {a:?}");
+            assert!(!takes_crop(format));
+        }
+        for format in [Format::Mp4, Format::Webm, Format::Gif, Format::Png] {
+            let a = strings(args(true, format, None, Trim::default(), edit, i, o, &[]));
+            assert!(a.iter().any(|s| s.contains("crop=")), "{format:?}: {a:?}");
+        }
+    }
+
+    /// Converts a `size` test clip with `crop` to `format`; the output's picture size.
+    fn cropped_size(size: &str, crop: Crop, format: Format) -> Option<(u32, u32)> {
+        let ffprobe = keel_core::find_tool("ffprobe")?;
+        let dir = tempfile::tempdir().unwrap();
+        let clip = sized_clip(dir.path(), size)?;
+        let src = dir.path().join("clip.mkv");
+        std::fs::rename(&clip, &src).unwrap();
+        let edit = Edit {
+            crop,
+            ..Edit::default()
+        };
+        run(
+            std::slice::from_ref(&src),
+            format,
+            None,
+            Trim::default(),
+            edit,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = Command::new(&ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0"])
+            .args(["-show_entries", "stream=width,height", "-of", "csv=p=0"])
+            .arg(src.with_extension(format.extension()))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (w, h) = text.trim().split_once(',').unwrap();
+        Some((w.parse().unwrap(), h.parse().unwrap()))
+    }
+
+    #[test]
+    fn crops_a_clip_to_a_square_and_to_16_9() {
+        let Some(square) = cropped_size("320x240", Crop::Square, Format::Mp4) else {
+            eprintln!("skipped: ffmpeg or ffprobe is not installed");
+            return;
+        };
+        assert_eq!(square, (240, 240));
+        assert_eq!(
+            cropped_size("320x240", Crop::SixteenNine, Format::Mp4),
+            Some((320, 180))
+        );
+        assert_eq!(
+            cropped_size("240x320", Crop::SixteenNine, Format::Mp4),
+            Some((180, 320))
+        );
+    }
+
+    #[test]
+    fn png_frame_takes_the_crop() {
+        let Some(size) = cropped_size("320x240", Crop::FourThree, Format::Png) else {
+            eprintln!("skipped: ffmpeg or ffprobe is not installed");
+            return;
+        };
+        // Already 4:3: unchanged; a square cut shows the crop reached the PNG chain.
+        assert_eq!(size, (320, 240));
+        assert_eq!(
+            cropped_size("320x240", Crop::Square, Format::Png),
+            Some((240, 240))
+        );
+    }
+
+    #[test]
+    fn dialog_action_carries_the_crop() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("en");
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui, (d, out): &mut (ConvertDialog, Option<Action>)| {
+                if let Some(a) = super::ui(ui, d, &mut false) {
+                    *out = Some(a);
+                }
+            },
+            (ConvertDialog::new(vec![PathBuf::from("a.mov")]), None),
+        );
+        h.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox))
+            .find(|n| n.label().as_deref() == Some("Crop"))
+            .expect("crop combo box")
+            .click();
+        h.run();
+        h.get_by_label("Square").click();
+        h.run();
+        h.get_by_label("Convert").click();
+        h.run();
+        let crop = |h: &egui_kittest::Harness<'_, (ConvertDialog, Option<Action>)>| {
+            let Some(Action::ConvertMedia { edit, .. }) = &h.state().1 else {
+                panic!("no convert action");
+            };
+            edit.crop
+        };
+        assert_eq!(crop(&h), Crop::Square);
+        // MKV only copies the streams: the kept choice is not sent.
+        h.state_mut().0.format = Format::Mkv;
+        h.state_mut().1 = None;
+        h.run();
+        h.get_by_label("Convert").click();
+        h.run();
+        assert_eq!(crop(&h), Crop::None);
     }
 }
