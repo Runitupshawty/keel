@@ -1,0 +1,46 @@
+name: flake-hunt (temporary)
+
+# Throwaway: loops keel-app's tests to catch command_palette_every_command failing with
+# its diagnostics. Removed before merge.
+on:
+  push:
+    branches: [fix/test-flakes]
+
+permissions:
+  contents: read
+
+jobs:
+  hunt:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Linux system libraries
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch runtime dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/fetch-deps.ps1
+      - name: Fetch runtime dependencies (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: bash scripts/fetch-deps.sh
+      - run: cargo test -p keel-app --bins --no-run
+      - name: Loop the keel-app suite
+        shell: bash
+        run: |
+          fails=0
+          for i in $(seq 1 10); do
+            if ! cargo test -p keel-app --bins > run.log 2>&1; then
+              fails=$((fails+1))
+              echo "::group::run $i failed"
+              grep -A12 -- "^---- " run.log || tail -50 run.log
+              echo "::endgroup::"
+            fi
+          done
+          echo "$fails of 10 runs failed"
