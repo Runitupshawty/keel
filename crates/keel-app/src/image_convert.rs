@@ -329,17 +329,18 @@ pub fn run(
             Ok(())
         };
         check()?;
-        progress.current = format!("Reading {}", path.display());
+        progress.current = tr("tool_jobs.reading").replace("{path}", &path.display().to_string());
         report(progress.clone());
         // Reuse the bounded, fuzzed decoder and bake orientation into the pixels before
         // dropping metadata and calculating the resized dimensions.
         anyhow::ensure!(
             supported(&VPath::local(path)),
-            "Unsupported local image: {}",
-            path.display()
+            "{}",
+            tr("tool_jobs.unsupported_image").replace("{path}", &path.display().to_string())
         );
-        let mut decoded = keel_core::decode_image(path, u32::MAX)
-            .with_context(|| format!("Could not decode {}", path.display()))?;
+        let mut decoded = keel_core::decode_image(path, u32::MAX).with_context(|| {
+            tr("tool_jobs.decode_failed").replace("{path}", &path.display().to_string())
+        })?;
         check()?;
         decoded.apply_orientation(orientation(turn, flip));
         if let Some((x, y, w, h)) = crop_rect(decoded.width(), decoded.height(), crop) {
@@ -350,7 +351,8 @@ pub fn run(
         }
         if let Some(max) = max {
             if decoded.width() > max || decoded.height() > max {
-                progress.current = format!("Resizing {}", path.display());
+                progress.current =
+                    tr("tool_jobs.resizing").replace("{path}", &path.display().to_string());
                 report(progress.clone());
                 decoded = decoded.resize(max, max, image::imageops::FilterType::Lanczos3);
             }
@@ -393,7 +395,7 @@ pub fn run(
         check()?;
         let stem = path
             .file_stem()
-            .ok_or_else(|| anyhow::anyhow!("image has no name"))?;
+            .ok_or_else(|| anyhow::anyhow!("{}", tr("tool_jobs.image_no_name")))?;
         let mut number = 0;
         // Reserve the final name (never an existing file), but encode into a hidden sibling
         // so a quit mid-write cannot leave a truncated picture under a valid name.
@@ -427,16 +429,20 @@ pub fn run(
             Err(e) => {
                 let e = if e.kind() == std::io::ErrorKind::AlreadyExists {
                     anyhow::anyhow!(
-                        "{} already exists (left from an earlier run?)",
-                        partial.display()
+                        "{}",
+                        tr("tool_jobs.partial_left")
+                            .replace("{path}", &partial.display().to_string())
                     )
                 } else {
-                    anyhow::Error::new(e).context(format!("Could not create {}", partial.display()))
+                    anyhow::Error::new(e).context(
+                        tr("tool_jobs.create_failed")
+                            .replace("{path}", &partial.display().to_string()),
+                    )
                 };
                 return Err(discard(&[&output], e));
             }
         };
-        progress.current = format!("Writing {}", output.display());
+        progress.current = tr("tool_jobs.writing").replace("{file}", &output.display().to_string());
         report(progress.clone());
         let result = (|| -> Result<()> {
             let mut writer = BufWriter::new(file);
@@ -493,10 +499,11 @@ pub fn run(
 fn discard(paths: &[&std::path::Path], e: anyhow::Error) -> anyhow::Error {
     for path in paths {
         if let Err(r) = std::fs::remove_file(path) {
-            return anyhow::Error::new(r).context(format!(
-                "Could not remove unfinished {} after {e:#}",
-                path.display()
-            ));
+            return anyhow::Error::new(r).context(
+                tr("tool_jobs.remove_unfinished")
+                    .replace("{path}", &path.display().to_string())
+                    .replace("{error}", &format!("{e:#}")),
+            );
         }
     }
     e
@@ -1308,5 +1315,43 @@ mod tests {
                 assert_eq!(actual, expected, "{turn:?} then {flip:?}");
             }
         }
+    }
+
+    #[test]
+    fn image_job_text_follows_the_window_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("broken.png");
+        std::fs::write(&src, b"not a picture").unwrap();
+        let go = || {
+            let lines = std::cell::RefCell::new(Vec::new());
+            let error = run(
+                std::slice::from_ref(&src),
+                Format::Jpeg,
+                JpegQuality::Standard,
+                Turn::None,
+                Flip::None,
+                None,
+                Crop::None,
+                false,
+                &|p| lines.borrow_mut().push(p.current),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            (lines.into_inner(), format!("{error:#}"))
+        };
+        crate::i18n::set("es");
+        let (lines, error) = go();
+        crate::i18n::set("en");
+        assert_eq!(lines, [format!("Leyendo {}", src.display())]);
+        assert!(
+            error.starts_with(&format!("No se pudo descodificar {}: ", src.display())),
+            "{error}"
+        );
+        let (lines, error) = go();
+        assert_eq!(lines, [format!("Reading {}", src.display())]);
+        assert!(
+            error.starts_with(&format!("Could not decode {}: ", src.display())),
+            "{error}"
+        );
     }
 }

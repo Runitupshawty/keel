@@ -2,6 +2,7 @@
 //! matching clips with ffmpeg's concat demuxer and stream copy, others by re-encoding them
 //! through the concat filter.
 
+use crate::i18n::tr;
 use anyhow::{Context, Result};
 use keel_vfs::Progress;
 use std::ffi::{OsStr, OsString};
@@ -197,12 +198,13 @@ fn write_list(list: &str) -> std::io::Result<PathBuf> {
 pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> Result<String> {
     let cancelled = || cancel.load(Ordering::Relaxed);
     anyhow::ensure!(!cancelled(), "operation cancelled");
-    anyhow::ensure!(src.len() >= 2, "Select two or more files to join");
+    anyhow::ensure!(src.len() >= 2, "{}", tr("tool_jobs.join_need_two"));
     let ffmpeg = keel_core::find_tool("ffmpeg")
-        .ok_or_else(|| anyhow::anyhow!("ffmpeg was not found; install it to join media"))?;
+        .ok_or_else(|| anyhow::anyhow!("{}", tr("tool_jobs.ffmpeg_missing_join")))?;
     anyhow::ensure!(
         keel_core::find_tool("ffprobe").is_some(),
-        "ffprobe was not found; install ffmpeg to join media"
+        "{}",
+        tr("tool_jobs.ffprobe_missing_join")
     );
     let mut list = String::new();
     for path in src {
@@ -211,8 +213,8 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
             .and_then(|p| concat_line(&p))
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "{} cannot be joined: its path has a line break or is not valid UTF-8",
-                    path.display()
+                    "{}",
+                    tr("tool_jobs.join_bad_path").replace("{path}", &path.display().to_string())
                 )
             })?;
         list.push_str(&line);
@@ -235,17 +237,19 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
         // A FIFO or device named like media would block ffprobe and ffmpeg.
         anyhow::ensure!(
             std::fs::metadata(path).is_ok_and(|m| m.is_file()),
-            "Unsupported local video or audio file: {}",
-            path.display()
+            "{}",
+            tr("tool_jobs.unsupported_media").replace("{path}", &path.display().to_string())
         );
-        progress.current = format!("Checking {name}");
+        progress.current = tr("tool_jobs.checking").replace("{name}", &name);
         report(progress.clone());
-        let v = keel_core::ffprobe_json(path).with_context(|| format!("Could not read {name}"))?;
+        let v = keel_core::ffprobe_json(path)
+            .with_context(|| tr("tool_jobs.read_failed").replace("{name}", &name))?;
         total += keel_core::parse_probe(&v).duration_ms.unwrap_or(0) as f64 / 1000.0;
         let these = streams(&v);
         anyhow::ensure!(
             counts(&these) != (0, 0),
-            "{name} has no video or audio to join"
+            "{}",
+            tr("tool_jobs.join_nothing").replace("{name}", &name)
         );
         if clips.is_empty() {
             size = picture(&v);
@@ -261,24 +265,31 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
         for (path, c) in src.iter().zip(&clips) {
             let name = name_of(path);
             let (v, a) = counts(c);
+            let say = |key: &str| tr(key).replace("{name}", &name).replace("{first}", &first);
             anyhow::ensure!(
                 v <= 1 && a <= 1,
-                "{name} does not match {first} and has {v} video and {a} sound tracks; only \
-                 clips with at most one of each can be joined by re-encoding"
+                "{}",
+                say("tool_jobs.join_tracks")
+                    .replace("{video}", &v.to_string())
+                    .replace("{audio}", &a.to_string())
             );
             anyhow::ensure!(
                 (v > 0) == video,
-                "{name} has {} and {first} has{}; join clips that all have a picture or all \
-                 have none",
-                if v > 0 { "a picture" } else { "no picture" },
-                if video { "" } else { " none" }
+                "{}",
+                say(if video {
+                    "tool_jobs.join_picture_missing"
+                } else {
+                    "tool_jobs.join_picture_extra"
+                })
             );
             anyhow::ensure!(
                 (a > 0) == audio,
-                "{name} has {} and {first} has{}; join clips that all have sound or all have \
-                 none",
-                if a > 0 { "sound" } else { "no sound" },
-                if audio { "" } else { " none" }
+                "{}",
+                say(if audio {
+                    "tool_jobs.join_sound_missing"
+                } else {
+                    "tool_jobs.join_sound_extra"
+                })
             );
         }
     }
@@ -287,15 +298,15 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
         (false, true) => Some(OsStr::new("mp4")),
         (false, false) => Some(OsStr::new("m4a")),
     };
-    let output = reserve_output(&src[0], ext)
-        .with_context(|| format!("Could not create the output for {}", src[0].display()))?;
+    let output = reserve_output(&src[0], ext).with_context(|| {
+        tr("tool_jobs.output_failed").replace("{path}", &src[0].display().to_string())
+    })?;
     let out_name = name_of(&output);
     let result = if copy {
         (|| -> Result<()> {
-            let list_path =
-                write_list(&list).context("Could not write the list of files to join")?;
+            let list_path = write_list(&list).context(tr("tool_jobs.join_list_failed"))?;
             let n = src.len();
-            progress.current = format!("Joining {n} files");
+            progress.current = tr("tool_jobs.joining").replace("{n}", &n.to_string());
             report(progress.clone());
             let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-y", "-f", "concat"]
                 .into_iter()
@@ -318,7 +329,9 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
             let joined = crate::video_convert::convert(&ffmpeg, &args, cancel, |us| {
                 if total > 0.0 {
                     let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
-                    progress.current = format!("Joining {n} files ({percent:.0}%)");
+                    progress.current = tr("tool_jobs.joining_percent")
+                        .replace("{n}", &n.to_string())
+                        .replace("{percent}", &format!("{percent:.0}"));
                     report(progress.clone());
                 }
             });
@@ -327,12 +340,13 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
         })()
     } else {
         let n = src.len();
-        progress.current = format!("Re-encoding {n} files");
+        progress.current = tr("tool_jobs.re_encoding").replace("{n}", &n.to_string());
         report(progress.clone());
         let picture = size.as_ref().map(|(w, h, r)| (*w, *h, r.as_str()));
         anyhow::ensure!(
             !video || picture.is_some(),
-            "Could not read the picture size of {first}"
+            "{}",
+            tr("tool_jobs.picture_size_failed").replace("{first}", &first)
         );
         let filter = re_encode_filter(n, picture, audio);
         let x264 = crate::video_convert::has_encoder(&ffmpeg, "libx264");
@@ -340,14 +354,16 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
         crate::video_convert::convert(&ffmpeg, &args, cancel, |us| {
             if total > 0.0 {
                 let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
-                progress.current = format!("Re-encoding {n} files ({percent:.0}%)");
+                progress.current = tr("tool_jobs.re_encoding_percent")
+                    .replace("{n}", &n.to_string())
+                    .replace("{percent}", &format!("{percent:.0}"));
                 report(progress.clone());
             }
         })
     };
     if let Err(e) = result {
         let _ = std::fs::remove_file(&output);
-        return Err(e).with_context(|| format!("Could not join into {out_name}"));
+        return Err(e).with_context(|| tr("tool_jobs.join_failed").replace("{name}", &out_name));
     }
     Ok(out_name)
 }
@@ -716,5 +732,19 @@ mod tests {
         let err = run(&src, &|_| {}, &AtomicBool::new(true)).unwrap_err();
         assert_eq!(err.to_string(), "operation cancelled");
         assert_eq!(names(dir.path()), ["a.mp4", "b.mp4"]);
+    }
+
+    #[test]
+    fn join_errors_follow_the_window_language() {
+        let go = || {
+            run(&[PathBuf::from("a.mp4")], &|_| {}, &AtomicBool::new(false))
+                .unwrap_err()
+                .to_string()
+        };
+        crate::i18n::set("es");
+        let spanish = go();
+        crate::i18n::set("en");
+        assert_eq!(spanish, "Selecciona dos o más archivos para unir");
+        assert_eq!(go(), "Select two or more files to join");
     }
 }
