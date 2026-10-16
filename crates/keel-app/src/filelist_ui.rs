@@ -156,24 +156,35 @@ fn list_entry(e: &Entry) -> filelist::Entry {
     }
 }
 
+/// The attribute bits `disk_entry` reads from disk; a list's other bits are kept by Update.
+#[cfg(windows)]
+const DISK_ATTRIBUTES: u32 = u32::MAX;
+#[cfg(not(windows))]
+const DISK_ATTRIBUTES: u32 = ATTR_DIRECTORY | ATTR_HIDDEN | filelist::ATTR_READONLY;
+
 /// `path` on disk as a file list entry (links followed, as a listing would), or None when
-/// its metadata cannot be read.
+/// its metadata cannot be read. Attributes as `keel filelist create` writes them: all of
+/// them on Windows; read-only and hidden (a dot name) elsewhere.
 fn disk_entry(path: &Path) -> Option<filelist::Entry> {
     let meta = std::fs::metadata(path).ok()?;
     let is_dir = meta.is_dir();
     #[cfg(windows)]
-    let hidden = {
+    let attributes = {
         use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x2 != 0
+        meta.file_attributes() & !ATTR_DIRECTORY
     };
     #[cfg(not(windows))]
-    let hidden = path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
-    let mut attributes = if is_dir { ATTR_DIRECTORY } else { 0 };
-    if hidden {
-        attributes |= ATTR_HIDDEN;
-    }
+    let attributes = {
+        let hidden = path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        let mut a = if hidden { ATTR_HIDDEN } else { 0 };
+        if meta.permissions().readonly() {
+            a |= filelist::ATTR_READONLY;
+        }
+        a
+    };
+    let attributes = attributes | if is_dir { ATTR_DIRECTORY } else { 0 };
     Some(filelist::Entry {
         path: VPath::local(path).display(),
         is_dir,
@@ -371,7 +382,7 @@ impl AppState {
                 }
                 let opts = save_options(list.list().kind, &path);
                 self.tab_mut(p).filelist_saving = true;
-                worker::spawn("keel-filelist-save", move || {
+                let started = worker::spawn("keel-filelist-save", move || {
                     let result = keel_vfs::du::export::atomic_write(&path, |w| {
                         Ok(export(list.list(), &opts, w)?)
                     })
@@ -384,6 +395,10 @@ impl AppState {
                     };
                     worker::send(&tx, &ctx, Msg::FileList(msg));
                 });
+                if !started {
+                    self.tab_mut(p).filelist_saving = false;
+                    self.toasts.error(tr("menu.save_failed"));
+                }
             }
             FileListCmd::AddFiles => {
                 let tab = self.tab(p);
@@ -818,14 +833,22 @@ fn reread(list: &FileList) -> (Vec<filelist::Entry>, usize, usize) {
                 missing += 1;
                 return old.clone();
             };
+            let bits = disk.attributes.unwrap_or(0);
+            let attributes = match old.attributes {
+                // Bits disk cannot tell (archive, system… off Windows) stay as listed.
+                Some(a) => Some((a & !DISK_ATTRIBUTES) | bits),
+                // A list without attributes (TXT, M3U) gains them only when one is set.
+                None => (bits != 0).then_some(bits),
+            };
             let new = filelist::Entry {
                 path: old.path.clone(),
                 is_dir: disk.is_dir,
-                size: disk.size,
+                // A folder has no size on disk: keep one the list holds (Everything's).
+                size: disk.size.or(old.size.filter(|_| old.is_dir)),
                 modified: disk.modified,
                 // A file system without creation times keeps the listed one.
                 created: disk.created.or(old.created),
-                attributes: disk.attributes,
+                attributes,
                 extra: old.extra.clone(),
             };
             changed += usize::from(new != *old);
@@ -2332,5 +2355,82 @@ mod tests {
             last_toast(&state).0,
             "The list changed while it was read; nothing was updated"
         );
+    }
+
+    /// `file`'s size and dates as an EFU row with `attributes`, under a full EFU header.
+    fn efu_row(file: &Path, attributes: u32) -> String {
+        let meta = std::fs::metadata(file).unwrap();
+        let time = |t: std::io::Result<std::time::SystemTime>| {
+            t.ok()
+                .and_then(filetime_from_system)
+                .map(|t| t.to_string())
+                .unwrap_or_default()
+        };
+        format!(
+            "Filename,Size,Date Modified,Date Created,Attributes\n\"{}\",{},{},{},{attributes}\n",
+            file.display(),
+            meta.len(),
+            time(meta.modified()),
+            time(meta.created()),
+        )
+    }
+
+    fn updated_attributes(state: &AppState) -> Option<u32> {
+        state.tab(0).filelist.as_ref().unwrap().list().entries[0].attributes
+    }
+
+    #[test]
+    fn update_keeps_attributes_it_cannot_read() {
+        const ARCHIVE: u32 = 0x20;
+        let d = Dir::new("update-attrs");
+        let file = d.0.join("kept.txt");
+        std::fs::write(&file, b"abc").unwrap();
+        let (mut state, _) = opened_text(&d, "list.efu", &efu_row(&file, ARCHIVE));
+        state.run(0, Action::FileList(FileListCmd::Update));
+        loaded(&mut state);
+        assert_eq!(last_toast(&state).0, "Updated 0 rows");
+        assert!(!state.tab(0).filelist_edited);
+        assert_eq!(updated_attributes(&state), Some(ARCHIVE));
+
+        // Listed read-only but writable on disk: read-only clears, archive stays.
+        let text = efu_row(&file, ARCHIVE | filelist::ATTR_READONLY);
+        let (mut state, _) = opened_text(&d, "list.efu", &text);
+        state.run(0, Action::FileList(FileListCmd::Update));
+        loaded(&mut state);
+        assert_eq!(last_toast(&state).0, "Updated 1 rows");
+        assert_eq!(updated_attributes(&state), Some(ARCHIVE));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_reads_readonly_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = Dir::new("update-readonly");
+        let file = d.0.join("locked.txt");
+        std::fs::write(&file, b"abc").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let (mut state, _) = opened_text(&d, "list.efu", &efu_row(&file, 0));
+        state.run(0, Action::FileList(FileListCmd::Update));
+        loaded(&mut state);
+        assert_eq!(last_toast(&state).0, "Updated 1 rows");
+        assert_eq!(updated_attributes(&state), Some(filelist::ATTR_READONLY));
+    }
+
+    #[test]
+    fn update_keeps_folder_sizes() {
+        let d = Dir::new("update-folder");
+        let folder = d.0.join("sub");
+        std::fs::create_dir(&folder).unwrap();
+        let text = format!(
+            "Filename,Size,Attributes\n\"{}\",123,16\n",
+            folder.display()
+        );
+        let (mut state, _) = opened_text(&d, "list.efu", &text);
+        state.run(0, Action::FileList(FileListCmd::Update));
+        loaded(&mut state);
+        let row = &state.tab(0).filelist.as_ref().unwrap().list().entries[0];
+        assert!(row.is_dir);
+        assert_eq!(row.size, Some(123));
+        assert_eq!(row.attributes, Some(ATTR_DIRECTORY));
     }
 }
