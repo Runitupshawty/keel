@@ -576,13 +576,17 @@ pub enum FolderSyncCmd {
         #[arg(long)]
         mirror: bool,
     },
-    /// Copy new and changed files from SRC into DST; never deletes and never overwrites a
-    /// newer DST file.
+    /// Copy new and changed files from SRC into DST; without --mirror it never deletes and
+    /// never overwrites a newer DST file.
     Run {
         /// The folder files come from.
         src: PathBuf,
         /// The folder they go to.
         dst: PathBuf,
+        /// Mirror: also replace newer files in DST and move what SRC lacks to the Trash
+        /// (never deleted for good).
+        #[arg(long)]
+        mirror: bool,
     },
 }
 
@@ -2158,9 +2162,24 @@ mod tests {
             Command::FolderSync(FolderSyncCmd::Run {
                 src: "a".into(),
                 dst: "b".into(),
+                mirror: false,
             })
         );
-        assert!(parse(&["folder-sync", "run", "a", "b", "--mirror"]).is_err());
+    }
+
+    #[test]
+    fn folder_sync_run_parses_mirror() {
+        assert_eq!(
+            parse(&["folder-sync", "run", "a", "b", "--mirror"])
+                .unwrap()
+                .command
+                .unwrap(),
+            Command::FolderSync(FolderSyncCmd::Run {
+                src: "a".into(),
+                dst: "b".into(),
+                mirror: true,
+            })
+        );
     }
 
     #[test]

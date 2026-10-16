@@ -1,7 +1,8 @@
 //! `keel folder-sync preview <SRC> <DST> [--mirror]` (Backlog 8): what a one-way copy or
 //! mirror between two local folders would do, through `keel_vfs::folder_sync`; nothing is
 //! written. `keel folder-sync run <SRC> <DST>` runs the copy (new and changed files, never
-//! a delete). Names are shown with control characters escaped.
+//! a delete); with `--mirror` it also replaces newer DST files and moves what SRC lacks to
+//! the Trash, never deleting for good. Names are shown with control characters escaped.
 
 use crate::cli::FolderSyncCmd;
 use crate::commands::{FAILED, OK, USAGE};
@@ -18,12 +19,18 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             let mode = if mirror { Mode::Mirror } else { Mode::Copy };
             (src, dst, mode, false)
         }
-        FolderSyncCmd::Run { src, dst } => (src, dst, Mode::Copy, true),
+        FolderSyncCmd::Run { src, dst, mirror } => {
+            let mode = if mirror { Mode::Mirror } else { Mode::Copy };
+            (src, dst, mode, true)
+        }
     };
     let done = folder_sync::preview(&src, &dst, mode, &no).and_then(|p| {
-        let applied = match apply {
-            true => Some(folder_sync::apply(&src, &dst, &p, &no)?),
-            false => None,
+        let applied = match (apply, mode) {
+            (false, _) => None,
+            (true, Mode::Copy) => Some(folder_sync::apply(&src, &dst, &p, &no)?),
+            (true, Mode::Mirror) => Some(folder_sync::apply_with(&src, &dst, &p, &no, &|p| {
+                keel_vfs::local::trash(&keel_vfs::VPath::local(p)).map(|_| ())
+            })?),
         };
         Ok((p, applied))
     });
@@ -109,7 +116,7 @@ fn text(out: &mut impl Write, p: &Preview) -> io::Result<()> {
     )
 }
 
-/// One line per folder made and file written, then the totals.
+/// One line per folder made, file written and entry moved to the Trash, then the totals.
 fn written(out: &mut impl Write, p: &Preview, a: &Applied) -> io::Result<()> {
     for step in &p.steps {
         if a.failed.iter().any(|f| f.rel == step.rel()) {
@@ -119,9 +126,13 @@ fn written(out: &mut impl Write, p: &Preview, a: &Applied) -> io::Result<()> {
             Step::Copy { .. } => "copied ",
             Step::Update { .. } => "updated",
             Step::MakeFolder { .. } => "mkdir  ",
+            Step::Delete { .. } => "trashed",
             _ => continue,
         };
         writeln!(out, "{verb} {}", shown(&step.rel().to_string_lossy()))?;
+    }
+    if a.deleted > 0 {
+        writeln!(out, "moved to Trash: {}", a.deleted)?;
     }
     writeln!(
         out,
@@ -163,6 +174,27 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "copy        a.txt (3 B)\ndelete      old (folder)\nskip        l: link\n\
              1 to copy, 0 to update (3 B to write), 1 to delete, 2 the same\n"
+        );
+    }
+
+    #[test]
+    fn a_mirror_run_reports_what_went_to_the_trash() {
+        let p = Preview {
+            steps: vec![Step::Delete {
+                rel: "old".into(),
+                folder: true,
+            }],
+            ..Default::default()
+        };
+        let a = Applied {
+            deleted: 1,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        written(&mut out, &p, &a).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "trashed old\nmoved to Trash: 1\n0 copied, 0 updated (0 B written), 0 failed\n"
         );
     }
 }

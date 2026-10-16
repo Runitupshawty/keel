@@ -2,15 +2,16 @@
 
 Folder sync keeps one local folder in step with another. `preview` lists what a one-way
 copy or mirror from a source folder (SRC) to a destination folder (DST) would do, and
-writes nothing. `run` carries out a copy: new and changed files go across, nothing is
-deleted (see [Running](#running)). Running a mirror, two-way sync, archive and on-demand
-cache are not done.
+writes nothing. `run` carries out a copy (new and changed files go across, nothing is
+deleted) or, with `--mirror`, a mirror whose deletes go to the Trash (see
+[Running](#running)). Two-way sync, archive and on-demand cache are not done.
 
 ```sh
 keel folder-sync preview <SRC> <DST>            # copy mode
 keel folder-sync preview <SRC> <DST> --mirror   # mirror mode
 keel --json folder-sync preview <SRC> <DST>     # the preview as one JSON document
 keel folder-sync run <SRC> <DST>                # copy new and changed files
+keel folder-sync run <SRC> <DST> --mirror       # mirror; what SRC lacks goes to the Trash
 ```
 
 ## Output
@@ -52,8 +53,8 @@ are shown with replacement characters.
   (`keep newer`, never overwritten); mirror mode updates it. In every other case the file
   is updated.
 - A file on one side and a folder of the same name on the other is skipped with a reason.
-- Mirror mode only: everything in DST that SRC lacks is deleted. A folder is listed once;
-  its contents go with it. Copy mode never deletes.
+- Mirror mode only: everything in DST that SRC lacks is deleted (a run moves it to the
+  Trash). A folder is listed once; its contents go with it. Copy mode never deletes.
 - Entries inside the folders that cannot be read are skipped with the error text.
 - Names match by exact bytes. When DST already has a SRC name in another spelling (a disk
   that ignores case or Unicode normalization, so `Read.txt` and `read.txt` are one file),
@@ -64,7 +65,11 @@ are shown with replacement characters.
 
 `keel folder-sync run <SRC> <DST>` makes a fresh copy-mode preview and runs it. Copy mode
 only: it never deletes and never overwrites a DST file that is newer (`keep newer` and
-`skip` steps are left alone). There is no mirror run yet.
+`skip` steps are left alone).
+
+`keel folder-sync run <SRC> <DST> --mirror` makes a fresh mirror-mode preview and runs it:
+newer DST files are replaced too, and each `delete` step moves the DST entry to the Trash
+(the Recycle Bin on Windows). Nothing is ever deleted for good.
 
 - Steps run in path order, so a folder is made before its files.
 - Each file is written to a temporary `.<name>.keel-sync-partial` in the destination
@@ -81,6 +86,14 @@ only: it never deletes and never overwrites a DST file that is newer (`keep newe
   must still be a real folder, not a link swapped in since the preview.
 - If a folder cannot be made, nothing inside it is written; each step under it is
   reported as a failure.
+- Mirror deletes run in path order with the other steps. Just before each one, DST's
+  entry must still be what the preview saw (a folder, or not a folder) and every folder
+  on the way must still be a real folder; an entry that changed or is gone since the
+  preview is not removed, and is reported as a failure. A link is moved to the Trash as
+  itself; what it points to is never touched. A folder goes to the Trash with whatever it
+  holds at that moment.
+- A place with no Trash (a network share or removable disk on Windows, for example)
+  fails those delete steps; nothing is deleted permanently instead.
 - A step that fails is reported and the run goes on with the next one.
 
 ```text
@@ -90,9 +103,12 @@ updated notes.txt
 1 copied, 1 updated (1.2 MB written), 0 failed
 ```
 
+A mirror run also prints `trashed <path>` for each entry moved to the Trash and, when
+there were any, a `moved to Trash: N` line before the totals.
+
 Failures go to standard error with the path and the reason. With `--json` the output is
-`{"copied": N, "updated": N, "folders": N, "bytes": N, "failed": [{"rel": ..., "error":
-...}]}`.
+`{"copied": N, "updated": N, "folders": N, "deleted": N, "bytes": N, "failed": [{"rel":
+..., "error": ...}]}`; `deleted` counts the entries moved to the Trash.
 
 ## Exit codes
 
