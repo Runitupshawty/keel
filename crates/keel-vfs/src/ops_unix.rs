@@ -50,12 +50,12 @@ pub(crate) fn copy_file(
     // staging name, so reflink's "target must not exist" always holds.
     if reflink_copy::reflink(src, dst).is_ok() {
         let meta = fs::metadata(src).with_context(ctx)?;
-        fs::set_permissions(dst, meta.permissions()).with_context(ctx)?;
-        fs::File::options()
-            .write(true)
-            .open(dst)
+        // Read-only handle: clonefile already copied a 0444 mode (e.g. .git/objects), which
+        // refuses a write open; the owner may set explicit times on any handle.
+        fs::File::open(dst)
             .and_then(|f| f.set_modified(meta.modified()?))
             .with_context(ctx)?;
+        fs::set_permissions(dst, meta.permissions()).with_context(ctx)?;
         on_bytes(meta.len());
         return Ok(());
     }
@@ -79,4 +79,33 @@ pub(crate) fn copy_file(
     output.set_permissions(meta.permissions())?;
     output.set_modified(meta.modified()?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn copies_a_read_only_file_by_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        fs::write(&src, b"object").unwrap();
+        let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o444)).unwrap();
+
+        copy_file(&src, &dst, &|_| {}, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), b"object");
+        let meta = fs::metadata(&dst).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+        assert_eq!(meta.modified().unwrap(), past);
+    }
 }

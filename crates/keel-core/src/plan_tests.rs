@@ -178,6 +178,33 @@ fn invalid_operations_are_refused() {
 }
 
 #[test]
+fn a_case_only_rename_previews_on_a_case_blind_disk() {
+    let files = tempfile::tempdir().unwrap();
+    let root = files.path();
+    write(&root.join("dir/report.txt"), "r");
+    if !root.join("dir/REPORT.TXT").exists() {
+        return; // case-sensitive volume: nothing to show
+    }
+    let (_data, lib, src) = library_with(folder("f", root));
+    walk(&src, &lib.router()).unwrap();
+    let op = Op::Rename {
+        path: v(&root.join("dir/report.txt")),
+        new_name: "Report.txt".into(),
+    };
+    let plan = validate_preview_execute(&lib, op.clone()).unwrap();
+    assert_eq!(plan.changes.len(), 1);
+    assert_eq!(plan.changes[0].action, Action::Rename);
+    assert_eq!(plan.changes[0].to, Some(v(&root.join("dir/Report.txt"))));
+    let info = run(&lib, op);
+    assert_eq!(info.status, JobStatus::Done, "{}", info.log);
+    let names: Vec<_> = std::fs::read_dir(root.join("dir"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["Report.txt"]);
+}
+
+#[test]
 fn a_plan_that_no_longer_matches_is_not_executed() {
     let files = tempfile::tempdir().unwrap();
     let root = files.path();
