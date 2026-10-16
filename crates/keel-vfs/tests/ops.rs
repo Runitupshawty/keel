@@ -589,3 +589,169 @@ fn a_resumed_move_never_replaces_a_file_its_earlier_run_moved() {
     assert_eq!(fs::read(dst.join("notes.txt")).unwrap(), b"from a");
     assert_eq!(fs::read(b.join("notes.txt")).unwrap(), b"from b");
 }
+
+/// Runs a journaled transfer of `src` into `dst`, starting from what an earlier run
+/// recorded (`placed`), and returns what this run recorded with its result.
+fn resume(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    moving: bool,
+    placed: std::collections::HashMap<keel_vfs::VPath, keel_vfs::ops::Placed>,
+) -> (
+    std::collections::HashMap<keel_vfs::VPath, keel_vfs::ops::Placed>,
+    anyhow::Result<()>,
+) {
+    use keel_vfs::{
+        ops::{transfer_resumable, Journal},
+        Router, VPath,
+    };
+    let (router, cancel) = (Router::new(), AtomicBool::new(false));
+    let recorded = RefCell::new(placed.clone());
+    let mut journal = Journal::new(placed, None, |fresh, _| {
+        recorded.borrow_mut().extend(fresh);
+        Ok(())
+    });
+    let result = transfer_resumable(
+        &[VPath::local(src)],
+        &VPath::local(dst),
+        moving,
+        Conflict::Overwrite,
+        &|_| {},
+        &cancel,
+        &router,
+        &mut journal,
+    )
+    .map(drop);
+    // As recorded every few files, and when a run stops.
+    journal.flush().unwrap();
+    drop(journal);
+    (recorded.into_inner(), result)
+}
+
+/// A resumed move found a file at a source its earlier run moved: a new file put there
+/// while the move was stopped. It is neither removed nor copied over the moved one.
+#[test]
+fn a_resumed_move_keeps_a_new_file_at_a_moved_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, dst) = (tmp.path().join("a"), tmp.path().join("dst"));
+    for d in [&a, &dst] {
+        fs::create_dir(d).unwrap();
+    }
+    fs::write(a.join("a.txt"), b"moved").unwrap();
+    let (earlier, first) = resume(&a.join("a.txt"), &dst, true, Default::default());
+    first.unwrap();
+    assert!(!a.join("a.txt").exists());
+    fs::write(a.join("a.txt"), b"a new file, written while stopped").unwrap();
+    let (_, second) = resume(&a.join("a.txt"), &dst, true, earlier);
+    let err = second.unwrap_err();
+    assert!(
+        err.downcast_ref::<keel_vfs::ops::SourceChanged>().is_some(),
+        "{err:#}"
+    );
+    assert_eq!(
+        fs::read(a.join("a.txt")).unwrap(),
+        b"a new file, written while stopped"
+    );
+    assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"moved");
+}
+
+/// A resumed copy whose source changed since its earlier run placed it: the change is
+/// reported, never skipped as done, and neither file is touched.
+#[test]
+fn a_resumed_copy_does_not_skip_a_changed_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, dst) = (tmp.path().join("a"), tmp.path().join("dst"));
+    for d in [&a, &dst] {
+        fs::create_dir(d).unwrap();
+    }
+    fs::write(a.join("a.txt"), b"first").unwrap();
+    let (earlier, first) = resume(&a.join("a.txt"), &dst, false, Default::default());
+    first.unwrap();
+    // Unchanged, the earlier run's file counts as done.
+    let (_, again) = resume(&a.join("a.txt"), &dst, false, earlier.clone());
+    again.unwrap();
+    fs::write(a.join("a.txt"), b"changed while stopped").unwrap();
+    let (_, second) = resume(&a.join("a.txt"), &dst, false, earlier);
+    let err = second.unwrap_err();
+    assert!(
+        err.downcast_ref::<keel_vfs::ops::SourceChanged>().is_some(),
+        "{err:#}"
+    );
+    assert_eq!(fs::read(a.join("a.txt")).unwrap(), b"changed while stopped");
+    assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"first");
+}
+
+/// The volume at `dir` takes NFC and NFD spellings of a name as one file (APFS).
+#[cfg(target_os = "macos")]
+fn normalization_blind(dir: &std::path::Path) -> bool {
+    let probe = dir.join("probe-caf\u{e9}");
+    fs::write(&probe, b"").unwrap();
+    let blind = dir.join("probe-cafe\u{301}").exists();
+    fs::remove_file(probe).unwrap();
+    blind
+}
+
+/// Two picked files named café.txt, one NFC and one NFD, moved together with Overwrite
+/// (to another volume when KEEL_TEST_OTHER_VOLUME is set, where small files go through
+/// the copy pool): the second never lands on the first, whose source is gone.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_move_of_nfc_and_nfd_twins_never_loses_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other =
+        std::env::var_os("KEEL_TEST_OTHER_VOLUME").map(|o| tempfile::tempdir_in(o).unwrap());
+    let dst = other.as_ref().map_or(tmp.path(), |o| o.path()).join("dst");
+    let (x, y) = (tmp.path().join("x"), tmp.path().join("y"));
+    for d in [&x, &y, &dst] {
+        fs::create_dir(d).unwrap();
+    }
+    if !normalization_blind(&dst) {
+        eprintln!("the destination volume tells NFC from NFD; skipping");
+        return;
+    }
+    let (nfc, nfd) = (x.join("caf\u{e9}.txt"), y.join("cafe\u{301}.txt"));
+    fs::write(&nfc, b"nfc").unwrap();
+    fs::write(&nfd, b"nfd").unwrap();
+    move_local(
+        &[nfc, nfd.clone()],
+        &dst,
+        Conflict::Overwrite,
+        &|_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst.join("caf\u{e9}.txt")).unwrap(), b"nfc");
+    assert_eq!(fs::read(&nfd).unwrap(), b"nfd");
+}
+
+/// The same twins copied with KeepBoth on one volume (both go through the copy pool):
+/// the second waits for the first, then takes a free name.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_copy_of_nfc_and_nfd_twins_keeps_both() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (x, y, dst) = (
+        tmp.path().join("x"),
+        tmp.path().join("y"),
+        tmp.path().join("dst"),
+    );
+    for d in [&x, &y, &dst] {
+        fs::create_dir(d).unwrap();
+    }
+    if !normalization_blind(&dst) {
+        eprintln!("the temp volume tells NFC from NFD; skipping");
+        return;
+    }
+    fs::write(x.join("caf\u{e9}.txt"), b"nfc").unwrap();
+    fs::write(y.join("cafe\u{301}.txt"), b"nfd").unwrap();
+    copy_local(
+        &[x.join("caf\u{e9}.txt"), y.join("cafe\u{301}.txt")],
+        &dst,
+        Conflict::RenameNew,
+        &|_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst.join("caf\u{e9}.txt")).unwrap(), b"nfc");
+    assert_eq!(fs::read(dst.join("caf\u{e9} (2).txt")).unwrap(), b"nfd");
+}
