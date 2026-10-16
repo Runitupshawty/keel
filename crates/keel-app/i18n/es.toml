@@ -2134,6 +2134,13 @@ extract_outside = "Extrae en una carpeta fuera de los archivos comprimidos (pega
 extract_here_nested = "Extraer aquí funciona con archivos comprimidos que no están dentro de otro: usa Extraer en…, o copia antes el archivo fuera"
 extract_failed = "No se pudo iniciar la extracción"
 restore_to_open = "Restaura {name} para abrirlo"
+library_not_open = "La biblioteca no está abierta"
+freeze_needs_name = "Escribe parte de un nombre para buscar en esta congelación"
+open_with_title = "Abrir con"
+programs_filter = "Programas"
+delete_permanently = "Eliminar permanentemente"
+move_to_trash = "Mover a la papelera"
+restore_to_title = "Restaurar en"
 
 # The drop zone strip above the status bar (dropzone.rs).
 [dropzone]
@@ -2755,3 +2762,24 @@ sign_in = "Iniciar sesión"
 gone = "Esa cuenta en la nube ya no está configurada"
 link_cloud_only = "Copiar enlace funciona con archivos en la nube"
 link_busy = "Copiar enlace: responde primero a la pregunta abierta y vuelve a pedirlo para {name}"
+
+# The file list's Export results dialog, pickers and toasts (filelist_ui.rs).
+[filelist_ui]
+export_heading = "Exportar resultados"
+format = "Formato"
+column_names = "Nombres de columna en la primera línea"
+extm3u = "#EXTM3U en la primera línea"
+bom = "Marca de orden de bytes UTF-8 (BOM)"
+selected_only = "Solo las filas seleccionadas ({selected} de {shown})"
+save_as = "Guardar como…"
+cancel = "Cancelar"
+open_title = "Abrir lista de archivos"
+export_title = "Exportar resultados"
+add_title = "Añadir a la lista de archivos"
+import_title = "Importar lista de archivos"
+lists_filter = "Listas de archivos"
+all_files_filter = "Todos los archivos"
+load_failed = "Lista de archivos: {error}"
+exported_one = "Se exportó 1 fila a {path}"
+exported = "Se exportaron {n} filas a {path}"
+export_failed = "Exportar: {error}"

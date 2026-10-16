@@ -242,9 +242,9 @@ pub fn rows(tab: &Tab, selection: bool) -> FileList {
 
 /// The Export dialog's body; answers `ExportTo`.
 pub fn dialog_ui(ui: &mut egui::Ui, d: &mut ExportDialog, cancel: &mut bool) -> Option<Action> {
-    ui.strong("Export results");
+    ui.strong(tr("filelist_ui.export_heading"));
     ui.add_space(4.0);
-    egui::ComboBox::from_label("Format")
+    egui::ComboBox::from_label(tr("filelist_ui.format"))
         .selected_text(d.format.label())
         .show_ui(ui, |ui| {
             for f in Format::ALL {
@@ -252,24 +252,26 @@ pub fn dialog_ui(ui: &mut egui::Ui, d: &mut ExportDialog, cancel: &mut bool) -> 
             }
         });
     let header = match d.format {
-        Format::Csv | Format::Tsv => Some("Column names on the first line"),
-        Format::M3u | Format::M3u8 => Some("#EXTM3U on the first line"),
+        Format::Csv | Format::Tsv => Some(tr("filelist_ui.column_names")),
+        Format::M3u | Format::M3u8 => Some(tr("filelist_ui.extm3u")),
         _ => None,
     };
     if let Some(text) = header {
         ui.checkbox(&mut d.header, text);
     }
-    ui.checkbox(&mut d.bom, "UTF-8 byte order mark (BOM)");
+    ui.checkbox(&mut d.bom, tr("filelist_ui.bom"));
     ui.add_enabled_ui(d.selected > 0, |ui| {
         ui.checkbox(
             &mut d.selection,
-            format!("Selected rows only ({} of {})", d.selected, d.shown),
+            tr("filelist_ui.selected_only")
+                .replace("{selected}", &d.selected.to_string())
+                .replace("{shown}", &d.shown.to_string()),
         );
     });
     ui.add_space(8.0);
     let mut out = None;
     ui.horizontal(|ui| {
-        let save = ui.button("Save as…");
+        let save = ui.button(tr("filelist_ui.save_as"));
         crate::a11y::first_focus(&save);
         if save.clicked() {
             out = Some(Action::FileList(FileListCmd::ExportTo {
@@ -281,9 +283,19 @@ pub fn dialog_ui(ui: &mut egui::Ui, d: &mut ExportDialog, cancel: &mut bool) -> 
                 selection: d.selection && d.selected > 0,
             }));
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("filelist_ui.cancel")).clicked();
     });
     out
+}
+
+/// A picker's (title, "File lists", "All files") in the UI thread's language: the picker
+/// runs on a worker, which speaks English.
+fn picker_texts(title: &'static str) -> (&'static str, &'static str, &'static str) {
+    (
+        tr(title),
+        tr("filelist_ui.lists_filter"),
+        tr("filelist_ui.all_files_filter"),
+    )
 }
 
 /// `paths` read from disk on this (worker) thread and sent to pane `p` as rows for `list`.
@@ -325,10 +337,11 @@ impl AppState {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         match cmd {
             FileListCmd::Open(None) => {
+                let (title, lists, all) = picker_texts("filelist_ui.open_title");
                 worker::spawn("keel-filelist-pick", move || {
-                    let picked = crate::platform::file_dialog("Open file list", |d| {
-                        d.add_filter("File lists", OPEN_EXTENSIONS)
-                            .add_filter("All files", &["*"])
+                    let picked = crate::platform::file_dialog(title, |d| {
+                        d.add_filter(lists, OPEN_EXTENSIONS)
+                            .add_filter(all, &["*"])
                             .pick_file()
                     });
                     if let Some(path) = picked {
@@ -359,8 +372,9 @@ impl AppState {
                     None => PathBuf::from(format!("Results.{}", opts.format.extension())),
                 };
                 let dir = self.tab(p).dir.to_local_path();
+                let title = tr("filelist_ui.export_title");
                 worker::spawn("keel-filelist-export", move || {
-                    let picked = crate::platform::file_dialog("Export results", |mut dialog| {
+                    let picked = crate::platform::file_dialog(title, |mut dialog| {
                         dialog = dialog
                             .set_file_name(name.to_string_lossy())
                             .add_filter(opts.format.label(), &[opts.format.extension()]);
@@ -425,8 +439,9 @@ impl AppState {
                 };
                 let path = tab.filelist_path.clone().unwrap_or_default();
                 let dir = path.parent().map(Path::to_path_buf);
+                let title = tr("filelist_ui.add_title");
                 worker::spawn("keel-filelist-add", move || {
-                    let picked = crate::platform::file_dialog("Add to file list", |mut d| {
+                    let picked = crate::platform::file_dialog(title, |mut d| {
                         if let Some(dir) = dir {
                             d = d.set_directory(dir);
                         }
@@ -444,13 +459,14 @@ impl AppState {
                 };
                 let dir = tab.filelist_path.as_deref().and_then(Path::parent);
                 let dir = dir.map(Path::to_path_buf);
+                let (title, lists, all) = picker_texts("filelist_ui.import_title");
                 worker::spawn("keel-filelist-import", move || {
-                    let picked = crate::platform::file_dialog("Import file list", |mut d| {
+                    let picked = crate::platform::file_dialog(title, |mut d| {
                         if let Some(dir) = dir {
                             d = d.set_directory(dir);
                         }
-                        d.add_filter("File lists", OPEN_EXTENSIONS)
-                            .add_filter("All files", &["*"])
+                        d.add_filter(lists, OPEN_EXTENSIONS)
+                            .add_filter(all, &["*"])
                             .pick_file()
                     });
                     let Some(path) = picked else {
@@ -662,14 +678,20 @@ impl AppState {
         match msg {
             FileListMsg::Loaded { pane, path, result } => match result {
                 Ok(searcher) => self.open_list_tab(pane, &path, searcher),
-                Err(e) => self.toasts.error(format!("File list: {e}")),
+                Err(e) => (self.toasts).error(tr("filelist_ui.load_failed").replace("{error}", &e)),
             },
-            FileListMsg::Exported(Ok((path, n))) => self.toasts.info(format!(
-                "Exported {n} {} to {}",
-                if n == 1 { "row" } else { "rows" },
-                path.display()
-            )),
-            FileListMsg::Exported(Err(e)) => self.toasts.error(format!("Export: {e}")),
+            FileListMsg::Exported(Ok((path, n))) => self.toasts.info(
+                tr(if n == 1 {
+                    "filelist_ui.exported_one"
+                } else {
+                    "filelist_ui.exported"
+                })
+                .replace("{n}", &n.to_string())
+                .replace("{path}", &path.display().to_string()),
+            ),
+            FileListMsg::Exported(Err(e)) => {
+                (self.toasts).error(tr("filelist_ui.export_failed").replace("{error}", &e))
+            }
             FileListMsg::Saved {
                 pane,
                 path,
@@ -3174,5 +3196,48 @@ mod tests {
         assert!(row.is_dir);
         assert_eq!(row.size, Some(123));
         assert_eq!(row.attributes, Some(ATTR_DIRECTORY));
+    }
+
+    #[test]
+    fn export_dialog_and_file_list_messages_in_spanish() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("es");
+        for (key, en) in [
+            ("filelist_ui.export_heading", "Export results"),
+            ("filelist_ui.format", "Format"),
+            ("filelist_ui.column_names", "Column names on the first line"),
+            ("filelist_ui.save_as", "Save as…"),
+            ("filelist_ui.cancel", "Cancel"),
+            ("filelist_ui.open_title", "Open file list"),
+            ("filelist_ui.export_title", "Export results"),
+            ("filelist_ui.add_title", "Add to file list"),
+            ("filelist_ui.import_title", "Import file list"),
+            ("filelist_ui.lists_filter", "File lists"),
+            ("filelist_ui.all_files_filter", "All files"),
+            ("filelist_ui.load_failed", "File list: {error}"),
+            ("filelist_ui.exported", "Exported {n} rows to {path}"),
+            ("filelist_ui.export_failed", "Export: {error}"),
+        ] {
+            assert_ne!(tr(key), en, "{key}");
+        }
+        let mut d = ExportDialog {
+            format: Format::Csv,
+            header: true,
+            bom: false,
+            selection: false,
+            selected: 2,
+            shown: 5,
+        };
+        let h = egui_kittest::Harness::new_ui(|ui| {
+            dialog_ui(ui, &mut d, &mut false);
+        });
+        assert!(h.query_by_label("Exportar resultados").is_some());
+        assert!(h.query_by_label("Guardar como…").is_some());
+        assert!(h
+            .query_by_label("Solo las filas seleccionadas (2 de 5)")
+            .is_some());
+        assert!(h.query_by_label("Save as…").is_none());
+        drop(h);
+        crate::i18n::set("en");
     }
 }
