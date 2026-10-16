@@ -402,17 +402,18 @@ pub fn run_steps(
 /// Toast text for an outcome and whether it is all good.
 pub fn summary(o: &Outcome, total: usize, verb: &str) -> (String, bool) {
     if o.failed.is_empty() {
-        return (format!("{verb} {}", crate::jobs::items(o.renamed)), true);
+        let text = (tr("bulk_rename.done").replace("{verb}", verb))
+            .replace("{items}", &crate::i18n::items(o.renamed));
+        return (text, true);
     }
     let shown: Vec<&str> = o.failed.iter().take(3).map(String::as_str).collect();
     let more = o.failed.len().saturating_sub(3);
-    let mut text = format!(
-        "{verb} {} of {total} items. Failed: {}",
-        o.renamed,
-        shown.join("; ")
-    );
+    let mut text = (tr("bulk_rename.done_some").replace("{verb}", verb))
+        .replace("{done}", &o.renamed.to_string())
+        .replace("{total}", &total.to_string())
+        .replace("{failed}", &shown.join("; "));
     if more > 0 {
-        text.push_str(&format!("; and {more} more"));
+        text += &tr("bulk_rename.and_more").replace("{n}", &more.to_string());
     }
     (text, false)
 }
@@ -721,6 +722,19 @@ mod tests {
         assert_eq!((out.renamed, out.failed.len()), (2, 1));
         let (text, ok) = summary(&out, 3, "Renamed");
         assert!(!ok && text.starts_with("Renamed 2 of 3 items. Failed: x: "));
+        crate::i18n::set("es");
+        let (es, _) = summary(&out, 3, tr("bulk_rename.renamed"));
+        let (all, _) = summary(
+            &execute(&renames, false, |_, _| Ok(())),
+            3,
+            tr("bulk_rename.renamed"),
+        );
+        crate::i18n::set("en");
+        assert!(
+            es.starts_with("Renombrado: 2 de 3 elementos. Fallaron: x: "),
+            "{es}"
+        );
+        assert_eq!(all, "Renombrado: 3 elementos");
     }
 
     #[test]

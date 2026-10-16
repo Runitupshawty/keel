@@ -665,19 +665,18 @@ pub fn restore_offer(file: &std::path::Path) -> anyhow::Result<(String, String)>
     let here = (m.sources.iter())
         .filter(|s| keel_core::backup::reachable(&s.root))
         .count();
-    let about = format!(
-        "Library {} backed up {} by Keel {}: {}, {here} found on this machine (walked again; \
-         the others stay offline until their folder is back). It is restored as a new library \
-         beside the open one; Settings → Library switches to it.",
-        m.library,
-        when(Some(m.created)),
-        m.keel_version,
-        counted(
-            m.sources.len() as u64,
-            "library_text.source_one",
-            "library_text.sources"
-        ),
-    );
+    let about = (tr("library_text.restore_about").replace("{library}", &m.library))
+        .replace("{when}", &when(Some(m.created)))
+        .replace("{version}", &m.keel_version)
+        .replace(
+            "{sources}",
+            &counted(
+                m.sources.len() as u64,
+                "library_text.source_one",
+                "library_text.sources",
+            ),
+        )
+        .replace("{here}", &here.to_string());
     Ok((about, name))
 }
 
@@ -704,14 +703,16 @@ fn restore(
             (r.name, r.sources.len())
         }
     };
-    Ok(format!(
-        "Restored library {name} ({}): switch to it in Settings → Library",
-        counted(
-            sources as u64,
-            "library_text.source_one",
-            "library_text.sources"
-        )
-    ))
+    Ok(tr("library_text.restored")
+        .replace("{name}", &name)
+        .replace(
+            "{sources}",
+            &counted(
+                sources as u64,
+                "library_text.source_one",
+                "library_text.sources",
+            ),
+        ))
 }
 
 /// The source whose root holds `p` (a real path), with `p` relative to it.
@@ -3088,7 +3089,9 @@ impl AppState {
                     tr("library_msg.restore_title"),
                     tr("library_msg.backup_filter"),
                 );
+                let lang = crate::i18n::current();
                 worker::spawn("keel-library-restore-pick", move || {
+                    crate::i18n::set(lang); // the offer and its toast in the window's language
                     let Some(file) = crate::platform::file_dialog(title, |d| {
                         d.add_filter(filter, &[keel_core::backup::EXTENSION])
                             .pick_file()
@@ -3099,7 +3102,9 @@ impl AppState {
                         Ok((about, name)) => {
                             Msg::Library(LibMsg::RestorePicked { file, about, name })
                         }
-                        Err(e) => Msg::Toast(format!("Restore library: {e:#}")),
+                        Err(e) => Msg::Toast(
+                            tr("library_text.restore_failed").replace("{error}", &format!("{e:#}")),
+                        ),
                     };
                     worker::send(&tx, &ctx, msg);
                 });
@@ -3107,7 +3112,9 @@ impl AppState {
             LibCmd::RestoreAs { file, name } => {
                 let backend = self.library.backend.clone().filter(|_| !self.library.lost);
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                let lang = crate::i18n::current();
                 worker::spawn("keel-library-restore", move || {
+                    crate::i18n::set(lang);
                     let msg = match restore(backend.as_ref(), &file, &name) {
                         Ok(text) => {
                             let data = crate::settings::data_dir().unwrap_or_default();
@@ -3115,7 +3122,9 @@ impl AppState {
                             worker::send(&tx, &ctx, list);
                             Msg::Library(LibMsg::Note(text))
                         }
-                        Err(e) => Msg::Toast(format!("Restore library: {e:#}")),
+                        Err(e) => Msg::Toast(
+                            tr("library_text.restore_failed").replace("{error}", &format!("{e:#}")),
+                        ),
                     };
                     worker::send(&tx, &ctx, msg);
                 });
@@ -3453,7 +3462,9 @@ impl LibraryUi {
             return;
         }
         let sources = self.sources.clone();
+        let lang = crate::i18n::current();
         self.spawn("keel-library-badges", move |b| {
+            crate::i18n::set(lang); // the badges' hover text in the window's language
             Some(LibMsg::Badges(b.badges(&sources, &dirs)))
         });
     }
@@ -3540,26 +3551,31 @@ pub struct Badge {
 }
 
 pub fn badge_of(r: &keel_api::types::Copies) -> Badge {
-    let plural = |n: u64, one: &str, many: &str| {
-        if n == 1 {
-            format!("1 {one}")
-        } else {
-            format!("{n} {many}")
-        }
-    };
-    let mut hover = format!(
-        "{} in {}",
-        plural(r.copies, "copy", "copies"),
-        plural(r.failure_domains, "failure domain", "failure domains")
-    );
+    let mut hover = tr("library_text.badge_in")
+        .replace(
+            "{copies}",
+            &counted(
+                r.copies,
+                "library_text.badge_copy_one",
+                "library_text.badge_copies",
+            ),
+        )
+        .replace(
+            "{domains}",
+            &counted(
+                r.failure_domains,
+                "library_text.badge_domain_one",
+                "library_text.badge_domains",
+            ),
+        );
     if r.offline_copies > 0 {
-        hover += &format!(" ({} offline)", r.offline_copies);
+        hover += &tr("library_text.badge_offline").replace("{n}", &count(r.offline_copies));
     }
-    hover += if r.backed_up {
-        "; backed up"
+    hover += tr(if r.backed_up {
+        "library_text.badge_backed_up"
     } else {
-        "; not backed up"
-    };
+        "library_text.badge_not_backed_up"
+    });
     for c in &r.locations {
         let mut flags = String::new();
         let state = c.state.map(crate::backend::volume_state);
@@ -3567,19 +3583,18 @@ pub fn badge_of(r: &keel_api::types::Copies) -> Badge {
             flags = format!(" [{}]", state_text(state));
         }
         if c.backup {
-            flags += " [backup]";
+            flags += tr("library_text.badge_backup");
         }
         if c.claimed {
-            flags += " [claimed by the device, not counted]";
+            flags += tr("library_text.badge_claimed");
         }
-        hover += &format!(
-            "\n• {} on {} ({}){flags}",
-            c.path, c.volume, c.failure_domain
-        );
+        let on = (tr("library_text.badge_on").replace("{path}", &c.path))
+            .replace("{volume}", &c.volume)
+            .replace("{domain}", &c.failure_domain);
+        hover += &format!("\n• {on}{flags}");
     }
-    hover += "\nCopies count files with the same content (hard links once) on volumes that are \
-              not lost or retired; volumes on one disk, cloud account or host are one failure \
-              domain. Files not hashed yet show 1.";
+    hover += "\n";
+    hover += tr("library_text.badge_how");
     Badge {
         text: format!("{}× · {}", r.copies, r.failure_domains),
         hover,

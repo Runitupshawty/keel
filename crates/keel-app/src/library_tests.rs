@@ -871,16 +871,38 @@ fn copies_badge_model() {
         b.hover
     );
     assert!(b.hover.contains("x.jpg on C (disk:c)"), "{}", b.hover);
-    let b = badge_of(&Copies::from(Redundancy {
-        copies: 3,
-        failure_domains: 2,
-        backed_up: true,
-        offline_copies: 1,
-        locations: vec![
-            copy("e", VolumeState::Archived, true),
-            copy("f", VolumeState::Online, false),
-        ],
-    }));
+    let three = || {
+        badge_of(&Copies::from(Redundancy {
+            copies: 3,
+            failure_domains: 2,
+            backed_up: true,
+            offline_copies: 1,
+            locations: vec![
+                copy("e", VolumeState::Archived, true),
+                copy("f", VolumeState::Online, false),
+            ],
+        }))
+    };
+    crate::i18n::set("es");
+    let es = three().hover;
+    crate::i18n::set("en");
+    assert!(
+        es.starts_with("3 copias en 2 dominios de fallo (1 sin conexión); con copia de seguridad"),
+        "{es}"
+    );
+    assert!(
+        es.contains("x.jpg en E (disk:e) [archivado] [copia de seguridad]"),
+        "{es}"
+    );
+    assert!(
+        es.contains("[reclamado por el dispositivo, no cuenta]"),
+        "{es}"
+    );
+    assert!(
+        es.ends_with("Los archivos aún sin hash muestran 1."),
+        "{es}"
+    );
+    let b = three();
     assert_eq!(b.text, "3× · 2");
     assert!(!b.risk);
     assert!(b
@@ -1188,9 +1210,24 @@ fn restore_offers_a_free_name_and_restores_beside_the_open_library() {
     );
     // Once more under that name: refused, nothing replaced.
     s.toasts.list.clear();
-    s.library_cmd(0, LibCmd::RestoreAs { file, name });
+    crate::i18n::set("es");
+    let (about, _) = restore_offer(&file).unwrap();
+    s.library_cmd(
+        0,
+        LibCmd::RestoreAs {
+            file: file.clone(),
+            name,
+        },
+    );
+    crate::i18n::set("en");
+    assert!(
+        about.contains("1 fuente, 1 encontrados en este equipo"),
+        "{about}"
+    );
+    // The worker's toast in the language of the window that started it.
     pump_until(&mut s, "refused", |s| {
-        s.toasts.list.iter().any(|t| t.text.contains("exists"))
+        (s.toasts.list.iter())
+            .any(|t| t.text.starts_with("Restaurar la biblioteca: ") && t.text.contains("exists"))
     });
     let _ = std::fs::remove_dir_all(&dir);
     let junk = tmp.join("junk.keelbackup");

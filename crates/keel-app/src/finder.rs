@@ -123,7 +123,7 @@ pub fn run(s: &mut AppState, p: usize, cmd: FinderCmd) {
         FinderCmd::TogglePathBar => s.settings.finder.path_bar = !s.settings.finder.path_bar,
         FinderCmd::CopyPathname(path) => {
             s.ctx.copy_text(path.display());
-            s.toasts.info("Copied path");
+            s.toasts.info(crate::i18n::tr("state.copied_path"));
         }
         FinderCmd::DropOnCrumb {
             pane,
@@ -178,7 +178,7 @@ fn drop_on_crumb(
         s.tx.clone(),
         s.ctx.clone(),
     ) {
-        s.toasts.error("Could not start the transfer");
+        s.toasts.error(crate::i18n::tr("state.transfer_failed"));
     }
 }
 
@@ -388,5 +388,16 @@ mod tests {
         // An older config.toml without the table gets the defaults.
         let (old, _) = crate::settings::parse_lenient("theme = \"dark\"").unwrap();
         assert_eq!(old.finder, FinderSettings::default());
+    }
+
+    /// Backlog 4: the toolbar's toasts in the interface language.
+    #[test]
+    fn copy_path_toast_speaks_spanish() {
+        let dir = temp("es", &["a.txt"]);
+        let mut s = state(&dir);
+        crate::i18n::set("es");
+        run(&mut s, 0, CopyPathname(VPath::local(dir.join("a.txt"))));
+        crate::i18n::set("en");
+        assert_eq!(s.toasts.list.last().unwrap().text, "Ruta copiada");
     }
 }
