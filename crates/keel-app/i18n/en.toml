@@ -1414,6 +1414,8 @@ quality_hover = "Smaller files have a softer picture; Better picture makes large
 quality_smaller = "Smaller file"
 quality_standard = "Standard"
 quality_better = "Better picture"
+quality_better_sound = "Better sound"
+quality_hover_audio = "Smaller files sound a little worse; Better sound makes larger files."
 convert = "Convert"
 cancel = "Cancel"
 

@@ -190,7 +190,8 @@ impl Turn {
     }
 }
 
-/// File size against picture quality for MP4 and WebM; GIF and audio formats ignore it.
+/// File size against picture and sound quality for MP4 and WebM, and against sound for M4A
+/// and MP3; FLAC, WAV, GIF, PNG and MKV ignore it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Quality {
     Smaller,
@@ -213,7 +214,7 @@ impl Quality {
 }
 
 /// Edits to the picture and sound of MP4, WebM and GIF outputs (MKV takes only the mute);
-/// audio formats ignore them.
+/// audio formats take only the quality (M4A and MP3) and the even volume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
     pub turn: Turn,
@@ -300,6 +301,13 @@ pub fn args(
         Quality::Standard => ("23", "3", "32"),
         Quality::Better => ("18", "2", "24"),
     };
+    // Sound levels: M4A's AAC bitrate, MP3's libmp3lame -q:a (lower is better), MP4's AAC
+    // and WebM's Opus bitrate.
+    let (m4a, mp3, mp4_sound, opus) = match edit.quality {
+        Quality::Smaller => ("128k", "5", "128k", "96k"),
+        Quality::Standard => ("192k", "2", "160k", "128k"),
+        Quality::Better => ("256k", "0", "256k", "192k"),
+    };
     let rest: &[&str] = match format {
         Format::Mp4 if ffmpeg_has_x264 => &[
             "-map",
@@ -317,7 +325,7 @@ pub fn args(
             "-c:a",
             "aac",
             "-b:a",
-            "160k",
+            mp4_sound,
             "-movflags",
             "+faststart",
         ],
@@ -333,12 +341,12 @@ pub fn args(
             "-c:a",
             "aac",
             "-b:a",
-            "160k",
+            mp4_sound,
             "-movflags",
             "+faststart",
         ],
-        Format::M4a => &["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"],
-        Format::Mp3 => &["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2"],
+        Format::M4a => &["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", m4a],
+        Format::Mp3 => &["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", mp3],
         Format::Flac => &["-vn", "-map", "0:a:0", "-c:a", "flac"],
         Format::Wav => &["-vn", "-map", "0:a:0", "-c:a", "pcm_s16le"],
         // An audio-only input maps no video and becomes Opus audio in WebM.
@@ -358,7 +366,7 @@ pub fn args(
             "-c:a",
             "libopus",
             "-b:a",
-            "128k",
+            opus,
         ],
         Format::Gif => &["-an", "-map", "0:v:0", "-loop", "0"],
         Format::Png => &[
@@ -620,6 +628,28 @@ fn known_or_unknown(format: Format) -> bool {
     makes(format, |name| known_encoder(&ffmpeg, name).unwrap_or(true))
 }
 
+/// The Quality choice; for audio-only formats (`audio`) it speaks of the sound, not the picture.
+fn quality_combo(ui: &mut egui::Ui, quality: &mut Quality, audio: bool) {
+    let label = |q: Quality| match q {
+        Quality::Better if audio => tr("video_convert.quality_better_sound"),
+        q => q.label(),
+    };
+    let hover = if audio {
+        "video_convert.quality_hover_audio"
+    } else {
+        "video_convert.quality_hover"
+    };
+    egui::ComboBox::from_label(tr("video_convert.quality"))
+        .selected_text(label(*quality))
+        .show_ui(ui, |ui| {
+            for q in Quality::ALL {
+                ui.selectable_value(quality, q, label(q));
+            }
+        })
+        .response
+        .on_hover_text(tr(hover));
+}
+
 pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option<Action> {
     ui.strong(tr("video_convert.title"));
     ui.label(
@@ -685,23 +715,15 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 }
             });
         let encodes = !matches!(d.format, Format::Gif | Format::Png);
-        ui.add_enabled_ui(encodes, |ui| {
-            egui::ComboBox::from_label(tr("video_convert.quality"))
-                .selected_text(d.edit.quality.label())
-                .show_ui(ui, |ui| {
-                    for q in Quality::ALL {
-                        ui.selectable_value(&mut d.edit.quality, q, q.label());
-                    }
-                })
-                .response
-                .on_hover_text(tr("video_convert.quality_hover"));
-        });
+        ui.add_enabled_ui(encodes, |ui| quality_combo(ui, &mut d.edit.quality, false));
         if d.format != Format::Gif {
             ui.add_enabled(
                 encodes,
                 egui::Checkbox::new(&mut d.edit.mute, tr("video_convert.mute")),
             );
         }
+    } else if matches!(d.format, Format::M4a | Format::Mp3) {
+        quality_combo(ui, &mut d.edit.quality, true);
     }
     if takes_even_volume(d.format) {
         ui.add_enabled(
@@ -2331,14 +2353,14 @@ mod tests {
     }
 
     #[test]
-    fn quality_is_ignored_for_audio_and_gif() {
+    fn quality_is_ignored_for_lossless_audio_gif_png_and_mkv() {
         let (i, o) = (Path::new("in.mov"), Path::new("out"));
         for format in [
-            Format::M4a,
-            Format::Mp3,
             Format::Flac,
             Format::Wav,
             Format::Gif,
+            Format::Png,
+            Format::Mkv,
         ] {
             let standard = args(
                 true,
@@ -2359,6 +2381,69 @@ mod tests {
                 assert_eq!(a, standard, "{format:?} {quality:?}");
             }
         }
+    }
+
+    #[test]
+    fn quality_sets_the_sound_bitrate() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let level = |x264: bool, format: Format, edit: Edit, flag: &str| {
+            let a = strings(args(x264, format, None, Trim::default(), edit, i, o, &[]));
+            assert!(a.iter().filter(|s| *s == flag).count() <= 1, "{a:?}");
+            let at = a.iter().position(|s| s == flag)?;
+            Some(a[at + 1].clone())
+        };
+        for (x264, format, flag, levels) in [
+            (true, Format::M4a, "-b:a", ["128k", "192k", "256k"]),
+            (true, Format::Mp3, "-q:a", ["5", "2", "0"]),
+            (true, Format::Mp4, "-b:a", ["128k", "160k", "256k"]),
+            (false, Format::Mp4, "-b:a", ["128k", "160k", "256k"]),
+            (true, Format::Webm, "-b:a", ["96k", "128k", "192k"]),
+        ] {
+            for (quality, want) in Quality::ALL.into_iter().zip(levels) {
+                let edit = Edit {
+                    quality,
+                    ..Edit::default()
+                };
+                let got = level(x264, format, edit, flag);
+                assert_eq!(got.as_deref(), Some(want), "{format:?} {quality:?}");
+                if matches!(format, Format::Mp4 | Format::Webm) {
+                    let muted = Edit { mute: true, ..edit };
+                    assert_eq!(level(x264, format, muted, "-b:a"), None, "{format:?}");
+                    assert_eq!(level(x264, format, muted, "-c:a"), None, "{format:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audio_formats_show_the_quality_choice() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("en");
+        let mut d = ConvertDialog::new(vec![PathBuf::from("a.wav")]);
+        d.format = Format::Mp3;
+        d.mp3 = true;
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui, d: &mut ConvertDialog| {
+                super::ui(ui, d, &mut false);
+            },
+            d,
+        );
+        let combo = |h: &egui_kittest::Harness<'_, ConvertDialog>| {
+            h.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox))
+                .any(|n| n.label().as_deref() == Some("Quality"))
+        };
+        assert!(combo(&h), "MP3 shows Quality");
+        h.query_all(egui_kittest::kittest::by().role(egui::accesskit::Role::ComboBox))
+            .find(|n| n.label().as_deref() == Some("Quality"))
+            .unwrap()
+            .click();
+        h.run();
+        h.get_by_label("Better sound").click();
+        h.run();
+        assert_eq!(h.state().edit.quality, Quality::Better);
+        h.state_mut().format = Format::Flac;
+        h.run();
+        assert!(!combo(&h), "FLAC hides Quality");
     }
 
     #[test]
