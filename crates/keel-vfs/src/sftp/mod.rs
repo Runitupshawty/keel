@@ -682,7 +682,10 @@ pub(crate) fn cached_download(
     }
     let after = provider.stat(p)?;
     anyhow::ensure!(
-        done == before.size && before.size == after.size && before.modified == after.modified,
+        // An FTP server without `SIZE` lists a link with its own size, not its target's.
+        (before.is_link || done == before.size)
+            && before.size == after.size
+            && before.modified == after.modified,
         "source changed during download: {}",
         p.display()
     );
@@ -916,6 +919,7 @@ async fn read_dir(s: &conn::Session, dir: &str) -> Result<Vec<(String, FileAttri
     let handle = s.raw.opendir(dir).await.map_err(wire_error)?.handle;
     let result = async {
         let mut files = Vec::new();
+        let mut bytes = 0u64;
         loop {
             match s.raw.readdir(&handle).await {
                 Ok(batch) => {
@@ -923,6 +927,8 @@ async fn read_dir(s: &conn::Session, dir: &str) -> Result<Vec<(String, FileAttri
                         if file.filename == "." || file.filename == ".." {
                             continue;
                         }
+                        bytes += file.filename.len() as u64;
+                        within_caps(files.len() + 1, bytes)?;
                         anyhow::ensure!(
                             valid_name(&file.filename),
                             "invalid remote directory entry"
@@ -941,6 +947,15 @@ async fn read_dir(s: &conn::Session, dir: &str) -> Result<Vec<(String, FileAttri
     let files = result?;
     closed?;
     Ok(files)
+}
+/// A server that never sends EOF stops being read at the FTP listing caps.
+fn within_caps(entries: usize, name_bytes: u64) -> Result<()> {
+    use crate::ftp::list::{MAX_BYTES, MAX_ENTRIES};
+    anyhow::ensure!(
+        entries <= MAX_ENTRIES && name_bytes <= MAX_BYTES,
+        "the folder has more than {MAX_ENTRIES} entries"
+    );
+    Ok(())
 }
 /// A link's target attributes; `None` for a dangling or unreadable target.
 async fn link_target(s: &conn::Session, path: String) -> Result<Option<FileAttributes>> {
@@ -1344,6 +1359,15 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sftp_listing_stops_past_the_entry_cap() {
+        use crate::ftp::list::{MAX_BYTES, MAX_ENTRIES};
+        within_caps(MAX_ENTRIES, MAX_BYTES).unwrap();
+        let e = within_caps(MAX_ENTRIES + 1, 0).unwrap_err();
+        assert!(e.to_string().contains("more than"), "{e}");
+        within_caps(1, MAX_BYTES + 1).unwrap_err();
+    }
 
     fn remote(host: &str) -> RemoteHost {
         RemoteHost {

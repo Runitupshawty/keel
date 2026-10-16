@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 use crossbeam_channel::Sender;
 use list::{Item, Type};
 use std::{
+    collections::HashSet,
     io::{self, BufReader, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
     path::PathBuf,
@@ -362,6 +363,8 @@ impl Pool {
 
 pub struct FtpProvider {
     pool: Arc<Pool>,
+    /// Folders already swept for stale staging files this session.
+    swept: parking_lot::Mutex<HashSet<String>>,
 }
 
 impl FtpProvider {
@@ -392,6 +395,7 @@ impl FtpProvider {
                 timeout: parking_lot::RwLock::new(TIMEOUT),
                 roots,
             }),
+            swept: parking_lot::Mutex::default(),
         }
     }
     pub fn status(&self) -> ConnStatus {
@@ -490,21 +494,27 @@ impl FtpProvider {
         self.validate(p)?;
         let dir = parent_of(&p.path);
         let mut lease = self.pool.lease().with_context(|| p.display())?;
-        // Best effort: a day-old staging file here was left by a crash or a lost connection.
-        let now = SystemTime::now();
-        let items = match list_on(lease.conn(), &dir) {
-            Ok(items) => items,
-            Err(e) if keeps(&e) => Vec::new(),
-            Err(e) => return Err(self.fail(lease, e).context(p.display())),
-        };
-        {
-            for (item, _) in items {
-                let old = item
-                    .modified
-                    .and_then(|t| now.duration_since(t).ok())
-                    .is_some_and(|age| age > STALE_PARTIAL);
-                if old && item.kind == Type::File && is_partial(&item.name) {
-                    let _ = lease.conn().ftp.rm(join(&dir, &item.name));
+        // Best effort, once per folder: a day-old staging file here was left by a crash or
+        // a lost connection.
+        if self.swept.lock().insert(dir.clone()) {
+            let now = SystemTime::now();
+            match list_on(lease.conn(), &dir) {
+                Ok(items) => {
+                    for (item, _) in items {
+                        let old = item
+                            .modified
+                            .and_then(|t| now.duration_since(t).ok())
+                            .is_some_and(|age| age > STALE_PARTIAL);
+                        if old && item.kind == Type::File && is_partial(&item.name) {
+                            let _ = lease.conn().ftp.rm(join(&dir, &item.name));
+                        }
+                    }
+                }
+                Err(e) if keeps(&e) => {}
+                // The connection may be mid-listing: closed quietly, the upload takes another.
+                Err(_) => {
+                    drop(lease);
+                    lease = self.pool.lease().with_context(|| p.display())?;
                 }
             }
         }
@@ -633,6 +643,12 @@ impl FtpProvider {
                 if child.name.contains(UNDECODABLE) {
                     return Err(undecodable(&child.path).context("nothing was deleted"));
                 }
+                // `validate` refuses these, so deleting it would fail half-way.
+                anyhow::ensure!(
+                    !child.name.contains(['\r', '\n']),
+                    "{}: a name with a line break cannot be deleted over FTP; nothing was deleted",
+                    child.path.display()
+                );
                 self.collect_tree(&child, out, depth + 1)?;
             }
         }
@@ -724,12 +740,27 @@ fn list_on(c: &mut Conn, dir: &str) -> FtpResult<Vec<(Item, bool)>> {
         let link = item.kind == Type::Link;
         if link {
             probes += 1;
-            let dir = probes <= LINK_PROBES && c.ftp.cwd(join(dir, &item.name)).is_ok();
+            let path = join(dir, &item.name);
+            let probe = probes <= LINK_PROBES;
+            let dir = probe && c.ftp.cwd(&path).is_ok();
             item.kind = if dir { Type::Dir } else { Type::File };
+            if probe && !dir {
+                target_size(c, &path, &mut item);
+            }
         }
         out.push((item, link));
     }
     Ok(out)
+}
+
+/// A link to a file is listed with its own size (its target path's length): the target's
+/// size from `SIZE` replaces it when the server answers.
+fn target_size(c: &mut Conn, path: &str, item: &mut Item) {
+    if c.size {
+        if let Ok(n) = c.ftp.size(path) {
+            item.size = n as u64;
+        }
+    }
 }
 
 /// `path`'s entry and whether it is a link (`MLST`, else its parent's listing); None when
@@ -753,6 +784,9 @@ fn stat_on(c: &mut Conn, path: &str) -> FtpResult<Option<(Item, bool)>> {
                     if link {
                         let dir = c.ftp.cwd(path).is_ok();
                         item.kind = if dir { Type::Dir } else { Type::File };
+                        if !dir {
+                            target_size(c, path, &mut item);
+                        }
                     }
                     return Ok(Some((item, link)));
                 }

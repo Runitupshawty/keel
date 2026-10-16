@@ -69,8 +69,12 @@ fn lines_within(r: impl BufRead, max_bytes: u64, max_lines: usize) -> io::Result
                 "FTP listing line too long",
             ));
         }
-        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        // One line end only: a name may itself end in CR (the macOS folder icon `Icon\r`).
+        if buf.last() == Some(&b'\n') {
             buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
         }
         if buf.is_empty() {
             continue;
@@ -381,6 +385,14 @@ mod tests {
         ] {
             assert_eq!(mlsd(skipped), None, "{skipped:?}");
         }
+    }
+
+    #[test]
+    fn lines_keep_a_carriage_return_at_the_end_of_a_name() {
+        assert_eq!(lines(&b"Icon\r\r\n"[..]).unwrap(), ["Icon\r"]);
+        assert_eq!(lines(&b"a\r\n"[..]).unwrap(), ["a"]);
+        assert_eq!(lines(&b"a\n"[..]).unwrap(), ["a"]);
+        assert_eq!(lines(&b"x\nlast\r"[..]).unwrap(), ["x", "last\r"]);
     }
 
     #[test]
