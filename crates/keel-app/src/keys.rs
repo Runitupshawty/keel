@@ -250,6 +250,8 @@ pub enum Action {
         format: crate::video_convert::Format,
         /// MP4 height cap (never upscaled); `None` keeps the original size.
         max_height: Option<u32>,
+        /// Start and end times kept from each file; the default keeps it whole.
+        trim: crate::video_convert::Trim,
     },
     MergePdfs,
     /// The Merge PDFs dialog's answer: `src` in page order, `name` the new file's name.
