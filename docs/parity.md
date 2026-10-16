@@ -106,7 +106,7 @@ Keel column: **Has** (where it is documented), **Part** (what is missing), **Lac
 | Proxy pairing (pair through an already paired device) | alpha (alpha.2) | [SD-REL] | **Lacks** |
 | Browse and operate another device's granted sources; revocable shares | described | [SD-README] | **Has**: `node://`, read or read-write grants |
 | Spacedrop | v1 (0.2) | [SD-B02] | **Has**: resumable and verified |
-| Library sync between devices (index replication, library join) | alpha; landed in part | [SD-REL], [SD-STATUS] | **Part**: tags and favorites sync; another device's files are reached as `node://` sources, not by copying its index |
+| Library sync between devices (index replication, library join) | alpha; landed in part | [SD-REL], [SD-STATUS] | **Part**: tags, favorites, folder colors and icons, and collections sync; another device's files are reached as `node://` sources, not by copying its index |
 | Device status (LAN, relay, offline) with storage | mockup | [SD-WEB] | **Has** |
 | Mounts on macOS, Windows and Linux, with range reads | described | [SD-README] | **Part**: the Linux release has them; on Windows and macOS you build them from source ([daemon.md](daemon.md#mounts)) |
 

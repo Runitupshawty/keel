@@ -141,12 +141,13 @@ impl Node {
     }
 
     /// Answers a `SyncPull`: this device's changes after the sequence number given for it
-    /// (folder styles only when the puller reads them: `styles`).
+    /// (folder styles only when the puller reads them: `styles`; collections likewise).
     pub(crate) async fn serve_sync(
         &self,
         peer: PeerId,
         since: Vec<(NodeId, u64)>,
         styles: bool,
+        collections: bool,
     ) -> Result<Response> {
         if !self.syncs_with(&peer) {
             return Ok(Response::Denied("library sync is off".into()));
@@ -161,6 +162,15 @@ impl Node {
         if !styles {
             // An older Keel fails to read a page with a kind it does not know.
             (page.entries).retain(|e| !matches!(e.op, keel_core::SyncOp::Style { .. }));
+        }
+        if !collections {
+            use keel_core::SyncOp::{Collection, CollectionDeleted, Member};
+            (page.entries).retain(|e| {
+                !matches!(
+                    e.op,
+                    Collection { .. } | CollectionDeleted { .. } | Member { .. }
+                )
+            });
         }
         for e in &mut page.entries {
             e.device = me.clone();
@@ -222,6 +232,7 @@ impl Node {
             let pull = Request::SyncPull {
                 since: vec![(peer.0, since)],
                 styles: true,
+                collections: true,
             };
             let (mut entries, mut more, mut upto, epoch) = match self.request(peer, pull).await? {
                 Response::SyncEntries {

@@ -310,6 +310,10 @@ pub enum Request {
         /// host leaves them out for an older puller, which could not read the page.
         #[serde(default)]
         styles: bool,
+        /// The puller reads collections (`keel_core::SyncOp::Collection`,
+        /// `CollectionDeleted` and `Member`): a host leaves them out for an older puller.
+        #[serde(default)]
+        collections: bool,
     },
 }
 impl Request {

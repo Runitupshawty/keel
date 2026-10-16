@@ -1,7 +1,8 @@
 //! Collections: named, hand-ordered lists of files and folders from any source (an album of
 //! photos from three drives, the documents for a trip). Kept in `library.db`; an item is a
 //! record like a recent, so a move or rename the index records keeps it, and an item whose
-//! record is gone is dropped when the collection is read.
+//! record is gone is dropped when the collection is read. Collections and their items sync
+//! to paired devices (`crate::sync`); their order does not.
 
 use crate::library::RecordRef;
 use crate::{Library, LibraryHit, SourceId};
@@ -19,11 +20,9 @@ pub struct Collection {
     pub items: usize,
 }
 
+/// The rule received names follow too, so every collection can sync.
 fn check_name(name: &str) -> Result<()> {
-    anyhow::ensure!(
-        !name.trim().is_empty() && name.trim() == name,
-        "invalid name {name:?}"
-    );
+    anyhow::ensure!(crate::valid_tag_name(name), "invalid name {name:?}");
     Ok(())
 }
 
@@ -65,7 +64,20 @@ impl Library {
         let c = self.shared.db.get()?;
         c.execute("INSERT INTO collection(name) VALUES (?1)", [name])
             .with_context(|| format!("collection {name:?} already exists"))?;
-        Ok(c.last_insert_rowid())
+        let id = c.last_insert_rowid();
+        self.log_sync(vec![self.collection_change(id)?])?;
+        Ok(id)
+    }
+
+    /// The collection's stable id (the same on every device it syncs to).
+    pub(crate) fn collection_uid(&self, id: CollectionId) -> Result<String> {
+        self.shared
+            .db
+            .get()?
+            .query_row("SELECT uid FROM collection WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .with_context(|| format!("no collection {id}"))
     }
 
     pub fn rename_collection(&self, id: CollectionId, name: &str) -> Result<()> {
@@ -79,11 +91,18 @@ impl Library {
                 params![id, name],
             )
             .with_context(|| format!("collection {name:?} already exists"))?;
-        Ok(())
+        self.log_sync(vec![self.collection_change(id)?])
     }
 
     /// Deletes a collection (never its files).
     pub fn delete_collection(&self, id: CollectionId) -> Result<()> {
+        let uid = self.collection_uid(id)?;
+        self.delete_collection_rows(id)?;
+        self.log_collection_deleted(&uid)
+    }
+
+    /// `delete_collection` without the sync log.
+    pub(crate) fn delete_collection_rows(&self, id: CollectionId) -> Result<()> {
         let mut c = self.shared.db.get()?;
         let tx = c.transaction()?;
         tx.execute("DELETE FROM collection_item WHERE collection = ?1", [id])?;
@@ -94,7 +113,7 @@ impl Library {
     }
 
     /// The items in order, as records (gone ones included).
-    fn item_refs(&self, id: CollectionId) -> Result<Vec<RecordRef>> {
+    pub(crate) fn item_refs(&self, id: CollectionId) -> Result<Vec<RecordRef>> {
         let c = self.shared.db.get()?;
         let mut stmt = c.prepare(
             "SELECT source, record FROM collection_item WHERE collection = ?1 ORDER BY pos",
@@ -129,6 +148,18 @@ impl Library {
     /// Appends records at the end; ones already in the collection stay where they are.
     /// Returns how many were added.
     pub fn add_to_collection(&self, id: CollectionId, records: &[RecordRef]) -> Result<usize> {
+        let added = self.add_items(id, records)?;
+        let uid = self.collection_uid(id)?;
+        self.log_sync(self.member_changes(&uid, &added, true)?)?;
+        Ok(added.len())
+    }
+
+    /// `add_to_collection` without the sync log: the records added.
+    pub(crate) fn add_items(
+        &self,
+        id: CollectionId,
+        records: &[RecordRef],
+    ) -> Result<Vec<RecordRef>> {
         self.collection_exists(id)?;
         let mut items = self.item_refs(id)?;
         let before = items.len();
@@ -138,17 +169,30 @@ impl Library {
             }
         }
         self.write_items(id, &items)?;
-        Ok(items.len() - before)
+        Ok(items.split_off(before))
     }
 
     /// Takes records out of the collection (never touching the files); returns how many.
     pub fn remove_from_collection(&self, id: CollectionId, records: &[RecordRef]) -> Result<usize> {
+        let removed = self.remove_items(id, records)?;
+        let uid = self.collection_uid(id)?;
+        self.log_sync(self.member_changes(&uid, &removed, false)?)?;
+        Ok(removed.len())
+    }
+
+    /// `remove_from_collection` without the sync log: the records taken out.
+    pub(crate) fn remove_items(
+        &self,
+        id: CollectionId,
+        records: &[RecordRef],
+    ) -> Result<Vec<RecordRef>> {
         self.collection_exists(id)?;
-        let mut items = self.item_refs(id)?;
-        let before = items.len();
-        items.retain(|r| !records.contains(r));
-        self.write_items(id, &items)?;
-        Ok(before - items.len())
+        let (removed, kept): (Vec<RecordRef>, Vec<RecordRef>) = self
+            .item_refs(id)?
+            .into_iter()
+            .partition(|r| records.contains(r));
+        self.write_items(id, &kept)?;
+        Ok(removed)
     }
 
     /// Moves `records` (in their collection order) to just before `before`, or to the end

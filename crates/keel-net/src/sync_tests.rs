@@ -290,6 +290,7 @@ fn folder_styles_travel_only_to_pullers_that_read_them() {
         let req = Request::SyncPull {
             since: vec![(t.a.node.id(), 0)],
             styles,
+            collections: true,
         };
         match t.rt.block_on(t.b.node.request(&t.a.id(), req)).unwrap() {
             Response::SyncEntries { entries, .. } => entries,
@@ -315,9 +316,68 @@ fn a_pull_without_the_styles_field_decodes() {
     })
     .unwrap();
     match crate::wire::decode::<Request>(&bytes).unwrap() {
-        Request::SyncPull { since, styles } => {
+        Request::SyncPull { since, styles, .. } => {
             assert_eq!(since, [(id, 3)]);
             assert!(!styles);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Collections and their items travel in pages, but only to a puller that reads them; an
+/// older Keel's pull (no `collections` in its request) gets the page without them.
+#[test]
+fn collections_travel_only_to_pullers_that_read_them() {
+    let t = two(&[("a.txt", "a")], &[], manual());
+    t.on();
+    let trip = t.a.lib.create_collection("Trip").unwrap();
+    t.a.lib
+        .add_to_collection(trip, &[t.a.rec("a.txt")])
+        .unwrap();
+    let pull = |collections: bool| {
+        let req = Request::SyncPull {
+            since: vec![(t.a.node.id(), 0)],
+            styles: true,
+            collections,
+        };
+        match t.rt.block_on(t.b.node.request(&t.a.id(), req)).unwrap() {
+            Response::SyncEntries { entries, .. } => entries,
+            other => panic!("{other:?}"),
+        }
+    };
+    use keel_core::SyncOp::{Collection, Member};
+    let is_collection =
+        |e: &keel_core::SyncEntry| matches!(e.op, Collection { .. } | Member { .. });
+    assert_eq!(pull(true).iter().filter(|e| is_collection(e)).count(), 2);
+    assert_eq!(pull(false).iter().filter(|e| is_collection(e)).count(), 0);
+    t.close();
+}
+
+/// A pull request from before collections synced (no `collections` field) still decodes.
+#[test]
+fn a_pull_without_the_collections_field_decodes() {
+    #[derive(serde::Serialize)]
+    enum Old {
+        SyncPull {
+            since: Vec<(NodeId, u64)>,
+            styles: bool,
+        },
+    }
+    let id = NodeId([7; 32]);
+    let bytes = crate::wire::encode(&Old::SyncPull {
+        since: vec![(id, 3)],
+        styles: true,
+    })
+    .unwrap();
+    match crate::wire::decode::<Request>(&bytes).unwrap() {
+        Request::SyncPull {
+            since,
+            styles,
+            collections,
+        } => {
+            assert_eq!(since, [(id, 3)]);
+            assert!(styles);
+            assert!(!collections);
         }
         other => panic!("{other:?}"),
     }
