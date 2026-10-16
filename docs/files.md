@@ -386,7 +386,7 @@ Fields follow CSV quoting: a field in double quotes may hold commas and line bre
 
 A folder's or a search's rows carry the size and modified date Keel shows, and attributes for folders and hidden files; created dates are not known there. A path holding a line break is left out of TXT and M3U.
 
-**Editing a list.** In a file list tab, select rows, right-click and choose **Remove from list**: they leave the list (not the disk), the tab searches the shorter list again and its title gets a `•` until the list is saved. **Save list** writes the whole list, not only the rows shown, back to the file it was opened from, in the format its extension names (EFU for any other name), through a temporary file next to it; the file keeps its permissions and a symbolic link is written through. Adding rows and editing columns are not offered yet.
+**Editing a list.** In a file list tab, select rows, right-click and choose **Remove from list**: they leave the list (not the disk), the tab searches the shorter list again and its title gets a `•` until the list is saved. **Save list** writes the whole list, not only the rows shown, back to the file it was opened from, in the format its extension names (EFU for any other name), through a temporary file next to it; the file keeps its permissions and a symbolic link is written through. **Add files…** in the same menu picks files (several at once) and appends them to the list with the size, dates and attributes they have on disk now (a symbolic link is followed); a path already in the list is not added twice, a file that cannot be read is skipped and counted, and a list with extra columns gives the new rows empty values. Editing columns is not offered yet.
 
 **From the command line** (no window, no library):
 

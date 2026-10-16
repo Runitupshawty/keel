@@ -890,6 +890,8 @@ pub fn context_menu(
         ui.add_enabled_ui(!tab.selected.is_empty(), |ui| {
             item(ui, tr("menu.remove_from_list"), "", remove);
         });
+        let add = Action::FileList(crate::filelist_ui::FileListCmd::AddFiles);
+        item(ui, tr("menu.add_to_list"), "", add);
         let save = Action::FileList(crate::filelist_ui::FileListCmd::Save);
         item(ui, tr("menu.save_list"), "", save);
     }
