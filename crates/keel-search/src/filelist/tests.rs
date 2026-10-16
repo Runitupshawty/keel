@@ -337,6 +337,47 @@ fn searching_a_list() {
         .is_err());
 }
 
+#[test]
+fn a_list_answers_everything_syntax() {
+    let text = concat!(
+        "Filename,Size,Date Modified,Attributes\n",
+        "/data/Reports,,,16\n",
+        "/data/Reports/report.pdf,10,2024-03-05T14:07:09Z,32\n",
+        "/data/Reports/annual report.PDF,20,,32\n",
+        "/data/report,30,,32\n",
+        "/other/notes.txt,40,,32\n",
+    );
+    let s = FileListSearcher::new("test.efu", efu(text));
+    // The list's own sizes; no plain term, so path order.
+    assert_eq!(
+        names(&s, "size:>15"),
+        ["report", "annual report.PDF", "notes.txt"]
+    );
+    assert_eq!(names(&s, "dm:2024"), ["report.pdf"]);
+    assert_eq!(
+        names(&s, "ext:txt|ext:pdf"),
+        ["annual report.PDF", "report.pdf", "notes.txt"]
+    );
+    assert_eq!(names(&s, "ext:pdf;txt size:<15"), ["report.pdf"]);
+    assert_eq!(names(&s, "!pdf file:"), ["report", "notes.txt"]);
+    assert_eq!(names(&s, "<notes|annual> !txt"), ["annual report.PDF"]);
+    assert_eq!(names(&s, "attrib:D"), ["Reports"]);
+    let err = s
+        .query(&Query {
+            text: "size:big".into(),
+            ..Query::default()
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("big"), "{err}");
+
+    // Set functions run over the list: two rows share a name.
+    let dupes = FileListSearcher::new(
+        "d.efu",
+        efu("Filename,Size\n/a/x.txt,1\n/b/x.txt,2\n/c/y.txt,3\n"),
+    );
+    assert_eq!(names(&dupes, "dupe:"), ["x.txt", "x.txt"]);
+}
+
 struct TempDir(std::path::PathBuf);
 
 impl TempDir {

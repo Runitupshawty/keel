@@ -688,16 +688,20 @@ fn term_of(text: &str, query: &Query) -> Term {
     }
 }
 
+/// A pane's folder as a path prefix: resolved like a typed `in:`, lowercased, with `/`
+/// separators and a trailing `/` (whole folder names only).
+pub(crate) fn within_prefix(dir: &std::path::Path) -> String {
+    #[cfg(not(windows))]
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir = dir.display().to_string().replace('\\', "/").to_lowercase();
+    format!("{}/", dir.trim_end_matches('/'))
+}
+
 pub(crate) fn compile(query: &Query) -> anyhow::Result<Matcher> {
     let mut folders_only = query.folders_only;
     // A pane's folder, resolved like a typed `in:` (below) and ending in a separator (whole
     // folder names only); a typed `in:` takes its place.
-    let mut within = query.within.as_ref().map(|dir| {
-        #[cfg(not(windows))]
-        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        let dir = dir.display().to_string().replace('\\', "/").to_lowercase();
-        format!("{}/", dir.trim_end_matches('/'))
-    });
+    let mut within = query.within.as_deref().map(within_prefix);
     let mut terms = Vec::new();
     if query.regex {
         if !query.text.is_empty() {

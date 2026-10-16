@@ -8,9 +8,11 @@ everything Everything supports keeps working there.
 
 > **Status.** The `keel-query` crate parses and evaluates this language and is covered by a
 > conformance test per operator, modifier, constant and function
-> (`crates/keel-query/tests/everything.rs`). The search box, the library search, `keel search`,
-> the API and MCP do not use it yet; they move over in a following change. Until then the pane
-> and the library keep the syntax described in [Files](files.md) and [Library](library.md).
+> (`crates/keel-query/tests/everything.rs`). File list tabs (and the search of
+> `keel filelist export`) use it, against the list's own names, paths, sizes, dates and
+> attributes. The search box, the library search, `keel search`, the API and MCP do not use it
+> yet; they move over in a following change. Until then the pane and the library keep the
+> syntax described in [Files](files.md) and [Library](library.md).
 
 ## Terms and operators
 

@@ -188,6 +188,13 @@ pub fn system_from_filetime(filetime: u64) -> Option<SystemTime> {
     }
 }
 
+/// A FILETIME as milliseconds since 1970-01-01 UTC (saturating).
+pub(crate) fn unix_ms_from_filetime(filetime: u64) -> i64 {
+    i64::try_from(filetime / 10_000)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(EPOCH_DIFF * 1000)
+}
+
 /// A `SystemTime` as a FILETIME; None before 1601.
 pub fn filetime_from_system(time: SystemTime) -> Option<u64> {
     let unix_ticks: i128 = match time.duration_since(UNIX_EPOCH) {
