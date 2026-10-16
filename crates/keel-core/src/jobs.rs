@@ -107,6 +107,16 @@ impl JobCtx {
         &self.stop
     }
 
+    /// A context already asked to stop, for calling a job's steps directly in tests.
+    #[cfg(test)]
+    pub(crate) fn stopped(lib: Arc<Shared>) -> JobCtx {
+        JobCtx {
+            id: 0,
+            stop: Arc::new(AtomicBool::new(true)),
+            lib,
+        }
+    }
+
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }

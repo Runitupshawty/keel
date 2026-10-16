@@ -613,21 +613,7 @@ fn a_read_that_ends_after_the_switch_went_off_writes_nothing() {
     write(&files.path().join("a.txt"), "walrus");
     let (lib, id) = library(data.path(), files.path());
     let src = lib.source(&id).unwrap();
-    let rec: Pending = (src.store.get().unwrap())
-        .query_row(
-            "SELECT id, path, name, size, mtime FROM record WHERE name = 'a.txt'",
-            [],
-            |r| {
-                Ok(Pending {
-                    id: r.get(0)?,
-                    path: r.get(1)?,
-                    name: r.get(2)?,
-                    size: r.get::<_, i64>(3)? as u64,
-                    mtime: r.get(4)?,
-                })
-            },
-        )
-        .unwrap();
+    let rec = pending(&src, "a.txt");
     lib.set_source_contents(&id, Some(false)).unwrap();
     let done = TextOutcome::Done {
         text: "walrus".into(),
@@ -639,4 +625,108 @@ fn a_read_that_ends_after_the_switch_went_off_writes_nothing() {
     eventually("job ended", || lib.shared.text_jobs.lock().is_empty());
     save(&lib.shared, &src, &rec, done).unwrap();
     assert_eq!(rows(&lib, &id), 1);
+}
+
+fn pending(src: &Source, name: &str) -> Pending {
+    (src.store.get().unwrap())
+        .query_row(
+            "SELECT id, path, name, size, mtime FROM record WHERE name = ?1",
+            [name],
+            |r| {
+                Ok(Pending {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    name: r.get(2)?,
+                    size: r.get::<_, i64>(3)? as u64,
+                    mtime: r.get(4)?,
+                })
+            },
+        )
+        .unwrap()
+}
+
+fn failed_rows(lib: &Library, id: &SourceId) -> i64 {
+    (lib.source(id).unwrap().store.get().unwrap())
+        .query_row(
+            "SELECT count(*) FROM record_text WHERE status = ?1",
+            [FAILED],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Audit text_job.rs:472: a drive unplugged mid-round fails every read; none of those
+/// failures is saved, and the round after it comes back reads them all.
+#[test]
+fn a_source_that_goes_offline_mid_round_saves_no_failures() {
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let root = files.path().join("drive");
+    let gone = files.path().join("unplugged");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write(&root.join(name), "puffin");
+    }
+    let (lib, id) = library(data.path(), &root);
+    let (from, to) = (root.clone(), gone.clone());
+    let first = Arc::new(AtomicBool::new(true));
+    let normal = extractor();
+    lib.set_text_extractor(TextExtractor {
+        extensions: normal.extensions,
+        extract: Arc::new(move |path, ext, caps| {
+            if first.swap(false, Ordering::SeqCst) {
+                std::fs::rename(&from, &to).unwrap();
+                return TextOutcome::Failed("no such file".into());
+            }
+            (normal.extract)(path, ext, caps)
+        }),
+    });
+    let info = run(&lib, &id);
+    assert!(
+        info.log.contains("docs: went offline, stopped"),
+        "{}",
+        info.log
+    );
+    assert_eq!(rows(&lib, &id), 0, "{}", info.log);
+
+    std::fs::rename(&gone, &root).unwrap();
+    run(&lib, &id);
+    assert_eq!(rows(&lib, &id), 3);
+    assert_eq!(failed_rows(&lib, &id), 0);
+    assert_eq!(names(&lib, "puffin"), ["a.txt", "b.txt", "c.txt"]);
+}
+
+#[test]
+fn a_failed_document_on_a_reachable_source_is_still_saved_as_failed() {
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    write(&files.path().join("a.txt"), "puffin");
+    write(&files.path().join("broken.doc"), "garbage");
+    write(&files.path().join("c.txt"), "puffin");
+    let (lib, id) = library(data.path(), files.path());
+    run(&lib, &id);
+    assert_eq!(rows(&lib, &id), 3);
+    assert_eq!(failed_rows(&lib, &id), 1);
+    assert_eq!(names(&lib, "puffin"), ["a.txt", "c.txt"]);
+}
+
+/// Audit extract.rs:116: a download cut short by a stop is the stop, not the document's
+/// failure; nothing is saved and nothing is left in the store's folder.
+#[test]
+fn a_cancelled_download_saves_nothing() {
+    let data = tempfile::tempdir().unwrap();
+    let lib = Library::open(data.path(), "t").unwrap();
+    let mem = Arc::new(keel_vfs::memory::MemoryProvider::new());
+    mem.put("/srv/far.txt", "remote okapi");
+    lib.router().register_remote_provider("box".into(), mem);
+    let id = lib.add_source(remote("server", "sftp://box/srv")).unwrap();
+    let src = lib.source(&id).unwrap();
+    walk(&src, &lib.router()).unwrap();
+    let ctx = JobCtx::stopped(lib.shared.clone());
+    let err = read(&ctx, &src, None, &pending(&src, "far.txt"), &extractor()).unwrap_err();
+    assert!(err.is::<crate::Cancelled>(), "{err:#}");
+    assert_eq!(rows(&lib, &id), 0);
+    let left = std::fs::read_dir(src.store_dir()).unwrap().flatten();
+    assert!(!left
+        .into_iter()
+        .any(|e| e.file_name().to_string_lossy().starts_with("text-")));
 }
