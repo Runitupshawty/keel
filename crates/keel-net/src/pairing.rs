@@ -17,6 +17,9 @@ const LIFETIME: Duration = Duration::from_secs(600);
 /// connects.
 const OFFLINE_RELAY_WAIT: Duration = Duration::from_secs(5);
 const SHORT: &str = "keel1-";
+/// Most addresses a ticket or identity may carry. What this node builds is trimmed
+/// to it, so its own codes and identities always decode.
+const MAX_ADDRS: usize = 32;
 const TICKET: &str = "keel-ticket1-";
 
 /// A bearer invitation. Display shows the 128-bit short form; Debug is redacted.
@@ -36,6 +39,13 @@ pub(crate) struct Ticket {
     pub addr: EndpointAddr,
     pub expires: i64,
 }
+/// `addr` with at most `MAX_ADDRS` addresses (relay addresses sort first, so they stay).
+fn capped(mut addr: EndpointAddr) -> EndpointAddr {
+    while addr.addrs.len() > MAX_ADDRS {
+        addr.addrs.pop_last();
+    }
+    addr
+}
 fn key(secret: &[u8; 16]) -> SecretKey {
     let mut hash = Sha256::new();
     hash.update(b"keel/net/1 rendezvous");
@@ -48,10 +58,14 @@ impl PairCode {
         self.0.clone()
     }
     pub(crate) fn encode(ticket: &Ticket) -> Result<Self> {
+        let ticket = Ticket {
+            addr: capped(ticket.addr.clone()),
+            ..ticket.clone()
+        };
         Ok(Self(format!(
             "{TICKET}{}",
             data_encoding::BASE32_NOPAD
-                .encode(&wire::encode(ticket)?)
+                .encode(&wire::encode(&ticket)?)
                 .to_ascii_lowercase()
         )))
     }
@@ -64,7 +78,7 @@ impl PairCode {
                 ticket.addr.id == key(&ticket.secret).public(),
                 "invalid invitation"
             );
-            ensure!(ticket.addr.addrs.len() <= 32, "invalid invitation");
+            ensure!(ticket.addr.addrs.len() <= MAX_ADDRS, "invalid invitation");
             Ok(ticket)
         } else {
             let encoded = self
@@ -115,11 +129,40 @@ pub(crate) struct Invitation {
     pub endpoint: Endpoint,
     pub stop: CancellationToken,
 }
-/// Unauthenticated pairing handshakes in progress at once; more are refused.
+/// Unauthenticated pairing handshakes in progress at once. Another joiner waits up to
+/// `PROOF_WAIT` for a slot and is refused only then; the joiner retries a refusal.
 const MAX_PAIRING_ATTEMPTS: usize = 4;
+/// How long a joiner waits before it tries a host that refused or reset it again.
+const RETRY_WAIT: Duration = Duration::from_millis(250);
 /// How long a joiner has to connect, and then to prove it knows the code, before its
 /// handshake slot goes to the next one (a device on the network cannot keep them busy).
 pub(crate) const PROOF_WAIT: Duration = Duration::from_secs(2);
+
+/// A free handshake slot, waiting up to `PROOF_WAIT` for one; None when none frees up.
+async fn take_slot(
+    slots: &Arc<tokio::sync::Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(PROOF_WAIT, slots.clone().acquire_owned())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// A host whose handshake slots stay busy refuses the connection, and a restarted one
+/// resets it: both are worth another try, unlike a wrong code or a rejected proof.
+fn busy_or_reset(e: &(dyn std::error::Error + 'static)) -> bool {
+    use iroh::endpoint::{ConnectionError, TransportErrorCode};
+    std::iter::successors(Some(e), |e| e.source()).any(|e| {
+        matches!(
+            e.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::Reset)
+        ) || matches!(
+            e.downcast_ref::<ConnectionError>(),
+            Some(ConnectionError::ConnectionClosed(c))
+                if c.error_code == TransportErrorCode::CONNECTION_REFUSED
+        )
+    })
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Identity {
     addr: EndpointAddr,
@@ -170,7 +213,7 @@ fn verify(secret: &[u8; 16], role: &[u8], transcript: &[u8], tag: &[u8; 32]) -> 
 impl Node {
     fn identity(&self) -> Result<Identity> {
         Ok(Identity {
-            addr: self.endpoint.addr(),
+            addr: capped(self.endpoint.addr()),
             label: self.label(),
             nonce: random()?,
         })
@@ -238,7 +281,11 @@ impl Node {
                     _ = tokio::time::sleep_until(deadline) => break,
                     incoming = endpoint.accept() => match incoming { Some(i) => i, None => break }
                 };
-                let Ok(permit) = attempts.clone().try_acquire_owned() else {
+                let permit = tokio::select! { biased;
+                    _ = stop.cancelled() => break,
+                    permit = take_slot(&attempts) => permit,
+                };
+                let Some(permit) = permit else {
                     incoming.refuse();
                     continue;
                 };
@@ -280,7 +327,7 @@ impl Node {
             let joiner: Identity = wire::recv(&mut recv).await?;
             ensure!(
                 joiner.addr.id == conn.remote_id()
-                    && joiner.addr.addrs.len() <= 32
+                    && joiner.addr.addrs.len() <= MAX_ADDRS
                     && valid_label(&joiner.label),
                 "invalid peer identity"
             );
@@ -334,7 +381,13 @@ impl Node {
         ensure!(!self.stop.is_cancelled(), "node closed");
         let ticket = code.decode()?;
         tokio::time::timeout(self.options.request_timeout, async {
-            let conn = self.endpoint.connect(ticket.addr, ALPN).await?;
+            let conn = loop {
+                match self.endpoint.connect(ticket.addr.clone(), ALPN).await {
+                    Ok(conn) => break conn,
+                    Err(e) if busy_or_reset(&e) => tokio::time::sleep(RETRY_WAIT).await,
+                    Err(e) => return Err(e.into()),
+                }
+            };
             let result = async {
                 let (mut send, mut recv) = conn.open_bi().await?;
                 let joiner = self.identity()?;
@@ -354,7 +407,10 @@ impl Node {
                 wire::send(&mut send, &tag).await?;
                 send.finish()?;
                 let accepted: Accepted = wire::recv(&mut recv).await?;
-                ensure!(accepted.host.addr.addrs.len() <= 32, "invalid invitation");
+                ensure!(
+                    accepted.host.addr.addrs.len() <= MAX_ADDRS,
+                    "invalid invitation"
+                );
                 transcript.host = Some(&accepted.host);
                 verify(
                     &ticket.secret,
@@ -514,6 +570,91 @@ mod tests {
         assert!(wire::recv::<ciborium::Value>(&mut recv).await.is_err());
         assert!(server.await.unwrap().is_err());
         assert!(a.peers().is_empty());
+        ep.close().await;
+        a.close().await;
+        b.close().await;
+    }
+
+    fn many_addrs(id: iroh::EndpointId, n: u16) -> EndpointAddr {
+        let mut addr = EndpointAddr::new(id);
+        for port in 1..=n {
+            addr.addrs
+                .insert(iroh::TransportAddr::Ip(std::net::SocketAddr::from((
+                    [10, 0, 0, 1],
+                    port,
+                ))));
+        }
+        addr
+    }
+
+    #[test]
+    fn a_ticket_with_many_addresses_still_encodes_and_round_trips() {
+        let secret = random().unwrap();
+        let code = PairCode::encode(&Ticket {
+            secret,
+            addr: many_addrs(key(&secret).public(), 40),
+            expires: now() + 600,
+        })
+        .unwrap();
+        let short = code.to_string();
+        assert!(short.starts_with(SHORT));
+        let parsed: PairCode = code.ticket().parse().unwrap();
+        let ticket = parsed.decode().unwrap();
+        assert_eq!(ticket.addr.addrs.len(), MAX_ADDRS);
+        assert_eq!(ticket.secret, secret);
+        let parsed: PairCode = short.parse().unwrap();
+        assert_eq!(parsed.decode().unwrap().secret, secret);
+    }
+
+    #[test]
+    fn identity_never_carries_more_than_the_cap() {
+        let id = key(&random().unwrap()).public();
+        assert_eq!(capped(many_addrs(id, 40)).addrs.len(), MAX_ADDRS);
+        assert_eq!(capped(many_addrs(id, 3)).addrs.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_full_slot_set_waits_instead_of_refusing() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PAIRING_ATTEMPTS));
+        let mut held = Vec::new();
+        for _ in 0..MAX_PAIRING_ATTEMPTS {
+            held.push(take_slot(&slots).await.unwrap());
+        }
+        let freed = held.pop().unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(freed);
+        });
+        let started = tokio::time::Instant::now();
+        let fifth = take_slot(&slots).await;
+        assert!(fifth.is_some());
+        assert!(started.elapsed() < PROOF_WAIT);
+        // With no slot freed in time, the wait ends in a refusal.
+        assert!(take_slot(&slots).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_refused_or_reset_connection_is_retried() {
+        use iroh::endpoint::ConnectionError;
+        assert!(busy_or_reset(&ConnectionError::Reset));
+        assert!(!busy_or_reset(&ConnectionError::TimedOut));
+        // A host with every slot busy refuses: the joiner sees that through connect().
+        let da = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let a = crate::tests::open(&da, Arc::default()).await;
+        let b = crate::tests::open(&db, Arc::default()).await;
+        let ep = a
+            .options
+            .builder(key(&random().unwrap()))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let serving = ep.clone();
+        let server = tokio::spawn(async move { serving.accept().await.unwrap().refuse() });
+        let err = b.endpoint.connect(ep.addr(), ALPN).await.unwrap_err();
+        assert!(busy_or_reset(&err), "{err:#}");
+        server.await.unwrap();
         ep.close().await;
         a.close().await;
         b.close().await;
