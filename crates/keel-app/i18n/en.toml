@@ -2466,3 +2466,47 @@ not_now = "Not now"
 entries = "Search in Keel and Analyze disk usage"
 entries_tip = "In Explorer's menu for folders and drives, for your user only (on Windows 11 under Show more options). Untick to remove them."
 other_copy = "Registered for another copy of Keel: untick, then tick to use this one"
+
+[goto]
+title = "Go to Folder"
+hint = "/usr/local or ~/Documents"
+hint_windows = 'C:\Users or ~\Documents'
+path = "Folder path"
+more = "{n} more"
+help = "Tab completes · Enter goes · Esc closes"
+no_provider = "No provider for {path}"
+
+[jump]
+folders = "Folders"
+files = "Files"
+both = "Both"
+title_folders = "Jump to folder"
+title_files = "Find a file"
+title_both = "Find a folder or file"
+indexing_folders = "indexing folders…"
+folders_indexing = "{n} folders, indexing…"
+folders_count = "{n} folders"
+indexing_files = "indexing files here… {n}"
+first_files = "first {n} files here"
+files_here = "{n} files here"
+reading_library = "reading the library…"
+first_library = "first {n} library files"
+library_files = "{n} library files"
+help = "Enter open  ·  Ctrl+Enter new tab  ·  Shift+Enter other pane  ·  F5 reindex  ·  Esc close"
+
+[quick_search]
+title = "Keel Quick Search"
+hint = "Search files"
+manage_omissions = "Manage omissions"
+on_top = "Always on top (toggle)"
+
+[omissions]
+title = "Manage omissions"
+intro = "Exact result paths only. Files and folders are never deleted."
+show = "Show omitted results"
+mode = "Omission mode: Delete omits results temporarily"
+saved = "Saved in this profile"
+temporary = "Temporary (this process)"
+restore = "Restore"
+clear_saved = "Clear Saved in this profile"
+clear_temporary = "Clear Temporary (this process)"

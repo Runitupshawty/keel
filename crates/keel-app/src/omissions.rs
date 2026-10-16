@@ -1,4 +1,5 @@
 //! Exact-path result omissions. Never deletes files or changes the index.
+use crate::i18n::tr;
 use keel_search::Hit;
 use keel_vfs::VPath;
 use std::collections::HashSet;
@@ -62,29 +63,35 @@ impl Omissions {
         let mut open = self.manage;
         let mut changed = false;
         if open {
-            egui::Window::new("Manage omissions")
+            egui::Window::new(tr("omissions.title"))
+                .id(egui::Id::new("keel-omissions"))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label("Exact result paths only. Files and folders are never deleted.");
+                    ui.label(tr("omissions.intro"));
                     changed |= ui
-                        .checkbox(&mut self.show_omitted, "Show omitted results")
+                        .checkbox(&mut self.show_omitted, tr("omissions.show"))
                         .changed();
-                    ui.checkbox(
-                        &mut self.mode,
-                        "Omission mode: Delete omits results temporarily",
-                    );
+                    ui.checkbox(&mut self.mode, tr("omissions.mode"));
                     egui::ScrollArea::vertical()
                         .max_height(320.0)
                         .show(ui, |ui| {
-                            for (label, list) in [
-                                ("Saved in this profile", &mut self.permanent),
-                                ("Temporary (this process)", &mut self.temporary),
+                            for (label, clear, list) in [
+                                (
+                                    "omissions.saved",
+                                    "omissions.clear_saved",
+                                    &mut self.permanent,
+                                ),
+                                (
+                                    "omissions.temporary",
+                                    "omissions.clear_temporary",
+                                    &mut self.temporary,
+                                ),
                             ] {
-                                ui.heading(label);
+                                ui.heading(tr(label));
                                 let mut remove = None;
                                 for (i, path) in list.iter().enumerate() {
                                     ui.horizontal(|ui| {
-                                        if ui.small_button("Restore").clicked() {
+                                        if ui.small_button(tr("omissions.restore")).clicked() {
                                             remove = Some(i);
                                         }
                                         ui.label(path.display());
@@ -94,8 +101,7 @@ impl Omissions {
                                     list.remove(i);
                                     changed = true;
                                 }
-                                if !list.is_empty() && ui.button(format!("Clear {label}")).clicked()
-                                {
+                                if !list.is_empty() && ui.button(tr(clear)).clicked() {
                                     list.clear();
                                     changed = true;
                                 }
@@ -218,5 +224,49 @@ mod tests {
         assert_eq!(back.permanent, o.permanent);
         assert!(back.show_omitted);
         assert!(back.temporary.is_empty() && !back.mode && !back.manage);
+    }
+
+    #[test]
+    fn quick_search_and_omissions_speak_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let mut o = Omissions {
+                manage: true,
+                ..Omissions::default()
+            };
+            o.add(vec![VPath::local("/x/a.txt")], false);
+            let h = egui_kittest::Harness::new_state(
+                |ctx, o: &mut Omissions| {
+                    o.ui(ctx);
+                },
+                o,
+            );
+            let menu = egui_kittest::Harness::new_ui(|ui| {
+                crate::quick_search::menu(ui, &mut Vec::new());
+            });
+            let found = |label| h.query_by_label_contains(label).is_some();
+            let in_menu = |label| menu.query_by_label(label).is_some();
+            (
+                [
+                    found("Gestionar omisiones"),
+                    found("Mostrar resultados omitidos"),
+                    found("Guardadas en este perfil"),
+                    found("Restaurar"),
+                    found("Vaciar las guardadas"),
+                    in_menu("Gestionar omisiones"),
+                    in_menu("Siempre encima (alternar)"),
+                    tr("quick_search.hint") == "Buscar archivos",
+                ],
+                [
+                    found("Manage omissions"),
+                    found("Show omitted results"),
+                    found("Restore"),
+                    in_menu("Manage omissions"),
+                ],
+            )
+        };
+        assert_eq!(shows("es"), ([true; 8], [false; 4]));
+        assert_eq!(shows("en"), ([false; 8], [true; 4]));
     }
 }

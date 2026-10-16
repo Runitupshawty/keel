@@ -5,6 +5,7 @@
 //! Esc closes. Paths read like the path box's (`pane::parse_path`): absolute, `~`,
 //! relative to the active folder, or a `scheme://` location.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::worker;
 use crossbeam_channel::Receiver;
@@ -150,13 +151,18 @@ impl GoTo {
             _ => {}
         }
         if self.pending.as_ref().is_none_or(|(d, _)| *d != dir) {
+            // Looked up here so the message is in the interface language.
+            let Some(provider) = router.provider_for(&dir) else {
+                let why = tr("goto.no_provider").replace("{path}", &dir.display().to_string());
+                self.listed = Some((dir, Err(why.clone())));
+                return Err(why);
+            };
             let (tx, rx) = crossbeam_channel::bounded(1);
-            let (router, ctx2, at) = (router.clone(), ctx.clone(), dir.clone());
+            let (ctx2, at) = (ctx.clone(), dir.clone());
             worker::spawn("keel-goto", move || {
-                let listing = router
-                    .provider_for(&at)
-                    .ok_or_else(|| format!("No provider for {}", at.display()))
-                    .and_then(|p| p.list(&at).map_err(|e| format!("{e:#}")))
+                let listing = provider
+                    .list(&at)
+                    .map_err(|e| format!("{e:#}"))
                     .map(|entries| {
                         entries
                             .into_iter()
@@ -185,7 +191,7 @@ impl GoTo {
         };
         let modal = Modal::new(Id::new("keel-goto")).show(ctx, |ui| {
             ui.set_width(520.0);
-            ui.heading("Go to Folder");
+            ui.heading(tr("goto.title"));
             let (up, down, enter, tab) = ui.input_mut(|i| {
                 (
                     i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp),
@@ -201,14 +207,14 @@ impl GoTo {
             }
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.text)
-                    .hint_text(if cfg!(windows) {
-                        r"C:\Users or ~\Documents"
+                    .hint_text(tr(if cfg!(windows) {
+                        "goto.hint_windows"
                     } else {
-                        "/usr/local or ~/Documents"
-                    })
+                        "goto.hint"
+                    }))
                     .desired_width(f32::INFINITY),
             );
-            let r = crate::a11y::Named::named(r, "Folder path");
+            let r = crate::a11y::Named::named(r, tr("goto.path"));
             let mut caret_to_end = false;
             if tab {
                 let next = match self.pick.and_then(|p| found.get(p)) {
@@ -269,10 +275,10 @@ impl GoTo {
                 }
             }
             if found.len() > LIMIT {
-                ui.weak(format!("{} more", found.len() - LIMIT));
+                ui.weak(tr("goto.more").replace("{n}", &(found.len() - LIMIT).to_string()));
             }
             ui.add_space(4.0);
-            ui.weak("Tab completes · Enter goes · Esc closes");
+            ui.weak(tr("goto.help"));
         });
         if modal.should_close() || out.is_some() {
             self.open = false;
@@ -409,5 +415,40 @@ mod tests {
         assert_eq!(went, Some(Action::OpenPath(base.join("Projects"))));
         assert!(!goto.open);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goto_popup_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let router = Arc::new(Router::new());
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let mut goto = GoTo::default();
+            goto.show(VPath::local(std::env::temp_dir()));
+            let h = egui_kittest::Harness::new_state(
+                |ctx, goto: &mut GoTo| {
+                    goto.ui(ctx, &router);
+                },
+                goto,
+            );
+            let found = |label| h.query_by_label_contains(label).is_some();
+            (
+                [
+                    found("Ir a la carpeta"),
+                    found("Tab completa · Enter va · Esc cierra"),
+                    found("Ruta de la carpeta"),
+                    // The hint is painted, not in the accessibility tree.
+                    tr("goto.hint").contains(" o ~") && tr("goto.hint_windows").contains(" o ~"),
+                ],
+                [
+                    found("Go to Folder"),
+                    found("Tab completes · Enter goes · Esc closes"),
+                    found("Folder path"),
+                    tr("goto.hint").contains(" or ~") && tr("goto.hint_windows").contains(" or ~"),
+                ],
+            )
+        };
+        assert_eq!(shows("es"), ([true; 4], [false; 4]));
+        assert_eq!(shows("en"), ([false; 4], [true; 4]));
     }
 }
