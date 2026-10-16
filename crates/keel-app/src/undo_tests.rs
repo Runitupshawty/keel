@@ -204,6 +204,34 @@ fn texts_say_what_and_where() {
     assert_eq!(del.done_text(), "Moved 1 item to the trash");
 }
 
+/// The toasts, the palette entry and the questions follow the language (the UI thread's).
+#[test]
+fn undo_messages_speak_spanish() {
+    crate::i18n::set("es");
+    let a = p("a").display();
+    let mv = entry(Op::Move, vec![item("b/x", Some("a/x"), 1)]);
+    assert_eq!(
+        mv.preview(),
+        format!("Deshacer movimiento: ¿devolver 1 elemento a {a}?")
+    );
+    let copy = entry(Op::Copy, vec![item("b/x", None, 1), item("b/y", None, 1)]);
+    assert_eq!(
+        copy.preview(),
+        format!(
+            "Deshacer copia: ¿mover las 2 copias en {} a la papelera?",
+            p("b").display()
+        )
+    );
+    let del = entry(Op::Trash, vec![item("t/x", Some("a/x"), 1)]);
+    assert_eq!(del.done_text(), "A la papelera: 1 elemento");
+    let mut journal = Journal::default();
+    assert_eq!(journal.next(), Err("No hay nada que deshacer".to_owned()));
+    journal.record(Op::Trash, vec![item("t/x", Some("a/x"), 1)]);
+    assert_eq!(journal.label().as_deref(), Some("Deshacer eliminación"));
+    crate::i18n::set("en");
+    assert_eq!(journal.label().as_deref(), Some("Undo delete"));
+}
+
 #[test]
 fn refusals_name_what_cannot_be_undone() {
     use crate::jobs::{ArchiveSrc, Transfer};

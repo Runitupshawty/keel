@@ -7,7 +7,7 @@
 //! remote copies and moves) are not recorded: the next Ctrl+Z says so once
 //! ([`Journal::refuse`]), the one after goes on to the entry before.
 
-use crate::jobs::items;
+use crate::i18n::{items, tr};
 use anyhow::Context as _;
 use keel_vfs::ops::{Landed, Stamp};
 use keel_vfs::{Conflict, Progress, Router, VPath};
@@ -139,12 +139,12 @@ impl Journal {
     /// operation cannot be undone, or that there is nothing to undo.
     pub fn next(&mut self) -> Result<u64, String> {
         if let Some(why) = self.refused.take() {
-            return Err(format!("Can't undo: {why}"));
+            return Err(tr("undo.cant").replace("{why}", &why));
         }
         self.entries
             .back()
             .map(|e| e.id)
-            .ok_or_else(|| "Nothing to undo".to_owned())
+            .ok_or_else(|| tr("undo.nothing").to_owned())
     }
 
     pub fn get(&self, id: u64) -> Option<&Entry> {
@@ -175,9 +175,9 @@ impl Journal {
     /// operation is one that cannot be undone).
     pub fn label(&self) -> Option<String> {
         if self.refused.is_some() {
-            return Some("Undo".into());
+            return Some(tr("undo.undo").into());
         }
-        self.entries.back().map(|e| format!("Undo {}", e.noun()))
+        (self.entries.back()).map(|e| tr("undo.label").replace("{what}", e.noun()))
     }
 }
 
@@ -192,21 +192,21 @@ fn common_parent<'a>(mut paths: impl Iterator<Item = &'a VPath>) -> Option<VPath
 impl Entry {
     pub fn noun(&self) -> &'static str {
         match self.op {
-            Op::Rename(_) => "rename",
-            Op::Move => "move",
-            Op::Copy => "copy",
-            Op::Create(true) => "new folder",
-            Op::Create(false) => "new file",
-            Op::Trash => "delete",
+            Op::Rename(_) => tr("undo.noun_rename"),
+            Op::Move => tr("undo.noun_move"),
+            Op::Copy => tr("undo.noun_copy"),
+            Op::Create(true) => tr("undo.noun_new_folder"),
+            Op::Create(false) => tr("undo.noun_new_file"),
+            Op::Trash => tr("undo.noun_delete"),
             Op::Arrange { what, .. } => match what {
-                Arranged::Merge => "merge",
-                Arranged::Flatten => "flatten",
-                Arranged::Organize => "organize",
+                Arranged::Merge => tr("undo.noun_merge"),
+                Arranged::Flatten => tr("undo.noun_flatten"),
+                Arranged::Organize => tr("undo.noun_organize"),
             },
-            Op::Attributes(_) => "attributes",
-            Op::Link => "link",
-            Op::Hardlink(_) => "hard links",
-            Op::FolderDates(_) => "folder dates",
+            Op::Attributes(_) => tr("undo.noun_attributes"),
+            Op::Link => tr("undo.noun_link"),
+            Op::Hardlink(_) => tr("undo.noun_hard_links"),
+            Op::FolderDates(_) => tr("undo.noun_folder_dates"),
         }
     }
 
@@ -230,36 +230,38 @@ impl Entry {
     /// The toast after the operation finished (with its Undo button).
     pub fn done_text(&self) -> String {
         let n = items(self.items.len());
+        let n_to = |key: &str, word: &str| {
+            (tr(key).replace("{n}", &n)).replace("{place}", &Self::place(self.nows(), word, ""))
+        };
+        let name = |key: &str| tr(key).replace("{name}", self.items[0].now.name());
         match &self.op {
             Op::Rename(_) => match self.items.as_slice() {
-                [one] => format!(
-                    "Renamed {} to {}",
-                    one.was.as_ref().map_or("", |w| w.name()),
-                    one.now.name()
-                ),
-                _ => format!("Renamed {n}"),
+                [one] => (tr("undo.renamed_one"))
+                    .replace("{was}", one.was.as_ref().map_or("", |w| w.name()))
+                    .replace("{now}", one.now.name()),
+                _ => tr("undo.renamed").replace("{n}", &n),
             },
-            Op::Move => format!("Moved {n} {}", Self::place(self.nows(), "to", "")),
-            Op::Copy => format!("Copied {n} {}", Self::place(self.nows(), "to", "")),
-            Op::Create(_) => format!("Created {}", self.items[0].now.name()),
-            Op::Trash => format!("Moved {n} to the trash"),
+            Op::Move => n_to("undo.moved", tr("undo.to")),
+            Op::Copy => n_to("undo.copied", tr("undo.to")),
+            Op::Create(_) => name("undo.created"),
+            Op::Trash => tr("undo.trashed").replace("{n}", &n),
             Op::Arrange { what, merged, .. } => {
                 let done = match what {
-                    Arranged::Merge => {
-                        format!("Merged {n} {}", Self::place(self.nows(), "into", ""))
-                    }
-                    Arranged::Flatten => format!("Flattened: {n} moved up"),
-                    Arranged::Organize => format!("Organized {n} into folders"),
+                    Arranged::Merge => n_to("undo.merged", tr("undo.into")),
+                    Arranged::Flatten => tr("undo.flattened").replace("{n}", &n),
+                    Arranged::Organize => tr("undo.organized").replace("{n}", &n),
                 };
                 match merged {
                     0 => done,
                     m => format!("{}; {}", done.trim_end(), Self::merged_note(*m)),
                 }
             }
-            Op::Attributes(_) => format!("Changed the attributes of {n}"),
-            Op::Link => format!("Made the link {}", self.items[0].now.name()),
-            Op::Hardlink(_) => format!("Replaced {n} with hard links"),
-            Op::FolderDates(_) => format!("Set the dates of {}", folders(self.items.len())),
+            Op::Attributes(_) => tr("undo.attributes_done").replace("{n}", &n),
+            Op::Link => name("undo.linked"),
+            Op::Hardlink(_) => tr("undo.hard_links_done").replace("{n}", &n),
+            Op::FolderDates(_) => {
+                tr("undo.dates_done").replace("{folders}", &folders(self.items.len()))
+            }
         }
         .trim_end()
         .to_owned()
@@ -267,59 +269,52 @@ impl Entry {
 
     /// Items that merged into a folder that was there: Undo cannot take them out alone.
     fn merged_note(merged: usize) -> String {
-        let (n, it) = match merged {
-            1 => ("1 item".to_owned(), "it"),
-            m => (format!("{m} items"), "them"),
-        };
-        format!("{n} merged into a folder already there, so Undo leaves {it}")
+        match merged {
+            1 => tr("undo.merged_note_one").to_owned(),
+            m => tr("undo.merged_note").replace("{n}", &m.to_string()),
+        }
     }
 
     /// The preview an undo that moves or deletes asks to confirm.
     pub fn preview(&self) -> String {
         let n = items(self.items.len());
+        let back = |key: &str| {
+            (tr(key).replace("{what}", self.noun()))
+                .replace("{n}", &n)
+                .replace(
+                    "{place}",
+                    &Self::place(self.wases(), tr("undo.to"), tr("undo.where_they_were")),
+                )
+        };
+        let name = |key: &str| tr(key).replace("{name}", self.items[0].now.name());
         match &self.op {
-            Op::Rename(_) => "Undo rename".to_owned(),
-            Op::Move => format!(
-                "Undo move: {n} back {}?",
-                Self::place(self.wases(), "to", "to where they were")
+            Op::Rename(_) => tr("undo.rename_q").to_owned(),
+            Op::Move => back("undo.move_q"),
+            Op::Copy => (tr("undo.copy_q"))
+                .replace(
+                    "{copies}",
+                    &match self.items.len() {
+                        1 => tr("undo.copy_one").to_owned(),
+                        c => tr("undo.copies").replace("{n}", &c.to_string()),
+                    },
+                )
+                .replace("{place}", &Self::place(self.nows(), tr("undo.in"), ""))
+                .replace("  ", " "),
+            Op::Create(_) => name("undo.create_q").replace("{what}", self.noun()),
+            Op::Trash => (tr("undo.trash_q").replace("{n}", &n)).replace(
+                "{place}",
+                &Self::place(self.wases(), tr("undo.to"), tr("undo.where_they_were")),
             ),
-            Op::Copy => format!(
-                "Undo copy: move the {} {} to the trash?",
-                if self.items.len() == 1 {
-                    "copy".to_owned()
-                } else {
-                    format!("{} copies", self.items.len())
-                },
-                Self::place(self.nows(), "in", "")
-            )
-            .replace("  ", " "),
-            Op::Create(_) => format!(
-                "Undo {}: move {} to the trash?",
-                self.noun(),
-                self.items[0].now.name()
-            ),
-            Op::Trash => format!(
-                "Undo delete: restore {n} {}?",
-                Self::place(self.wases(), "to", "to where they were")
-            ),
-            Op::Arrange { merged, .. } => {
-                let back = format!(
-                    "Undo {}: move {n} back {}?",
-                    self.noun(),
-                    Self::place(self.wases(), "to", "to where they were")
-                );
-                match merged {
-                    0 => back,
-                    m => format!("{back} ({})", Self::merged_note(*m)),
-                }
+            Op::Arrange { merged, .. } => match merged {
+                0 => back("undo.back_q"),
+                m => format!("{} ({})", back("undo.back_q"), Self::merged_note(*m)),
+            },
+            Op::Attributes(_) => tr("undo.attributes_q").replace("{n}", &n),
+            Op::Link => name("undo.link_q"),
+            Op::Hardlink(_) => tr("undo.hard_links_q").replace("{n}", &n),
+            Op::FolderDates(_) => {
+                tr("undo.dates_q").replace("{folders}", &folders(self.items.len()))
             }
-            Op::Attributes(_) => format!("Undo attributes: set {n} back as they were?"),
-            Op::Link => format!("Undo link: remove {}?", self.items[0].now.name()),
-            Op::Hardlink(_) => format!("Undo hard links: give {n} their own copy again?"),
-            Op::FolderDates(_) => format!(
-                "Undo folder dates: set {} back as they were?",
-                folders(self.items.len())
-            ),
         }
     }
 
@@ -527,8 +522,8 @@ pub fn trashed(
 /// "1 folder", "3 folders".
 fn folders(n: usize) -> String {
     match n {
-        1 => "1 folder".to_owned(),
-        n => format!("{n} folders"),
+        1 => tr("undo.folder_one").to_owned(),
+        n => tr("undo.folders").replace("{n}", &n.to_string()),
     }
 }
 

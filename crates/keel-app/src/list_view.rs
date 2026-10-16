@@ -197,7 +197,7 @@ pub fn fit_middle<'a>(ui: &egui::Ui, text: &'a str, font: &egui::FontId, max: f3
 /// A file's kind in words, as the Kind column and Group by Kind show it.
 pub fn kind_text(e: &Entry) -> Cow<'static, str> {
     if e.kind == Kind::Dir {
-        return Cow::Borrowed("Folder");
+        return Cow::Borrowed(tr("kinds.folder"));
     }
     let ext = if e.ext.is_empty() {
         // Search hits and library rows may come without `ext`.
@@ -213,89 +213,90 @@ pub fn kind_text(e: &Entry) -> Cow<'static, str> {
 
 /// The kind of a file with extension `ext` (lowercase, no dot).
 pub fn kind_of_ext(ext: &str) -> Cow<'static, str> {
-    let word = match ext {
-        "" => "Document",
-        "pdf" => "PDF document",
-        "doc" | "docx" => "Word document",
-        "xls" | "xlsx" => "Excel spreadsheet",
-        "ppt" | "pptx" => "PowerPoint presentation",
-        "odt" => "OpenDocument text",
-        "ods" => "OpenDocument spreadsheet",
-        "odp" => "OpenDocument presentation",
-        "rtf" => "Rich text document",
-        "txt" | "text" | "log" => "Plain text",
-        "md" | "markdown" => "Markdown document",
-        "csv" | "tsv" => "CSV document",
-        "json" => "JSON document",
-        "xml" => "XML document",
-        "html" | "htm" => "HTML document",
-        "css" => "CSS style sheet",
-        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" => "Configuration file",
-        "js" | "mjs" | "cjs" => "JavaScript source",
-        "ts" | "tsx" => "TypeScript source",
-        "rs" => "Rust source",
-        "py" => "Python script",
-        "c" => "C source",
-        "h" | "hpp" => "C header",
-        "cpp" | "cc" | "cxx" => "C++ source",
-        "cs" => "C# source",
-        "java" => "Java source",
-        "go" => "Go source",
-        "rb" => "Ruby script",
-        "php" => "PHP script",
-        "swift" => "Swift source",
-        "kt" => "Kotlin source",
-        "sh" | "bash" | "zsh" => "Shell script",
-        "ps1" => "PowerShell script",
-        "bat" | "cmd" => "Batch file",
-        "sql" => "SQL script",
-        "jpg" | "jpeg" => "JPEG image",
-        "png" => "PNG image",
-        "gif" => "GIF image",
-        "webp" => "WebP image",
-        "bmp" => "BMP image",
-        "svg" => "SVG image",
-        "tif" | "tiff" => "TIFF image",
-        "heic" | "heif" => "HEIF image",
-        "avif" => "AVIF image",
-        "ico" => "Icon",
-        "psd" => "Photoshop document",
-        "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2" => "Raw image",
-        "mp3" => "MP3 audio",
-        "flac" => "FLAC audio",
-        "wav" => "WAV audio",
-        "m4a" | "aac" => "AAC audio",
-        "ogg" | "opus" => "Ogg audio",
-        "wma" => "Windows Media audio",
-        "mp4" | "m4v" => "MPEG-4 movie",
-        "mov" => "QuickTime movie",
-        "mkv" => "Matroska video",
-        "avi" => "AVI video",
-        "webm" => "WebM video",
-        "wmv" => "Windows Media video",
-        "zip" => "ZIP archive",
-        "7z" => "7-Zip archive",
-        "rar" => "RAR archive",
-        "tar" => "Tar archive",
-        "gz" | "tgz" => "Gzip archive",
-        "bz2" | "tbz2" => "Bzip2 archive",
-        "xz" | "txz" => "XZ archive",
-        "zst" => "Zstandard archive",
-        "exe" | "app" | "com" => "Application",
-        "msi" => "Windows Installer package",
-        "dll" | "so" | "dylib" => "Library",
-        "dmg" | "iso" | "img" | "vhd" | "vhdx" => "Disk image",
-        "lnk" => "Shortcut",
-        "url" | "webloc" => "Internet shortcut",
-        "ttf" | "otf" | "woff" | "woff2" => "Font",
-        "eml" | "msg" => "Email message",
-        "ics" => "Calendar event",
-        "vcf" => "Contact card",
-        "epub" => "EPUB book",
-        "torrent" => "Torrent file",
-        other => return Cow::Owned(format!("{} file", other.to_uppercase())),
+    let key = match ext {
+        "" => "kinds.document",
+        "pdf" => "kinds.pdf_document",
+        "doc" | "docx" => "kinds.word_document",
+        "xls" | "xlsx" => "kinds.excel_spreadsheet",
+        "ppt" | "pptx" => "kinds.powerpoint_presentation",
+        "odt" => "kinds.opendocument_text",
+        "ods" => "kinds.opendocument_spreadsheet",
+        "odp" => "kinds.opendocument_presentation",
+        "rtf" => "kinds.rich_text_document",
+        "txt" | "text" | "log" => "kinds.plain_text",
+        "md" | "markdown" => "kinds.markdown_document",
+        "csv" | "tsv" => "kinds.csv_document",
+        "json" => "kinds.json_document",
+        "xml" => "kinds.xml_document",
+        "html" | "htm" => "kinds.html_document",
+        "css" => "kinds.css_style_sheet",
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" => "kinds.configuration_file",
+        "js" | "mjs" | "cjs" => "kinds.javascript_source",
+        "ts" | "tsx" => "kinds.typescript_source",
+        "rs" => "kinds.rust_source",
+        "py" => "kinds.python_script",
+        "c" => "kinds.c_source",
+        "h" | "hpp" => "kinds.c_header",
+        "cpp" | "cc" | "cxx" => "kinds.cpp_source",
+        "cs" => "kinds.csharp_source",
+        "java" => "kinds.java_source",
+        "go" => "kinds.go_source",
+        "rb" => "kinds.ruby_script",
+        "php" => "kinds.php_script",
+        "swift" => "kinds.swift_source",
+        "kt" => "kinds.kotlin_source",
+        "sh" | "bash" | "zsh" => "kinds.shell_script",
+        "ps1" => "kinds.powershell_script",
+        "bat" | "cmd" => "kinds.batch_file",
+        "sql" => "kinds.sql_script",
+        "jpg" | "jpeg" => "kinds.jpeg_image",
+        "png" => "kinds.png_image",
+        "gif" => "kinds.gif_image",
+        "webp" => "kinds.webp_image",
+        "bmp" => "kinds.bmp_image",
+        "svg" => "kinds.svg_image",
+        "tif" | "tiff" => "kinds.tiff_image",
+        "heic" | "heif" => "kinds.heif_image",
+        "avif" => "kinds.avif_image",
+        "ico" => "kinds.icon",
+        "psd" => "kinds.photoshop_document",
+        "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2" => "kinds.raw_image",
+        "mp3" => "kinds.mp3_audio",
+        "flac" => "kinds.flac_audio",
+        "wav" => "kinds.wav_audio",
+        "m4a" | "aac" => "kinds.aac_audio",
+        "ogg" | "opus" => "kinds.ogg_audio",
+        "wma" => "kinds.windows_media_audio",
+        "mp4" | "m4v" => "kinds.mpeg4_movie",
+        "mov" => "kinds.quicktime_movie",
+        "mkv" => "kinds.matroska_video",
+        "avi" => "kinds.avi_video",
+        "webm" => "kinds.webm_video",
+        "wmv" => "kinds.windows_media_video",
+        "zip" => "kinds.zip_archive",
+        "7z" => "kinds.7zip_archive",
+        "rar" => "kinds.rar_archive",
+        "tar" => "kinds.tar_archive",
+        "gz" | "tgz" => "kinds.gzip_archive",
+        "bz2" | "tbz2" => "kinds.bzip2_archive",
+        "xz" | "txz" => "kinds.xz_archive",
+        "zst" => "kinds.zstandard_archive",
+        "exe" | "app" | "com" => "kinds.application",
+        "msi" => "kinds.windows_installer_package",
+        "dll" | "so" | "dylib" => "kinds.library",
+        "dmg" | "iso" | "img" | "vhd" | "vhdx" => "kinds.disk_image",
+        "lnk" => "kinds.shortcut",
+        "url" | "webloc" => "kinds.internet_shortcut",
+        "ttf" | "otf" | "woff" | "woff2" => "kinds.font",
+        "eml" | "msg" => "kinds.email_message",
+        "ics" => "kinds.calendar_event",
+        "vcf" => "kinds.contact_card",
+        "epub" => "kinds.epub_book",
+        "torrent" => "kinds.torrent_file",
+        other => return Cow::Owned(tr("kinds.ext_file").replace("{ext}", &other.to_uppercase())),
     };
-    Cow::Borrowed(word)
+    // A literal key gives a 'static text (the tables live for the whole run).
+    Cow::Borrowed(tr(key))
 }
 
 /// A date for the date columns: "2026-03-12 14:05", or with `relative` "Today at 14:05",
@@ -808,6 +809,20 @@ mod tests {
         let mut e = entry("movie.mkv", Kind::File);
         e.ext.clear();
         assert_eq!(kind_text(&e), "Matroska video", "falls back to the name");
+    }
+
+    #[test]
+    fn kind_names_speak_spanish() {
+        crate::i18n::set("es");
+        assert_eq!(kind_text(&entry("data", Kind::Dir)), "Carpeta");
+        assert_eq!(kind_text(&entry("a.docx", Kind::File)), "Documento de Word");
+        assert_eq!(
+            kind_text(&entry("main.rs", Kind::File)),
+            "Código fuente de Rust"
+        );
+        assert_eq!(kind_text(&entry("x.qqq", Kind::File)), "Archivo QQQ");
+        crate::i18n::set("en");
+        assert_eq!(kind_text(&entry("a.docx", Kind::File)), "Word document");
     }
 
     /// The View options panel's words, the group headings and the library's messages
