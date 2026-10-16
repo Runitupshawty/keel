@@ -35,7 +35,9 @@ fn digits(s: &[u8], n: usize) -> Option<(i64, &[u8])> {
 
 fn parse_iso(text: &str) -> Option<u64> {
     let s = text.as_bytes();
-    let (year, s) = digits(s, 4)?;
+    // Four or more year digits: format_iso writes years past 9999 in full.
+    let n = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (year, s) = digits(s, n.clamp(4, 6))?;
     let s = s.strip_prefix(b"-")?;
     let (month, s) = digits(s, 2)?;
     let s = s.strip_prefix(b"-")?;

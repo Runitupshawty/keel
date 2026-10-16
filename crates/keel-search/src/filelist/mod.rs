@@ -125,6 +125,7 @@ pub fn read_file(path: &Path, limits: &Limits) -> anyhow::Result<FileList> {
         None => {
             let head = r.fill_buf()?;
             let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+            let line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
             let line = String::from_utf8_lossy(line).to_ascii_lowercase();
             match line
                 .split(',')
@@ -188,7 +189,11 @@ fn layout(header: &[String], efu: bool) -> Layout {
             l.extra.push((col.to_owned(), i));
         }
     }
-    l.path = l.path.or(full);
+    match (l.path, full) {
+        // Full Path beside Filename: kept as an ordinary property.
+        (Some(_), Some(i)) => l.extra.push((header[i].trim().to_owned(), i)),
+        _ => l.path = l.path.or(full),
+    }
     match (l.path, name, folder) {
         (None, Some(n), Some(f)) => l.name_in = Some((n, f)),
         (None, None, Some(f)) => l.path = Some(f),
@@ -245,6 +250,9 @@ fn push(list: &mut FileList, entry: Entry, limits: &Limits) -> anyhow::Result<()
     Ok(())
 }
 
+/// Most columns a table's header may name (every row is padded to the header's width).
+const MAX_COLUMNS: usize = 1024;
+
 fn read_table(r: impl BufRead, delim: u8, efu: bool, limits: &Limits) -> anyhow::Result<FileList> {
     let mut records = csv::Records::new(r, delim, limits.max_line);
     let mut list = FileList::default();
@@ -254,6 +262,9 @@ fn read_table(r: impl BufRead, delim: u8, efu: bool, limits: &Limits) -> anyhow:
         }
         return Ok(list);
     };
+    if header.len() > MAX_COLUMNS {
+        bail!("too many columns (more than {MAX_COLUMNS})");
+    }
     let mut l = layout(&header, efu);
     let mut first = None;
     if l.path.is_none() && l.name_in.is_none() {

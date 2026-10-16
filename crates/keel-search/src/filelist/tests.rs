@@ -548,3 +548,48 @@ fn read_file_by_extension_and_sniffing() {
     assert!(read_file(&d.0.join("missing.efu"), &limits).is_err());
     assert!(read_file(&d.0, &limits).is_err(), "a folder is not a list");
 }
+
+#[test]
+fn a_header_with_too_many_columns_is_refused() {
+    let text = format!("Filename{}\n/a\n", ",".repeat(5000));
+    for kind in [ListKind::Efu, ListKind::Csv] {
+        let err = read(text.as_bytes(), kind, &Limits::default()).unwrap_err();
+        assert!(err.to_string().contains("too many columns"), "{err}");
+    }
+}
+
+#[test]
+fn a_bom_efu_without_an_extension_is_read_as_efu() {
+    let d = TempDir::new("bom");
+    d.file("list", b"\xEF\xBB\xBFFilename,Size\n/a,1\n/b,2\n");
+    let list = read_file(&d.0.join("list"), &Limits::default()).unwrap();
+    let paths: Vec<&str> = list.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["/a", "/b"]);
+    assert_eq!(list.entries[0].size, Some(1));
+}
+
+#[test]
+fn a_full_path_column_beside_filename_is_kept_as_a_column() {
+    let list = read(
+        &b"Filename,Full Path,Size\na.txt,/x/a.txt,3\n"[..],
+        ListKind::Csv,
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(list.columns, ["Full Path"]);
+    assert_eq!(list.entries[0].path, "a.txt");
+    assert_eq!(list.entries[0].extra, ["/x/a.txt"]);
+    assert_eq!(list.entries[0].size, Some(3));
+}
+
+#[test]
+fn dates_after_year_9999_round_trip() {
+    // 12000-01-01T00:00:00Z plus a fraction: 3,798,156 days after 1601-01-01.
+    let t = 3_798_156 * 864_000_000_000 + 1_234_567;
+    let text = format_iso(t);
+    assert!(text.starts_with("12000-01-01T00:00:00."), "{text}");
+    assert_eq!(parse_date(&text), Some(t));
+    assert_eq!(parse_date("30828-01-01"), None);
+    assert_eq!(parse_date("1600-12-31"), None);
+    assert_eq!(parse_date("123456-01-01"), None);
+}
