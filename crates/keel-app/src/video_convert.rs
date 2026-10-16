@@ -377,14 +377,40 @@ fn makes(format: Format, has: impl Fn(&str) -> bool) -> bool {
     needs(format).iter().all(|name| has(name))
 }
 
-/// Seconds of media, when ffprobe is installed and can read it within keel-core's tool
+/// What one ffprobe run says about a file; both fields are `None` when ffprobe is missing
+/// or cannot read it.
+struct Probe {
+    /// Seconds of media.
+    duration: Option<f64>,
+    /// Whether any stream is a picture (cover art in a music file is not).
+    picture: Option<bool>,
+}
+
+/// Probes `input` once, when ffprobe is installed and can read it within keel-core's tool
 /// timeout (a stalled file must not block the job).
-fn duration(input: &Path) -> Option<f64> {
-    let v = keel_core::ffprobe_json(input).ok()?;
-    keel_core::parse_probe(&v)
-        .duration_ms
-        .map(|ms| ms as f64 / 1000.0)
-        .filter(|d| *d > 0.0)
+fn probe(input: &Path) -> Probe {
+    let Ok(v) = keel_core::ffprobe_json(input) else {
+        return Probe {
+            duration: None,
+            picture: None,
+        };
+    };
+    Probe {
+        duration: keel_core::parse_probe(&v)
+            .duration_ms
+            .map(|ms| ms as f64 / 1000.0)
+            .filter(|d| *d > 0.0),
+        picture: has_picture(&v),
+    }
+}
+
+/// Whether ffprobe's `streams` list a video stream that is not attached cover art; `None`
+/// when there is no streams list.
+fn has_picture(v: &serde_json::Value) -> Option<bool> {
+    let streams = v.get("streams")?.as_array()?;
+    Some(streams.iter().any(|s| {
+        s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64() != Some(1)
+    }))
 }
 
 pub struct ConvertDialog {
@@ -586,12 +612,21 @@ pub fn run(
                 "Unsupported local video or audio file: {}",
                 path.display()
             );
+            let probed = probe(path);
+            // Cancel pressed while ffprobe ran: skip ffmpeg, clean up like any other failure.
+            anyhow::ensure!(!cancelled(), "operation cancelled");
+            // An audio rip in a video container has no picture either; the extension is
+            // only the fallback when ffprobe cannot tell.
+            let no_picture = match probed.picture {
+                Some(p) => !p,
+                None => audio_only(path),
+            };
             anyhow::ensure!(
-                format != Format::Gif || !audio_only(path),
+                format != Format::Gif || !no_picture,
                 "{name} has no picture to make a GIF from"
             );
             anyhow::ensure!(
-                !(edit.mute && matches!(format, Format::Mp4 | Format::Webm) && audio_only(path)),
+                !(edit.mute && matches!(format, Format::Mp4 | Format::Webm) && no_picture),
                 "{name} has no picture; it would be empty without its sound"
             );
             let out =
@@ -600,15 +635,13 @@ pub fn run(
                 })?);
             progress.current = format!("Converting {name}");
             report(progress.clone());
-            let probed = duration(path);
+            let probed = probed.duration;
             let start = trim.start_ms.unwrap_or(0) as f64 / 1000.0;
             // The trimmed length, which ffmpeg's out_time counts up to.
             let total = probed.map(|d| {
                 let end = trim.end_ms.map_or(d, |e| d.min(e as f64 / 1000.0));
                 (end - start).max(0.001)
             });
-            // Cancel pressed while ffprobe ran: skip ffmpeg, clean up like any other failure.
-            anyhow::ensure!(!cancelled(), "operation cancelled");
             let late = || anyhow::anyhow!("the trim starts after the end of the file");
             if probed.is_some_and(|d| start >= d) {
                 return Err(late());
@@ -1230,7 +1263,7 @@ mod tests {
         )
         .unwrap();
         let out = dir.path().join("clip - converted 1.mp4");
-        let length = duration(&out).unwrap();
+        let length = probe(&out).duration.unwrap();
         assert!((length - 0.8).abs() < 0.15, "{length}");
         assert!(reports.borrow().iter().any(|p| p.current.ends_with("%)")));
         // A start past the end fails that file and leaves no output behind.
@@ -1484,6 +1517,65 @@ mod tests {
         );
         assert_eq!(reports.borrow().last().unwrap().done_items, 1);
         assert!(!dir.path().join("song.mp4").exists());
+    }
+
+    #[test]
+    fn has_picture_reads_streams() {
+        let audio = serde_json::json!({"streams": [{"codec_type": "audio"}]});
+        assert_eq!(has_picture(&audio), Some(false));
+        let video = serde_json::json!({"streams": [
+            {"codec_type": "audio"},
+            {"codec_type": "video", "disposition": {"attached_pic": 0}}
+        ]});
+        assert_eq!(has_picture(&video), Some(true));
+        let cover = serde_json::json!({"streams": [
+            {"codec_type": "audio"},
+            {"codec_type": "video", "disposition": {"attached_pic": 1}}
+        ]});
+        assert_eq!(has_picture(&cover), Some(false));
+        assert_eq!(has_picture(&serde_json::json!({"format": {}})), None);
+    }
+
+    #[test]
+    fn mute_refuses_an_audio_only_mp4_by_its_streams() {
+        let Some(ffmpeg) = keel_core::find_tool("ffmpeg") else {
+            eprintln!("skipped: ffmpeg is not installed");
+            return;
+        };
+        if keel_core::find_tool("ffprobe").is_none() {
+            eprintln!("skipped: ffprobe is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let rip = dir.path().join("rip.mp4");
+        let status = Command::new(ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("sine=duration=1")
+            .args(["-c:a", "aac"])
+            .arg(&rip)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not make the audio-only mp4");
+        let mute = Edit {
+            mute: true,
+            ..Edit::default()
+        };
+        let error = run(
+            std::slice::from_ref(&rip),
+            Format::Mp4,
+            None,
+            Trim::default(),
+            mute,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("has no picture"), "{error:#}");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, vec![rip]);
     }
 
     #[test]
