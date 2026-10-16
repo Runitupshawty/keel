@@ -2968,7 +2968,7 @@ fn library_folder_color_and_icon() {
     right_click_row(&mut h, "Projects");
     click(&mut h, "Folder color");
     assert!(
-        has(&h, crate::folder_style::NOT_IN_LIBRARY),
+        has(&h, "Add the folder's drive to the library to style it"),
         "{}",
         dump(&h, "library")
     );

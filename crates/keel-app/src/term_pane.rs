@@ -1,4 +1,5 @@
 //! Embedded terminal: the UI paints snapshots; workers own all PTY I/O.
+use crate::i18n::tr;
 use crate::{settings::Settings, state::Msg};
 use crossbeam_channel::Sender;
 use egui::{Color32, Event, Key, Rect, Sense};
@@ -394,7 +395,7 @@ impl TermPane {
         {
             let _ = tx.send(Msg::TerminalError {
                 generation: self.generation,
-                text: "Terminal input queue is full or closed".into(),
+                text: tr("terminal.queue_full").into(),
             });
             ctx.request_repaint();
         }
@@ -537,14 +538,14 @@ impl TermPane {
             .min_height(100.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Terminal");
+                    ui.label(tr("terminal.title"));
                     let selected = self
                         .shells
                         .iter()
                         .find(|s| s.label == settings.terminal_shell)
                         .or_else(|| self.shells.first())
                         .map(|s| s.label.as_str())
-                        .unwrap_or("Loading shells…");
+                        .unwrap_or(tr("terminal.loading_shells"));
                     egui::ComboBox::from_id_salt("terminal-shell")
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
@@ -561,18 +562,21 @@ impl TermPane {
                                 }
                             }
                         });
-                    restart |= ui.button("+").on_hover_text("Restart terminal").clicked();
-                    ui.checkbox(&mut settings.terminal_follow_cwd, "Follow pane");
+                    restart |= ui
+                        .button("+")
+                        .on_hover_text(tr("terminal.restart_tip"))
+                        .clicked();
+                    ui.checkbox(&mut settings.terminal_follow_cwd, tr("terminal.follow"));
                     close |= ui
                         .button("×")
-                        .on_hover_text("Close terminal (ends the shell)")
+                        .on_hover_text(tr("terminal.close_tip"))
                         .clicked();
-                    ui.weak("Ctrl+` hides, F6 / Shift+Esc returns to files");
+                    ui.weak(tr("terminal.keys_hint"));
                 });
                 if self.starting {
-                    ui.label("Starting terminal…");
+                    ui.label(tr("terminal.starting"));
                 } else if self.session.as_ref().is_none_or(|s| !s.is_alive()) {
-                    ui.label("[process exited] press Enter to restart");
+                    ui.label(tr("terminal.exited"));
                 }
                 self.paint(ui, tx, ctx);
             });
@@ -773,6 +777,26 @@ fn color(color: vt100::Color, default: Color32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_terminal_header_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("es");
+        let mut pane = TermPane::default();
+        pane.open = true;
+        let tx = crossbeam_channel::unbounded().0;
+        let h = egui_kittest::Harness::new_state(
+            |ctx, (p, s): &mut (TermPane, Settings)| p.panel(ctx, s, &tx),
+            (pane, Settings::default()),
+        );
+        for label in [
+            "Seguir el panel",
+            "[proceso terminado] pulsa Intro para reiniciar",
+        ] {
+            assert!(h.query_by_label(label).is_some(), "{label}");
+        }
+        assert!(h.query_by_label("Follow pane").is_none());
+        crate::i18n::set("en");
+    }
     fn key(key: Key, modifiers: egui::Modifiers) -> Event {
         Event::Key {
             key,
