@@ -1401,8 +1401,14 @@ fn command(
     Ok(doc.filter(|_| json))
 }
 
-/// `keel pdf merge` / `keel pdf split`: one line per file written.
+/// `keel pdf merge` / `keel pdf split` / `keel pdf images`: one line per file written.
 fn pdf(cmd: PdfCmd) -> i32 {
+    if let PdfCmd::Images { dpi, .. } = cmd {
+        if !(36..=600).contains(&dpi) {
+            eprintln!("keel: --dpi must be 36 to 600, not {dpi}");
+            return USAGE;
+        }
+    }
     let written = match cmd {
         PdfCmd::Merge { inputs, output } => keel_preview::merge_pdfs(&inputs, &output)
             .map(|pages| vec![format!("{} ({pages} pages)", output.display())]),
@@ -1411,6 +1417,13 @@ fn pdf(cmd: PdfCmd) -> i32 {
             pages,
             output,
         } => keel_preview::split_pdf(&input, pages.as_deref(), &output)
+            .map(|files| files.iter().map(|f| f.display().to_string()).collect()),
+        PdfCmd::Images {
+            input,
+            pages,
+            dpi,
+            output,
+        } => keel_preview::pdf_to_images(&input, pages.as_deref(), &output, dpi)
             .map(|files| files.iter().map(|f| f.display().to_string()).collect()),
         PdfCmd::Rotate {
             input,

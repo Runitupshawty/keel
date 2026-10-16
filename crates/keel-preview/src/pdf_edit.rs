@@ -1,5 +1,5 @@
 //! Merge, split, rotate and remove pages of PDFs (`keel pdf`): whole pages copied with pdfium,
-//! nothing re-rendered. Outputs never replace an existing file: each is written to a
+//! nothing re-rendered; and pages rendered to PNG images. Outputs never replace an existing file: each is written to a
 //! `.keel-partial-` file in the same folder and renamed into place.
 
 use crate::pdf::{LOCK, PDFIUM};
@@ -77,6 +77,16 @@ pub fn part_stem(stem: &str) -> String {
 
 /// Saves `doc` as `out`, never replacing a file there.
 fn save(doc: &PdfDocument, out: &Path) -> Result<(), String> {
+    write_new(out, |file| {
+        doc.save_to_writer(file).map_err(|error| error.to_string())
+    })
+}
+
+/// Writes `out` with `write`, through a `.keel-partial-` file, never replacing a file there.
+fn write_new(
+    out: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
     // shortcut: check-then-rename, so a file created at `out` in between is replaced;
     // upgrade to a no-replace rename if that ever matters.
     taken(out)?;
@@ -96,10 +106,7 @@ fn save(doc: &PdfDocument, out: &Path) -> Result<(), String> {
         }
         Err(error) => return Err(format!("{}: {error}", partial.display())),
     };
-    let result = doc
-        .save_to_writer(&mut file)
-        .map_err(|error| error.to_string())
-        .and_then(|()| file.sync_all().map_err(|error| error.to_string()));
+    let result = write(&mut file).and_then(|()| file.sync_all().map_err(|error| error.to_string()));
     drop(file);
     let result =
         result.and_then(|()| std::fs::rename(&partial, out).map_err(|error| error.to_string()));
@@ -416,6 +423,90 @@ pub fn split_pdf(
     Ok(written)
 }
 
+/// Renders the pages `ranges` lists (`"1-3,5,7-"`, 1-based; `None`: every page) of `input`
+/// at `dpi` (36 to 600) to one new PNG per page in `out_dir`, named `<stem> - page 5.png`;
+/// the files written. Fails before writing anything when one already exists, and removes
+/// the PNGs it wrote when a later page fails.
+pub fn pdf_to_images(
+    input: &Path,
+    ranges: Option<&str>,
+    out_dir: &Path,
+    dpi: u32,
+) -> Result<Vec<PathBuf>, String> {
+    if !(36..=600).contains(&dpi) {
+        return Err(format!("the resolution must be 36 to 600 dpi, not {dpi}"));
+    }
+    let pdfium = pdfium()?;
+    let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = open(pdfium, input)?;
+    let pages = page_count(&doc, input)?;
+    if pages == 0 {
+        return Err(format!("{} has no pages", input.display()));
+    }
+    let mut numbers: Vec<u32> = match ranges {
+        Some(spec) => parse_ranges(spec, pages)?.into_iter().flatten().collect(),
+        None => (1..=pages).collect(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    numbers.retain(|page| seen.insert(*page));
+    // part_stem leaves room for ` - pages 65535-65535.pdf`, longer than ` - page 65535.png`.
+    let stem = part_stem(
+        &input
+            .file_stem()
+            .map_or("document".into(), |stem| stem.to_string_lossy()),
+    );
+    let outs: Vec<PathBuf> = numbers
+        .iter()
+        .map(|page| out_dir.join(format!("{stem} - page {page}.png")))
+        .collect();
+    for out in &outs {
+        taken(out)?;
+    }
+    let mut written = Vec::new();
+    for (page, out) in numbers.iter().zip(&outs) {
+        if let Err(error) = page_png(&doc, *page, dpi, out) {
+            for file in &written {
+                let _ = std::fs::remove_file(file);
+            }
+            return Err(error);
+        }
+        written.push(out.clone());
+    }
+    Ok(written)
+}
+
+/// Writes page `page` (1-based) of `doc` to the new PNG `out` at `dpi`, scaled down so no
+/// side passes 10,000 pixels and the picture stays under 100 megapixels.
+fn page_png(doc: &PdfDocument, page: u32, dpi: u32, out: &Path) -> Result<(), String> {
+    const MAX_SIDE: f32 = 10_000.0;
+    const MAX_PIXELS: f32 = 100_000_000.0;
+    let fail = |error: String| format!("{}: {error}", out.display());
+    // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
+    let pdf_page = doc
+        .pages()
+        .get((page - 1) as PdfPageIndex)
+        .map_err(|error| fail(error.to_string()))?;
+    let (w, h) = (
+        pdf_page.width().value.max(1.0),
+        pdf_page.height().value.max(1.0),
+    );
+    let scale = (dpi as f32 / 72.0)
+        .min(MAX_SIDE / w.max(h))
+        .min((MAX_PIXELS / (w * h)).sqrt());
+    let image = pdf_page
+        .render_with_config(&PdfRenderConfig::new().scale_page_by_factor(scale))
+        .map_err(|error| fail(error.to_string()))?
+        .as_image();
+    write_new(out, |file| {
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::new(file);
+        image
+            .write_to(&mut writer, image::ImageFormat::Png)
+            .map_err(|error| error.to_string())?;
+        writer.flush().map_err(|error| error.to_string())
+    })
+}
+
 /// The 0-based indexes of the pages `spec` lists (`None`: every page), each once, in order.
 fn listed_pages(spec: Option<&str>, pages: u32) -> Result<Vec<PdfPageIndex>, String> {
     let pages: Vec<u32> = match spec {
@@ -534,7 +625,7 @@ pub fn parse_ranges(spec: &str, pages: u32) -> Result<Vec<RangeInclusive<u32>>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{check_total, merge_pdfs, parse_ranges, part_stem};
+    use super::{check_total, merge_pdfs, parse_ranges, part_stem, pdf_to_images};
     use std::path::{Path, PathBuf};
 
     /// pdfium bound from target/deps, or false (the test is skipped).
@@ -689,6 +780,103 @@ mod tests {
         let result = super::split_pdf_cancellable(&sample(), None, dir.path(), &cancel);
         assert_eq!(result, Err("operation cancelled".into()));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    fn corrupt() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corrupt.pdf")
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn pdf_to_images_writes_one_png_per_page() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pages = merge_pdfs(&[sample()], &dir.path().join("count.pdf")).unwrap();
+        let out = dir.path().join("images");
+        std::fs::create_dir(&out).unwrap();
+        let written = pdf_to_images(&sample(), None, &out, 144).unwrap();
+        assert_eq!(written.len(), pages as usize);
+        assert_eq!(written[0], out.join("sample - page 1.png"));
+        assert_eq!(names(&out).len(), pages as usize);
+        let points = {
+            let pdfium = super::pdfium().unwrap();
+            let _lock = crate::pdf::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let doc = super::open(pdfium, &sample()).unwrap();
+            let width = doc.pages().get(0).unwrap().width().value;
+            width
+        };
+        let image = image::open(&written[0]).unwrap();
+        let expect = points * 2.0;
+        assert!(
+            (image.width() as f32 - expect).abs() <= 2.0,
+            "{} vs {expect}",
+            image.width()
+        );
+    }
+
+    #[test]
+    fn pdf_to_images_takes_page_ranges() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let two = dir.path().join("two.pdf");
+        merge_pdfs(&[sample(), sample()], &two).unwrap();
+        let out = dir.path().join("images");
+        std::fs::create_dir(&out).unwrap();
+        // Page 2 listed twice: written once, page 1 not at all.
+        let written = pdf_to_images(&two, Some("2,2-"), &out, 72).unwrap();
+        assert_eq!(written, vec![out.join("two - page 2.png")]);
+        assert_eq!(names(&out), vec!["two - page 2.png".to_owned()]);
+        assert!(pdf_to_images(&two, Some("3"), &out, 72).is_err());
+        assert_eq!(names(&out), vec!["two - page 2.png".to_owned()]);
+    }
+
+    #[test]
+    fn pdf_to_images_refuses_existing_names_and_writes_nothing() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pages = merge_pdfs(&[sample()], &dir.path().join("count.pdf")).unwrap();
+        let out = dir.path().join("images");
+        std::fs::create_dir(&out).unwrap();
+        let last = out.join(format!("sample - page {pages}.png"));
+        std::fs::write(&last, b"keep").unwrap();
+        let error = pdf_to_images(&sample(), None, &out, 72).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(names(&out), vec![format!("sample - page {pages}.png")]);
+        assert_eq!(std::fs::read(&last).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn pdf_to_images_refuses_bad_dpi() {
+        let dir = tempfile::tempdir().unwrap();
+        for dpi in [0, 35, 601, u32::MAX] {
+            let error = pdf_to_images(&sample(), None, dir.path(), dpi).unwrap_err();
+            assert!(error.contains("36 to 600"), "{error}");
+        }
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn pdf_to_images_corrupt_pdf_leaves_no_files() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(pdf_to_images(&corrupt(), None, dir.path(), 150).is_err());
+        assert!(names(dir.path()).is_empty());
     }
 
     #[test]

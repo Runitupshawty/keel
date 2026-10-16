@@ -537,6 +537,20 @@ pub enum PdfCmd {
         #[arg(short, long, value_name = "DIR")]
         output: PathBuf,
     },
+    /// Save pages of a PDF as PNG images in a folder: the pages of --pages, else every page
+    /// (`<name> - page 5.png`).
+    Images {
+        input: PathBuf,
+        /// Page ranges, 1-based: `1-3,5,7-` (7- runs to the last page).
+        #[arg(long, value_name = "SPEC")]
+        pages: Option<String>,
+        /// Resolution in dots per inch, 36 to 600.
+        #[arg(long, default_value_t = 150)]
+        dpi: u32,
+        /// The folder the images are written to.
+        #[arg(short, long, value_name = "DIR")]
+        output: PathBuf,
+    },
     /// Write a PDF to a new PDF with pages turned clockwise, on top of their current
     /// rotation: the pages of --pages, else every page.
     Rotate {
@@ -2255,5 +2269,31 @@ mod tests {
         assert!(parse(&["pdf", "rotate", "a.pdf", "-o", "b.pdf"]).is_err());
         assert!(parse(&["pdf", "remove-pages", "a.pdf", "-o", "b.pdf"]).is_err());
         assert!(parse(&["pdf", "remove-pages", "a.pdf", "--pages", "1"]).is_err());
+    }
+
+    #[test]
+    fn pdf_images_parses() {
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&["pdf", "images", "a.pdf", "--pages", "2,4-", "--dpi", "300", "-o", "pics"]),
+            Command::Pdf(PdfCmd::Images {
+                input: "a.pdf".into(),
+                pages: Some("2,4-".into()),
+                dpi: 300,
+                output: "pics".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["pdf", "images", "a.pdf", "--output", "pics"]),
+            Command::Pdf(PdfCmd::Images {
+                input: "a.pdf".into(),
+                pages: None,
+                dpi: 150,
+                output: "pics".into()
+            })
+        );
+        // Usage errors: no output, a dpi that is not a number.
+        assert!(parse(&["pdf", "images", "a.pdf"]).is_err());
+        assert!(parse(&["pdf", "images", "a.pdf", "--dpi", "x", "-o", "pics"]).is_err());
     }
 }
