@@ -309,6 +309,38 @@ fn filters_leave_items_out() {
     assert!(t.find(&root.join("old.txt")).is_some());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn an_nfc_pattern_excludes_an_nfd_name_on_macos() {
+    let c = |pat: &str| {
+        filter::Compiled::new(&Filters {
+            exclude_names: vec![pat.into()],
+            ..Filters::default()
+        })
+        .unwrap()
+    };
+    let none = || PathBuf::new();
+    assert!(c("R\u{e9}sum\u{e9}*").excludes("Re\u{301}sume\u{301}.pdf", 0, none));
+    assert!(c("caf\u{e9}").excludes("cafe\u{301}", 0, none));
+    // Case still counts.
+    assert!(!c("CAF\u{e9}").excludes("cafe\u{301}", 0, none));
+
+    // A scan leaves out a file whose stored name is decomposed.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("keep.txt"), 10);
+    write(&root.join("Re\u{301}sume\u{301}.pdf"), 10);
+    let opts = ScanOptions {
+        filters: Filters {
+            exclude_names: vec!["R\u{e9}sum\u{e9}*".into()],
+            ..Filters::default()
+        },
+        ..ScanOptions::default()
+    };
+    let t = scan_with(root, &opts);
+    assert_eq!(names(&t, t.roots()[0].node), ["keep.txt"]);
+}
+
 #[cfg(windows)]
 #[test]
 fn system_files_can_be_left_out() {

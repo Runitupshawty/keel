@@ -13,6 +13,7 @@ pub mod desktop;
 pub mod drag_out;
 /// `file://` URIs and `text/uri-list` (Linux clipboard and drag-out).
 pub mod file_uri;
+mod fold;
 /// Folder sync preview: what a one-way copy or mirror between two local folders would do.
 pub mod folder_sync;
 // --- end Task 24 ---

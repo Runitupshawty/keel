@@ -80,7 +80,7 @@ impl Compiled {
                 .collect(),
             names: (f.exclude_names.iter())
                 .filter(|n| !n.is_empty())
-                .map(|n| name_key(n).chars().collect())
+                .map(|n| exclude_key(n).chars().collect())
                 .collect(),
             regex,
             min_size: f.min_size.unwrap_or(0),
@@ -99,7 +99,7 @@ impl Compiled {
             return true;
         }
         if !self.names.is_empty() {
-            let name: Vec<char> = name_key(name).chars().collect();
+            let name: Vec<char> = exclude_key(name).chars().collect();
             if self.names.iter().any(|g| glob(g, &name)) {
                 return true;
             }
@@ -147,6 +147,23 @@ pub(super) fn name_key(name: &str) -> String {
         name.to_lowercase()
     } else {
         name.to_owned()
+    }
+}
+
+/// A name as the name filters compare it: lowercase on Windows; on macOS with accents
+/// dropped (case kept), so a precomposed pattern typed in the UI matches a decomposed name.
+/// shortcut: accents are folded away entirely on macOS, so an exclusion over-matches (resume
+/// also matches résumé) and never under-matches; upgrade to real NFC if a normalization
+/// crate is allowed.
+fn exclude_key(name: &str) -> String {
+    if cfg!(target_os = "macos") {
+        use crate::fold::{is_combining, strip_accent};
+        name.chars()
+            .filter(|c| !is_combining(*c))
+            .map(strip_accent)
+            .collect()
+    } else {
+        name_key(name)
     }
 }
 
