@@ -1523,6 +1523,8 @@ quality_hover = "Los archivos más pequeños tienen una imagen más suave; Mejor
 quality_smaller = "Archivo más pequeño"
 quality_standard = "Estándar"
 quality_better = "Mejor imagen"
+quality_better_sound = "Mejor sonido"
+quality_hover_audio = "Los archivos más pequeños suenan un poco peor; Mejor sonido da archivos más grandes."
 convert = "Convertir"
 cancel = "Cancelar"
 
