@@ -360,12 +360,7 @@ impl TextJob {
             return ctx.log(&format!("{label}: file contents are not indexed, skipped"));
         }
         let root = src.def.root.to_local_path();
-        let reachable = match &root {
-            Some(r) => r.is_dir(),
-            None => (ctx.router().provider_for(&src.def.root))
-                .is_some_and(|p| p.stat(&src.def.root).is_ok()),
-        };
-        if !reachable {
+        if !reachable(ctx, src, root.as_deref()) {
             return ctx.log(&format!("{label}: offline, skipped"));
         }
         let filter = pending_sql(x.extensions);
@@ -418,6 +413,18 @@ impl TextJob {
                     return ctx.log(&format!("{label}: file contents are not indexed, stopped"));
                 }
                 let outcome = read(ctx, src, root.as_deref(), &rec, x)?;
+                // A source gone mid-round fails every read: leave the rest for when it is back.
+                // shortcut: one stat per failed document, fine because failures are rare.
+                if matches!(outcome, TextOutcome::Failed(_))
+                    && !reachable(ctx, src, root.as_deref())
+                {
+                    // Not a crash: the record stays pending, not marked by `crashed`.
+                    retrying(ctx, || {
+                        (src.store.get()?).execute("DELETE FROM meta WHERE key = ?1", [READING])?;
+                        Ok(())
+                    })?;
+                    return ctx.log(&format!("{label}: went offline, stopped"));
+                }
                 if let TextOutcome::Failed(why) = &outcome {
                     self.failed += 1;
                     if self.failed <= LOGGED_ERRORS {
@@ -438,6 +445,15 @@ impl TextJob {
             }
             ctx.checkpoint(self.checkpoint(), self.progress())?;
         }
+    }
+}
+
+/// Whether `src`'s root is there: a local folder, or a remote one its provider can stat.
+fn reachable(ctx: &JobCtx, src: &Source, root: Option<&Path>) -> bool {
+    match root {
+        Some(r) => r.is_dir(),
+        None => (ctx.router().provider_for(&src.def.root))
+            .is_some_and(|p| p.stat(&src.def.root).is_ok()),
     }
 }
 
@@ -469,6 +485,10 @@ fn read(
         None => match download(ctx, src, rec, &ext, cap) {
             Ok(Some(p)) => (p.clone(), Some(p)),
             Ok(None) => return Ok(TextOutcome::SkippedSize),
+            // A stop is not the document's fault: nothing is saved, the job resumes later.
+            Err(e) if e.is::<crate::Cancelled>() || ctx.stopping() => {
+                return Err(crate::Cancelled.into())
+            }
             Err(e) => return Ok(TextOutcome::Failed(short(&format!("{e:#}")))),
         },
     };
