@@ -39,6 +39,8 @@ pub enum FileListCmd {
     RemoveSelected,
     /// Write the active file list tab's whole list back to its file.
     Save,
+    /// Pick files and append them to the active file list tab's list.
+    AddFiles,
 }
 
 pub enum FileListMsg {
@@ -56,6 +58,14 @@ pub enum FileListMsg {
         path: PathBuf,
         list: Arc<FileListSearcher>,
         result: Result<(), String>,
+    },
+    /// Picked files were read for a list (`list`: the tab's list when they were picked;
+    /// `failed`: paths whose metadata could not be read).
+    Add {
+        pane: usize,
+        list: Arc<FileListSearcher>,
+        entries: Vec<filelist::Entry>,
+        failed: usize,
     },
 }
 
@@ -86,6 +96,42 @@ fn list_entry(e: &Entry) -> filelist::Entry {
         attributes: Some(attributes),
         extra: Vec::new(),
     }
+}
+
+/// `path` on disk as a file list entry (links followed, as a listing would), or None when
+/// its metadata cannot be read.
+fn disk_entry(path: &Path) -> Option<filelist::Entry> {
+    let meta = std::fs::metadata(path).ok()?;
+    let is_dir = meta.is_dir();
+    #[cfg(windows)]
+    let hidden = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x2 != 0
+    };
+    #[cfg(not(windows))]
+    let hidden = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    let mut attributes = if is_dir { ATTR_DIRECTORY } else { 0 };
+    if hidden {
+        attributes |= ATTR_HIDDEN;
+    }
+    Some(filelist::Entry {
+        path: VPath::local(path).display(),
+        is_dir,
+        size: (!is_dir).then_some(meta.len()),
+        modified: meta.modified().ok().and_then(filetime_from_system),
+        created: meta.created().ok().and_then(filetime_from_system),
+        attributes: Some(attributes),
+        extra: Vec::new(),
+    })
+}
+
+/// `paths` as file list entries, and how many could not be read.
+fn disk_entries(paths: &[PathBuf]) -> (Vec<filelist::Entry>, usize) {
+    let entries: Vec<_> = paths.iter().filter_map(|p| disk_entry(p)).collect();
+    let failed = paths.len() - entries.len();
+    (entries, failed)
 }
 
 /// The rows of `tab` to export: the selected ones (in the order shown) when `selection`,
@@ -235,6 +281,33 @@ impl AppState {
                     worker::send(&tx, &ctx, Msg::FileList(msg));
                 });
             }
+            FileListCmd::AddFiles => {
+                let tab = self.tab(p);
+                let Some(list) = tab.filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let dir = tab.filelist_path.as_deref().and_then(Path::parent);
+                let dir = dir.map(Path::to_path_buf);
+                worker::spawn("keel-filelist-add", move || {
+                    let picked = crate::platform::file_dialog("Add to file list", |mut d| {
+                        if let Some(dir) = dir {
+                            d = d.set_directory(dir);
+                        }
+                        d.pick_files()
+                    });
+                    let Some(paths) = picked else {
+                        return;
+                    };
+                    let (entries, failed) = disk_entries(&paths);
+                    let msg = FileListMsg::Add {
+                        pane: p,
+                        list,
+                        entries,
+                        failed,
+                    };
+                    worker::send(&tx, &ctx, Msg::FileList(msg));
+                });
+            }
         }
     }
 
@@ -273,6 +346,26 @@ impl AppState {
                 result: Err(e),
                 ..
             } => self.toasts.error(format!("{}: {e}", path.display())),
+            FileListMsg::Add {
+                pane,
+                list,
+                entries,
+                failed,
+            } => {
+                let tabs = self.panes.get_mut(pane).map(|p| p.tabs.iter_mut());
+                let tab = (tabs.into_iter().flatten())
+                    .find(|t| t.filelist.as_ref().is_some_and(|l| Arc::ptr_eq(l, &list)));
+                let Some(tab) = tab else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let n = add_rows(tab, entries).to_string();
+                let text = if failed > 0 {
+                    tr("menu.added_rows_failed").replace("{failed}", &failed.to_string())
+                } else {
+                    tr("menu.added_rows").to_owned()
+                };
+                self.toasts.info(text.replace("{n}", &n));
+            }
         }
     }
 
@@ -329,6 +422,45 @@ fn remove_selected(tab: &mut Tab) -> Result<usize, &'static str> {
         *due = Some(Instant::now());
     }
     Ok(n)
+}
+
+/// Appends `entries` whose path is not in `tab`'s file list yet and searches it again:
+/// how many were added.
+fn add_rows(tab: &mut Tab, entries: Vec<filelist::Entry>) -> usize {
+    let Some(old) = tab.filelist.clone() else {
+        return 0;
+    };
+    let list = old.list();
+    // The same path form a row gets, as `remove_selected` compares.
+    let mut seen: std::collections::HashSet<String> = (list.entries.iter())
+        .map(|e| VPath::local(&e.path).display())
+        .collect();
+    let width = list.columns.len();
+    let new: Vec<_> = (entries.into_iter())
+        .filter(|e| seen.insert(VPath::local(&e.path).display()))
+        .map(|mut e| {
+            e.extra.resize(width, String::new());
+            e
+        })
+        .collect();
+    let n = new.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut entries = list.entries.clone();
+    entries.extend(new);
+    let list = FileList {
+        columns: list.columns.clone(),
+        entries,
+    };
+    tab.filelist = Some(Arc::new(
+        FileListSearcher::new(old.label(), list).with_cap(LIST_HITS),
+    ));
+    tab.filelist_edited = true;
+    if let TabKind::Search { due, .. } = &mut tab.kind {
+        *due = Some(Instant::now());
+    }
+    n
 }
 
 /// Reads `path` on this (worker) thread and sends the tab's searcher.
@@ -756,6 +888,85 @@ mod tests {
         assert_eq!(names, ["Music", "song.mp3"]);
         assert!(!state.tab(0).filelist_edited);
         assert_eq!(state.tab(0).title(), "music.efu");
+    }
+
+    /// `names` written in `d` (plus one missing path) sent as a FileListMsg::Add for tab 0, then
+    /// searched: the list's length after.
+    fn add_files(state: &mut AppState, d: &Dir, names: &[&str]) -> usize {
+        let paths: Vec<PathBuf> = names.iter().map(|n| d.0.join(n)).collect();
+        for p in &paths {
+            std::fs::write(p, b"12345").unwrap();
+        }
+        let mut paths = paths;
+        paths.push(d.0.join("missing.bin"));
+        let (entries, failed) = disk_entries(&paths);
+        assert_eq!(failed, 1);
+        let list = state.tab(0).filelist.clone().unwrap();
+        state.apply(Msg::FileList(FileListMsg::Add {
+            pane: 0,
+            list,
+            entries,
+            failed,
+        }));
+        searched(state);
+        state.tab(0).filelist.as_ref().unwrap().list().entries.len()
+    }
+
+    #[test]
+    fn adding_rows_appends_new_paths_and_marks_the_list_edited() {
+        let d = Dir::new("add");
+        let (mut state, _) = opened(&d);
+        assert_eq!(add_files(&mut state, &d, &["a.bin", "b.bin"]), 5);
+        let tab = state.tab_mut(0);
+        assert!(tab.filelist_edited);
+        assert_eq!(tab.visible(false).len(), 5);
+        let row = tab.entries().iter().find(|e| e.path.name() == "a.bin");
+        assert_eq!(row.unwrap().size, 5);
+        let list = tab.filelist.as_ref().unwrap().list();
+        let added = list.entries.iter().find(|e| e.name() == "b.bin").unwrap();
+        assert!(!added.is_dir && added.modified.is_some());
+    }
+
+    #[test]
+    fn adding_a_path_already_listed_keeps_one_row() {
+        let d = Dir::new("add-dup");
+        let (mut state, _) = opened(&d);
+        assert_eq!(add_files(&mut state, &d, &["a.bin"]), 4);
+        let (entries, _) = disk_entries(&[d.0.join("a.bin"), d.0.join("a.bin")]);
+        assert_eq!(add_rows(state.tab_mut(0), entries), 0);
+        assert_eq!(
+            state.tab(0).filelist.as_ref().unwrap().list().entries.len(),
+            4
+        );
+    }
+
+    #[test]
+    fn added_rows_get_empty_extra_columns() {
+        let d = Dir::new("add-csv");
+        let csv = d.0.join("list.csv");
+        std::fs::write(&csv, "Filename,Size,Comment\n/nowhere/x.txt,1,hello\n").unwrap();
+        let mut state = state();
+        state.run(0, Action::FileList(FileListCmd::Open(Some(csv))));
+        loaded(&mut state);
+        searched(&mut state);
+        assert_eq!(add_files(&mut state, &d, &["a.bin"]), 2);
+        let list = state.tab(0).filelist.as_ref().unwrap().list();
+        assert_eq!(list.columns, ["Comment"]);
+        assert_eq!(list.entries[0].extra, ["hello"]);
+        assert_eq!(list.entries[1].extra, [""]);
+    }
+
+    #[test]
+    fn saving_after_adding_writes_the_new_rows() {
+        let d = Dir::new("add-save");
+        let (mut state, efu) = opened(&d);
+        add_files(&mut state, &d, &["a.bin"]);
+        saved(&mut state);
+        let list = read_file(&efu, &Limits::default()).unwrap();
+        let names: Vec<&str> = list.entries.iter().map(|e| e.name()).collect();
+        assert_eq!(names, ["Music", "song.mp3", "notes.txt", "a.bin"]);
+        assert_eq!(list.entries[3].size, Some(5));
+        assert!(!state.tab(0).filelist_edited);
     }
 
     #[test]

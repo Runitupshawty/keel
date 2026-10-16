@@ -71,6 +71,9 @@ edit_cleanups = "Editar limpiezas…"
 calculate_sizes = "Calcular tamaños"
 get_info = "Obtener información"
 more_options = "Más opciones"
+add_to_list = "Añadir archivos…"
+added_rows = "Se añadieron {n} filas a la lista"
+added_rows_failed = "Se añadieron {n} filas a la lista; no se pudieron leer {failed}"
 
 [pane]
 dismiss_error = "Descartar el error"

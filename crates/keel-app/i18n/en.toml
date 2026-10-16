@@ -74,6 +74,9 @@ edit_cleanups = "Edit cleanups…"
 calculate_sizes = "Calculate sizes"
 get_info = "Get Info"
 more_options = "More options"
+add_to_list = "Add files…"
+added_rows = "Added {n} rows to the list"
+added_rows_failed = "Added {n} rows to the list; {failed} could not be read"
 
 # A pane's tab strip, search box, toolbar, path bar and filter.
 [pane]
