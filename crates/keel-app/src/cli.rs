@@ -475,7 +475,7 @@ pub enum FilelistCmd {
 }
 
 /// How `keel filelist` writes its output.
-#[derive(clap::Args, Debug, Clone, PartialEq)]
+#[derive(clap::Args, Debug, Clone, Default, PartialEq)]
 pub struct ExportArgs {
     /// efu, csv, tsv, txt, m3u, m3u8 or json (default: OUTPUT's extension, else efu).
     #[arg(long, value_name = "FORMAT")]

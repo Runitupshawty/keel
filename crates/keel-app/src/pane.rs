@@ -884,6 +884,15 @@ pub fn context_menu(
         "",
         export,
     );
+    // A file list tab: edit the list and write it back.
+    if tab.filelist.is_some() {
+        let remove = Action::FileList(crate::filelist_ui::FileListCmd::RemoveSelected);
+        ui.add_enabled_ui(!tab.selected.is_empty(), |ui| {
+            item(ui, tr("menu.remove_from_list"), "", remove);
+        });
+        let save = Action::FileList(crate::filelist_ui::FileListCmd::Save);
+        item(ui, tr("menu.save_list"), "", save);
+    }
     ui.separator();
     item(ui, tr("menu.reveal"), "", Action::RevealInSystem);
     item(ui, tr("menu.open_terminal"), "", Action::OpenTerminal);
