@@ -2291,10 +2291,7 @@ fn macro_user() {
 #[test]
 fn unsupported_functions_are_refused_with_the_reason() {
     for s in [
-        "utf8content:x",
-        "ansicontent:x",
-        "utf16content:x",
-        "content:x",
+        "textplain:x",
         "width:>100",
         "artist:x",
         "md5:x",

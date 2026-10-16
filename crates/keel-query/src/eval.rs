@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chrono::{Datelike, Timelike};
 
 use crate::date::{local_fields, month_name, time_of_day, weekday_name, DateCtx, DateVal};
-use crate::functions::{self, DatePart, FnKind, NumProp, Rel, TextProp, FILTER_MACROS};
+use crate::functions::{self, DatePart, Encoding, FnKind, NumProp, Rel, TextProp, FILTER_MACROS};
 use crate::modifiers::Modifier;
 use crate::parse::{Ast, Expr, Item, Term};
 use crate::props::{attr, name_of, normalize, parent_of, ChildCounts, DateProp, Props};
@@ -98,6 +98,8 @@ enum Test {
     OfParent(Box<Node>),
     /// Folded full paths without trailing separators.
     PathList(HashSet<String>, Fold),
+    /// The file's text contains the folded needle.
+    Content(Encoding, String, Fold),
 }
 
 /// An `exists:` value: a full path, or names from the item's folder.
@@ -597,6 +599,9 @@ impl Compiler<'_> {
                     leaf(Test::DatePart(p, part, NumTest::Known), date_cost(p) + 2)
                 }
                 FnKind::Attributes => leaf(Test::Attr(None), 1),
+                FnKind::Content(enc) => {
+                    leaf(Test::Content(enc, String::new(), s.fold), CONTENT_COST)
+                }
                 _ => Node::And(Vec::new()),
             });
         }
@@ -681,6 +686,22 @@ impl Compiler<'_> {
                     return Err(value_err(item, "in: needs a folder".into()));
                 }
                 leaf(Test::In(prefix, fold), 3)
+            }
+            FnKind::Content(enc) => {
+                let l = leaf(
+                    Test::Content(enc, s.fold.apply(&item.text).into_owned(), s.fold),
+                    CONTENT_COST,
+                );
+                match item.op {
+                    None | Some(CmpOp::Eq) => l,
+                    Some(CmpOp::Ne) => Node::Not(Box::new(l)),
+                    Some(_) => {
+                        return Err(value_err(
+                            item,
+                            "content functions take no `<` or `>`".into(),
+                        ))
+                    }
+                }
             }
             FnKind::Root
             | FnKind::Empty
@@ -952,6 +973,9 @@ fn num_cost(p: NumProp) -> u32 {
         NumProp::ContainerFileCount => 40,
     }
 }
+
+/// Reading a file's text costs more than any other term: it runs last.
+const CONTENT_COST: u32 = 1000;
 
 fn date_cost(p: DateProp) -> u32 {
     if p.is_indexed() {
@@ -1458,6 +1482,9 @@ impl Test {
             }
             Test::PathList(set, fold) => {
                 set.contains(fold.apply(trim_sep(&normalize(p.path()))).as_ref())
+            }
+            Test::Content(enc, needle, fold) => {
+                !p.is_dir() && text::file_contains(p.path(), *enc, needle, *fold)
             }
         }
     }

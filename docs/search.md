@@ -233,6 +233,23 @@ Attribute letters: `A` archive, `C` compressed, `D` directory, `E` encrypted, `H
 content indexed, `L` reparse point, `M` recall on data access, `N` normal, `O` offline, `P` sparse,
 `R` read-only, `S` system, `T` temporary, `U` recall on open, `V` integrity stream, `X` no scrub data.
 
+### File content
+
+| Function | Matches |
+|---|---|
+| `content:` | the file's text contains the value: UTF-8, or UTF-16 when the file starts with a UTF-16 byte order mark |
+| `utf8content:` | the file's text, read as UTF-8, contains the value |
+| `ansicontent:` | the file's text, read one character per byte (Latin-1), contains the value: `ansicontent:café` |
+| `utf16content:` | the file's text, read as UTF-16 little-endian, contains the value |
+| `utf16becontent:` | the file's text, read as UTF-16 big-endian, contains the value |
+
+The value is a plain piece of text (quote it for spaces or `;`); `*` and `?` are ordinary
+characters here, not wildcards. It follows the term's case and diacritics settings like a name
+(`case:content:Invoice`). `content:` alone matches every file Keel can read. Only regular files
+are read, from the local disk, in 1 MiB chunks, stopping at the first match; folders, special
+files (pipes, devices) and files that cannot be read never match. Content terms run after every
+other term of the query, so `ext:txt content:invoice` reads only the text files.
+
 ### Tree functions
 
 These look at other items of the index through its parent links. The value is a name, matched
@@ -404,7 +421,7 @@ so a query never silently matches the wrong thing:
 
 | Functions | Why |
 |---|---|
-| `content:`, `utf8content:`, `ansicontent:`, `utf16content:`, `utf16becontent:`, `textplain:` | content functions (Task 73) |
+| `textplain:` | text read through a Windows IFilter (Task 73) |
 | `perceived-type:`, `content-type:`, `document-content-type:`, `file-signature:`, `shortcut-target:`, `volume-label:`, `location:`, `loc:`, `computer:`, `url:`, `owner:`, `protected:`, `offline:`, `online:`, `offline-availability:`, `offline-status:`, `is-running:`, `shared-with:`, `status:`, `content-status:`, `character-encoding:`, `line-count:`, `word-count:`, `page-count:`, `slide-count:`, `total-editing-time:`, `md5:`, `sha1:`, `sha256:`, `crc32:`, `crc64:`, `crc:`, `digital-signature-name:`, `digital-signature-timestamp:`, `version:`, `product-name:`, `product-version:`, `company:`, `copyright:`, `trademarks:`, `description:`, `details:`, `system-index:`, `si:` | file properties read from disk (Task 73) |
 | `width:`, `wide:`, `height:`, `high:`, `dimensions:`, `orientation:`, `bit-depth:`, `bpp:`, `horizontal-resolution:`, `vertical-resolution:`, `aspect-ratio:`, `camera-maker:`, `camera-model:`, `lens-model:`, `aperture:`, `f-stop:`, `max-aperture:`, `exposure-time:`, `exposure-bias:`, `exposure-program:`, `exif-version:`, `flash-mode:`, `focal-length:`, `35mm-focal-length:`, `iso-speed:`, `light-source:`, `metering-mode:`, `brightness:`, `contrast:`, `saturation:`, `white-balance:`, `subject-distance:`, `latitude:`, `longitude:`, `altitude:` | image properties (Task 73) |
 | `album:`, `album-artist:`, `artist:`, `authors:`, `composer:`, `conductor:`, `director:`, `producer:`, `writer:`, `genre:`, `mood:`, `title:`, `subtitle:`, `track:`, `year:`, `beats-per-minute:`, `bpm:`, `initial-key:`, `length:`, `duration:`, `audio-bitrate:`, `audio-bits-per-sample:`, `audio-channels:`, `audio-format:`, `audio-sample-rate:`, `audio-track-count:`, `video-bitrate:`, `video-format:`, `video-track-count:`, `subtitle-track-count:`, `total-bitrate:`, `frame-count:`, `frame-rate:`, `fps:`, `language:`, `part-of-a-compilation:`, `part-of-set:`, `period:`, `encoded-by:`, `publisher:`, `parental-rating:`, `parental-rating-reason:` | audio and video properties (Task 73) |
