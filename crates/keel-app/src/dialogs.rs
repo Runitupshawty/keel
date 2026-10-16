@@ -92,6 +92,14 @@ pub enum Dialog {
         add: bool,
         focus: bool,
     },
+    /// The value to set in a file list tab's extra column `index` (named `name`) for its
+    /// selected rows.
+    ColumnValue {
+        index: usize,
+        name: String,
+        text: String,
+        focus: bool,
+    },
     ConvertImage(crate::image_convert::ConvertDialog),
     ConvertVideo(crate::video_convert::ConvertDialog),
     MergePdfs(crate::pdf_merge::MergeDialog),
@@ -329,6 +337,30 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
                         } else {
                             FileListCmd::SetColumnName(*index, name)
                         };
+                        out = Some(Action::FileList(cmd));
+                    }
+                    cancel |= ui.button(crate::i18n::tr("dialogs.cancel")).clicked();
+                });
+            }
+            Dialog::ColumnValue {
+                index,
+                name,
+                text,
+                focus,
+            } => {
+                ui.label(crate::i18n::tr("dialogs.column_value").replace("{name}", name));
+                let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+                let r = crate::a11y::Named::named(r, crate::i18n::tr("dialogs.value"));
+                if std::mem::take(focus) {
+                    r.request_focus();
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let set = egui::Button::new(crate::i18n::tr("menu.set_value_ok"));
+                    if ui.add(set).clicked() || enter {
+                        // Kept as typed: a value's spaces can matter.
+                        let cmd = crate::filelist_ui::FileListCmd::SetValue(*index, text.clone());
                         out = Some(Action::FileList(cmd));
                     }
                     cancel |= ui.button(crate::i18n::tr("dialogs.cancel")).clicked();

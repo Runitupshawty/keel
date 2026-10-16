@@ -14,6 +14,7 @@ use keel_search::filelist::{
 };
 use keel_search::{FileListSearcher, Query, Searcher};
 use keel_vfs::{Entry, Kind, VPath};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -62,6 +63,12 @@ pub enum FileListCmd {
     AddColumn,
     /// Append an empty extra column with this name to the active file list tab's list.
     NewColumn(String),
+    /// Ask for the value of the active file list tab's extra column at this index for its
+    /// selected rows.
+    EditValue(usize),
+    /// Set the active file list tab's extra column at this index to this value in its
+    /// selected rows.
+    SetValue(usize, String),
 }
 
 pub enum FileListMsg {
@@ -561,6 +568,55 @@ impl AppState {
                     Err(key) => self.toasts.error(tr(key)),
                 }
             }
+            FileListCmd::EditValue(i) => {
+                let Some(old) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let list = old.list();
+                let Some(name) = list.columns.get(i).cloned() else {
+                    return self.toasts.error(tr("menu.no_such_column"));
+                };
+                let rows = selected_paths(self.tab(p));
+                if rows.is_empty() {
+                    return self.toasts.error(tr("menu.value_nothing_selected"));
+                }
+                let mut values = (selected_entries(list, &rows))
+                    .map(|e| e.extra.get(i).map_or("", String::as_str));
+                let first = values.next().unwrap_or("");
+                // Rows that differ start the field empty.
+                let text = if values.all(|v| v == first) {
+                    first.to_owned()
+                } else {
+                    String::new()
+                };
+                self.dialog = Some(crate::dialogs::Dialog::ColumnValue {
+                    index: i,
+                    name,
+                    text,
+                    focus: true,
+                });
+            }
+            FileListCmd::SetValue(i, value) => {
+                let Some(old) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let rows = selected_paths(self.tab(p));
+                if rows.is_empty() {
+                    return self.toasts.error(tr("menu.value_nothing_selected"));
+                }
+                match set_value(old.list(), &rows, i, &value) {
+                    Ok(list) => {
+                        let n = selected_entries(old.list(), &rows).count();
+                        replace_list(self.tab_mut(p), list);
+                        self.toasts.info(
+                            tr("menu.set_value")
+                                .replace("{name}", &old.list().columns[i])
+                                .replace("{n}", &n.to_string()),
+                        );
+                    }
+                    Err(key) => self.toasts.error(tr(key)),
+                }
+            }
             FileListCmd::SetColumnName(i, name) => {
                 let Some(old) = self.tab(p).filelist.clone() else {
                     return self.toasts.error(tr("menu.not_a_list"));
@@ -789,11 +845,7 @@ fn remove_selected(tab: &mut Tab) -> Result<usize, &'static str> {
     if tab.filelist.is_none() {
         return Err("menu.not_a_list");
     }
-    let gone: std::collections::HashSet<String> = rows(tab, true)
-        .entries
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
+    let gone = selected_paths(tab);
     if gone.is_empty() {
         return Err("menu.nothing_selected");
     }
@@ -802,9 +854,62 @@ fn remove_selected(tab: &mut Tab) -> Result<usize, &'static str> {
     Ok(n)
 }
 
+/// The paths (display form) of `tab`'s selected rows.
+fn selected_paths(tab: &Tab) -> HashSet<String> {
+    rows(tab, true)
+        .entries
+        .into_iter()
+        .map(|e| e.path)
+        .collect()
+}
+
+/// The entries of `list` whose path (display form, as `drop_rows`) is in `rows`.
+fn selected_entries<'a>(
+    list: &'a FileList,
+    rows: &'a HashSet<String>,
+) -> impl Iterator<Item = &'a filelist::Entry> {
+    (list.entries.iter()).filter(|e| rows.contains(&VPath::local(&e.path).display()))
+}
+
+/// `list` with extra column `i` set to `value` (kept as typed) in the rows whose path is in
+/// `rows`; short rows are padded. Refuses a line break (no list format keeps one on every
+/// reader) and, in a TSV list, a tab.
+fn set_value(
+    list: &FileList,
+    rows: &HashSet<String>,
+    i: usize,
+    value: &str,
+) -> Result<FileList, &'static str> {
+    if i >= list.columns.len() {
+        return Err("menu.no_such_column");
+    }
+    if value.contains(['\r', '\n']) {
+        return Err("menu.value_newline");
+    }
+    if list.kind == Some(ListKind::Tsv) && value.contains('\t') {
+        return Err("menu.value_tab");
+    }
+    let entries = (list.entries.iter())
+        .map(|e| {
+            let mut e = e.clone();
+            if rows.contains(&VPath::local(&e.path).display()) {
+                e.extra.resize(e.extra.len().max(i + 1), String::new());
+                e.extra[i] = value.to_owned();
+            }
+            e
+        })
+        .collect();
+    Ok(FileList {
+        columns: list.columns.clone(),
+        entries,
+        kind: list.kind,
+        lossy: list.lossy.clone(),
+    })
+}
+
 /// Drops the rows of `tab`'s file list whose path (display form) is in `gone` and searches
 /// it again: how many went.
-fn drop_rows(tab: &mut Tab, gone: &std::collections::HashSet<String>) -> usize {
+fn drop_rows(tab: &mut Tab, gone: &HashSet<String>) -> usize {
     let Some(old) = tab.filelist.clone() else {
         return 0;
     };
@@ -2573,6 +2678,145 @@ mod tests {
         assert_eq!(list.columns, ["Notes"]);
         assert_eq!(list.entries[0].extra, ["one"]);
         assert_eq!(list.entries[1].extra, ["two"]);
+    }
+
+    /// Selects tab 0's rows whose file is named one of `names`.
+    fn select(state: &mut AppState, names: &[&str]) {
+        let tab = state.tab_mut(0);
+        let rows: Vec<String> = (tab.entries().iter())
+            .filter(|e| names.contains(&e.path.name()))
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(rows.len(), names.len());
+        tab.selected.extend(rows);
+    }
+
+    fn extras(state: &AppState) -> Vec<Vec<String>> {
+        let list = state.tab(0).filelist.as_ref().unwrap().list();
+        list.entries.iter().map(|e| e.extra.clone()).collect()
+    }
+
+    #[test]
+    fn setting_a_value_changes_only_the_selected_rows_and_marks_the_list_edited() {
+        let d = Dir::new("set-value");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        select(&mut state, &["a.txt"]);
+        state.run(0, Action::FileList(FileListCmd::EditValue(1)));
+        match &state.dialog {
+            Some(crate::dialogs::Dialog::ColumnValue {
+                index, name, text, ..
+            }) => {
+                assert_eq!((*index, name.as_str(), text.as_str()), (1, "Owner", "ann"));
+            }
+            _ => panic!("no column value dialog"),
+        }
+        let cmd = FileListCmd::SetValue(1, " cy ".into());
+        state.run(0, Action::FileList(cmd));
+        assert_eq!(last_toast(&state).0, "Set Owner for 1 rows");
+        assert!(state.tab(0).filelist_edited);
+        assert_eq!(extras(&state), [["one", " cy "], ["two", "bob"]]);
+        // Rows that differ open the dialog empty.
+        select(&mut state, &["b.txt"]);
+        state.run(0, Action::FileList(FileListCmd::EditValue(1)));
+        match &state.dialog {
+            Some(crate::dialogs::Dialog::ColumnValue { text, .. }) => assert_eq!(text, ""),
+            _ => panic!("no column value dialog"),
+        }
+    }
+
+    #[test]
+    fn setting_a_value_pads_short_rows() {
+        let list = keel_search::filelist::read(
+            "Filename,Comment,Owner\n/nowhere/a.txt\n/nowhere/b.txt,two,bob\n".as_bytes(),
+            ListKind::Csv,
+            &Limits::default(),
+        )
+        .unwrap();
+        let mut list = list;
+        list.entries[0].extra.clear();
+        let rows = HashSet::from([VPath::local("/nowhere/a.txt").display()]);
+        let set = set_value(&list, &rows, 1, "cy").unwrap();
+        assert_eq!(set.entries[0].extra, ["", "cy"]);
+        assert_eq!(set.entries[1].extra, ["two", "bob"]);
+        assert_eq!(set.kind, list.kind);
+        assert_eq!(
+            set_value(&list, &rows, 2, "x").err(),
+            Some("menu.no_such_column")
+        );
+    }
+
+    #[test]
+    fn a_value_with_a_newline_is_refused() {
+        let d = Dir::new("set-value-nl");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        let before = state.tab(0).filelist.clone().unwrap();
+        select(&mut state, &["a.txt"]);
+        for value in ["a\nb", "a\rb"] {
+            let cmd = FileListCmd::SetValue(0, value.into());
+            state.run(0, Action::FileList(cmd));
+            assert_eq!(last_toast(&state).0, tr("menu.value_newline"));
+        }
+        // A tab is fine outside TSV.
+        let rows = HashSet::from([VPath::local("/nowhere/a.txt").display()]);
+        assert!(set_value(before.list(), &rows, 0, "a\tb").is_ok());
+        let tab = state.tab(0);
+        assert!(!tab.filelist_edited);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    #[test]
+    fn a_tsv_value_with_a_tab_is_refused() {
+        let d = Dir::new("set-value-tab");
+        let text = "Filename\tComment\n/nowhere/a.txt\tone\n/nowhere/b.txt\ttwo\n";
+        let (mut state, _) = opened_text(&d, "notes.tsv", text);
+        let before = state.tab(0).filelist.clone().unwrap();
+        assert_eq!(before.list().kind, Some(ListKind::Tsv));
+        select(&mut state, &["a.txt"]);
+        let cmd = FileListCmd::SetValue(0, "a\tb".into());
+        state.run(0, Action::FileList(cmd));
+        assert_eq!(last_toast(&state).0, tr("menu.value_tab"));
+        assert!(!state.tab(0).filelist_edited);
+        assert!(Arc::ptr_eq(
+            state.tab(0).filelist.as_ref().unwrap(),
+            &before
+        ));
+    }
+
+    #[test]
+    fn set_values_survive_save_and_reopen() {
+        let d = Dir::new("set-value-save");
+        let (mut state, path) = opened_text(&d, "owners.csv", OWNERS);
+        select(&mut state, &["a.txt", "b.txt"]);
+        let cmd = FileListCmd::SetValue(0, "x, \"y\"".into());
+        state.run(0, Action::FileList(cmd));
+        assert_eq!(last_toast(&state).0, "Set Comment for 2 rows");
+        saved(&mut state);
+        assert!(!state.tab(0).filelist_edited);
+        let list = read_file(&path, &Limits::default()).unwrap();
+        assert_eq!(list.columns, ["Comment", "Owner"]);
+        assert_eq!(list.entries[0].extra, ["x, \"y\"", "ann"]);
+        assert_eq!(list.entries[1].extra, ["x, \"y\"", "bob"]);
+    }
+
+    #[test]
+    fn edit_value_with_nothing_selected_is_refused() {
+        let d = Dir::new("set-value-none");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        let before = state.tab(0).filelist.clone().unwrap();
+        state.run(0, Action::FileList(FileListCmd::EditValue(0)));
+        assert!(state.dialog.is_none());
+        assert_eq!(last_toast(&state).0, tr("menu.value_nothing_selected"));
+        state.run(0, Action::FileList(FileListCmd::SetValue(0, "x".into())));
+        assert_eq!(last_toast(&state).0, tr("menu.value_nothing_selected"));
+        select(&mut state, &["a.txt"]);
+        state.run(0, Action::FileList(FileListCmd::EditValue(5)));
+        assert!(state.dialog.is_none());
+        assert_eq!(last_toast(&state).0, tr("menu.no_such_column"));
+        assert!(!state.tab(0).filelist_edited);
+        assert!(Arc::ptr_eq(
+            state.tab(0).filelist.as_ref().unwrap(),
+            &before
+        ));
     }
 
     #[test]
