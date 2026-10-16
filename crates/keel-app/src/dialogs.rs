@@ -86,6 +86,8 @@ pub enum Dialog {
     /// A file list tab's extra column `index`'s new name; `columns`: the list's columns.
     /// `add`: a new column (`index == columns.len()`), not a rename.
     ColumnName {
+        /// The list the dialog was opened for; the answer acts only on it.
+        list: std::sync::Arc<keel_search::FileListSearcher>,
         index: usize,
         columns: Vec<String>,
         text: String,
@@ -95,6 +97,8 @@ pub enum Dialog {
     /// The value to set in a file list tab's extra column `index` (named `name`) for its
     /// selected rows.
     ColumnValue {
+        /// The list the dialog was opened for; the answer acts only on it.
+        list: std::sync::Arc<keel_search::FileListSearcher>,
         index: usize,
         name: String,
         text: String,
@@ -297,6 +301,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
                 });
             }
             Dialog::ColumnName {
+                list,
                 index,
                 columns,
                 text,
@@ -330,12 +335,13 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
                     };
                     let verb = egui::Button::new(crate::i18n::tr(label));
                     if (ui.add_enabled(ok, verb).clicked() || enter) && ok {
-                        use crate::filelist_ui::FileListCmd;
+                        use crate::filelist_ui::{FileListCmd, ListRef};
                         let name = text.trim().to_owned();
+                        let list = ListRef(list.clone());
                         let cmd = if *add {
-                            FileListCmd::NewColumn(name)
+                            FileListCmd::NewColumn(list, name)
                         } else {
-                            FileListCmd::SetColumnName(*index, name)
+                            FileListCmd::SetColumnName(list, *index, name)
                         };
                         out = Some(Action::FileList(cmd));
                     }
@@ -343,6 +349,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
                 });
             }
             Dialog::ColumnValue {
+                list,
                 index,
                 name,
                 text,
@@ -360,7 +367,9 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
                     let set = egui::Button::new(crate::i18n::tr("menu.set_value_ok"));
                     if ui.add(set).clicked() || enter {
                         // Kept as typed: a value's spaces can matter.
-                        let cmd = crate::filelist_ui::FileListCmd::SetValue(*index, text.clone());
+                        let list = crate::filelist_ui::ListRef(list.clone());
+                        let cmd =
+                            crate::filelist_ui::FileListCmd::SetValue(list, *index, text.clone());
                         out = Some(Action::FileList(cmd));
                     }
                     cancel |= ui.button(crate::i18n::tr("dialogs.cancel")).clicked();

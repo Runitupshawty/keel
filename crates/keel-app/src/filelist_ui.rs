@@ -54,21 +54,81 @@ pub enum FileListCmd {
     RemoveColumn(usize),
     /// Ask for a new name for the active file list tab's extra column at this index.
     RenameColumn(usize),
-    /// Name the active file list tab's extra column at this index.
-    SetColumnName(usize, String),
+    /// Name the extra column at this index of this list (refused unless it is still the
+    /// active tab's).
+    SetColumnName(ListRef, usize, String),
     /// Swap the active file list tab's extra column at this index with its right (true) or
     /// left (false) neighbour.
     MoveColumn(usize, bool),
     /// Ask for the name of a new, empty extra column for the active file list tab's list.
     AddColumn,
-    /// Append an empty extra column with this name to the active file list tab's list.
-    NewColumn(String),
+    /// Append an empty extra column with this name to this list (refused unless it is still
+    /// the active tab's).
+    NewColumn(ListRef, String),
     /// Ask for the value of the active file list tab's extra column at this index for its
     /// selected rows.
     EditValue(usize),
-    /// Set the active file list tab's extra column at this index to this value in its
-    /// selected rows.
-    SetValue(usize, String),
+    /// Set the extra column at this index of this list (refused unless it is still the active
+    /// tab's) to this value in the tab's selected rows.
+    SetValue(ListRef, usize, String),
+}
+
+/// A tab's list, compared by identity: a column dialog acts only on the list it was opened
+/// for, not on whichever list is active when it is confirmed.
+#[derive(Clone)]
+pub struct ListRef(pub Arc<FileListSearcher>);
+
+impl std::fmt::Debug for ListRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ListRef")
+    }
+}
+
+impl PartialEq for ListRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Whether `list` is still `tab`'s list.
+fn is_tab_list(tab: &Tab, list: &ListRef) -> bool {
+    tab.filelist
+        .as_ref()
+        .is_some_and(|l| Arc::ptr_eq(l, &list.0))
+}
+
+/// A writer that fails once a line passes `max` bytes (line breaks not counted), so Save
+/// never writes a row the list reader would refuse.
+// shortcut: counts physical lines, not a quoted multi-line record's total; values hold no
+// line breaks (set_value refuses them), so a record is one line.
+struct LineLimit<'a> {
+    w: &'a mut dyn std::io::Write,
+    max: usize,
+    line: usize,
+}
+
+impl std::io::Write for LineLimit<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.w.write(buf)?;
+        for &b in &buf[..n] {
+            match b {
+                b'\n' => self.line = 0,
+                b'\r' => {}
+                _ => self.line += 1,
+            }
+            if self.line > self.max {
+                return Err(std::io::Error::other(format!(
+                    "a row is longer than {} bytes, so the list could not be opened again",
+                    self.max
+                )));
+            }
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.flush()
+    }
 }
 
 pub enum FileListMsg {
@@ -240,6 +300,27 @@ pub fn rows(tab: &Tab, selection: bool) -> FileList {
     }
 }
 
+/// The rows of `tab` to export: in a file list tab, the list's own entries for those rows
+/// (extra columns, created dates, attributes and unknown sizes kept), else `rows`.
+pub fn export_rows(tab: &Tab, selection: bool) -> FileList {
+    let Some(list) = &tab.filelist else {
+        return rows(tab, selection);
+    };
+    let list = list.list();
+    let mut by_path = std::collections::HashMap::new();
+    for e in &list.entries {
+        by_path.entry(VPath::local(&e.path).display()).or_insert(e);
+    }
+    let entries = (rows(tab, selection).entries.iter())
+        .filter_map(|r| by_path.get(&r.path).map(|&e| e.clone()))
+        .collect();
+    FileList {
+        entries,
+        columns: list.columns.clone(),
+        ..FileList::default()
+    }
+}
+
 /// The Export dialog's body; answers `ExportTo`.
 pub fn dialog_ui(ui: &mut egui::Ui, d: &mut ExportDialog, cancel: &mut bool) -> Option<Action> {
     ui.strong(tr("filelist_ui.export_heading"));
@@ -366,7 +447,7 @@ impl AppState {
                 })));
             }
             FileListCmd::ExportTo { opts, selection } => {
-                let list = rows(self.tab(p), selection);
+                let list = export_rows(self.tab(p), selection);
                 let name = match self.tab(p).filelist.as_ref() {
                     Some(s) => Path::new(s.label()).with_extension(opts.format.extension()),
                     None => PathBuf::from(format!("Results.{}", opts.format.extension())),
@@ -412,11 +493,19 @@ impl AppState {
                         .toasts
                         .error(tr("menu.save_lossy").replace("{why}", why));
                 }
+                if list.list().columns.len() > MAX_EXTRA_COLUMNS {
+                    let max = MAX_EXTRA_COLUMNS.to_string();
+                    return self
+                        .toasts
+                        .error(tr("menu.save_too_wide").replace("{max}", &max));
+                }
                 let opts = save_options(list.list().kind, &path);
                 self.tab_mut(p).filelist_saving = true;
                 let started = worker::spawn("keel-filelist-save", move || {
+                    let max = Limits::default().max_line;
                     let result = keel_vfs::du::export::atomic_write(&path, |w| {
-                        Ok(export(list.list(), &opts, w)?)
+                        let mut w = LineLimit { w, max, line: 0 };
+                        Ok(export(list.list(), &opts, &mut w)?)
                     })
                     .map_err(|e| format!("{e:#}"));
                     let msg = FileListMsg::Saved {
@@ -548,6 +637,7 @@ impl AppState {
                     return self.toasts.error(tr("menu.no_such_column"));
                 };
                 self.dialog = Some(crate::dialogs::Dialog::ColumnName {
+                    list,
                     index: i,
                     columns,
                     text,
@@ -564,6 +654,7 @@ impl AppState {
                 }
                 let columns = list.list().columns.clone();
                 self.dialog = Some(crate::dialogs::Dialog::ColumnName {
+                    list,
                     index: columns.len(),
                     columns,
                     text: String::new(),
@@ -571,10 +662,11 @@ impl AppState {
                     focus: true,
                 });
             }
-            FileListCmd::NewColumn(name) => {
-                let Some(old) = self.tab(p).filelist.clone() else {
-                    return self.toasts.error(tr("menu.not_a_list"));
-                };
+            FileListCmd::NewColumn(list, name) => {
+                if !is_tab_list(self.tab(p), &list) {
+                    return self.toasts.error(tr("menu.list_changed"));
+                }
+                let old = list.0;
                 match add_column(old.list(), &name) {
                     Ok(list) => {
                         replace_list(self.tab_mut(p), list);
@@ -606,16 +698,18 @@ impl AppState {
                     String::new()
                 };
                 self.dialog = Some(crate::dialogs::Dialog::ColumnValue {
+                    list: old.clone(),
                     index: i,
                     name,
                     text,
                     focus: true,
                 });
             }
-            FileListCmd::SetValue(i, value) => {
-                let Some(old) = self.tab(p).filelist.clone() else {
-                    return self.toasts.error(tr("menu.not_a_list"));
-                };
+            FileListCmd::SetValue(list, i, value) => {
+                if !is_tab_list(self.tab(p), &list) {
+                    return self.toasts.error(tr("menu.list_changed"));
+                }
+                let old = list.0;
                 let rows = selected_paths(self.tab(p));
                 if rows.is_empty() {
                     return self.toasts.error(tr("menu.value_nothing_selected"));
@@ -633,10 +727,11 @@ impl AppState {
                     Err(key) => self.toasts.error(tr(key)),
                 }
             }
-            FileListCmd::SetColumnName(i, name) => {
-                let Some(old) = self.tab(p).filelist.clone() else {
-                    return self.toasts.error(tr("menu.not_a_list"));
-                };
+            FileListCmd::SetColumnName(list, i, name) => {
+                if !is_tab_list(self.tab(p), &list) {
+                    return self.toasts.error(tr("menu.list_changed"));
+                }
+                let old = list.0;
                 let Some(was) = old.list().columns.get(i).cloned() else {
                     return self.toasts.error(tr("menu.no_such_column"));
                 };
@@ -1092,14 +1187,17 @@ fn rename_column(list: &FileList, i: usize, name: &str) -> Result<FileList, &'st
     })
 }
 
+/// The most extra columns a saved list can have: the five EFU columns (Filename, Size, Date
+/// Modified, Date Created, Attributes) come first, and the reader refuses a header wider than
+/// `MAX_COLUMNS`.
+const MAX_EXTRA_COLUMNS: usize = filelist::MAX_COLUMNS - 5;
+
 /// Why `list` cannot take another extra column (an i18n key), if so: text and M3U lists keep
 /// no columns, and the reader refuses a header wider than `MAX_COLUMNS`.
 fn add_column_refusal(list: &FileList) -> Option<&'static str> {
-    // The five EFU columns (Filename, Size, Date Modified, Date Created, Attributes) come first.
-    let max = filelist::MAX_COLUMNS - 5;
     if matches!(list.kind, Some(ListKind::Txt | ListKind::M3u)) {
         Some("menu.add_column_format")
-    } else if list.columns.len() >= max {
+    } else if list.columns.len() >= MAX_EXTRA_COLUMNS {
         Some("menu.add_column_full")
     } else {
         None
@@ -2030,6 +2128,11 @@ mod tests {
         }
     }
 
+    /// Tab 0's list, as a column dialog opened on it carries it.
+    fn own(state: &AppState) -> ListRef {
+        ListRef(state.tab(0).filelist.clone().unwrap())
+    }
+
     fn last_toast(state: &AppState) -> (String, crate::toast::Level) {
         let t = state.toasts.list.last().expect("a toast");
         (t.text.clone(), t.level)
@@ -2610,7 +2713,7 @@ mod tests {
             }
             _ => panic!("no column name dialog"),
         }
-        let cmd = FileListCmd::SetColumnName(0, " Notes ".into());
+        let cmd = FileListCmd::SetColumnName(own(&state), 0, " Notes ".into());
         state.run(0, Action::FileList(cmd));
         assert_eq!(last_toast(&state).0, "Renamed the column Comment to Notes");
         let tab = state.tab(0);
@@ -2625,7 +2728,7 @@ mod tests {
         let d = Dir::new("ren-col-same");
         let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
         let before = state.tab(0).filelist.clone().unwrap();
-        let cmd = FileListCmd::SetColumnName(0, "Comment".into());
+        let cmd = FileListCmd::SetColumnName(own(&state), 0, "Comment".into());
         state.run(0, Action::FileList(cmd));
         let tab = state.tab(0);
         assert!(!tab.filelist_edited);
@@ -2643,7 +2746,7 @@ mod tests {
                 rename_column(list, 0, name).err(),
                 Some("menu.column_name_known")
             );
-            let cmd = FileListCmd::SetColumnName(0, name.into());
+            let cmd = FileListCmd::SetColumnName(own(&state), 0, name.into());
             state.run(0, Action::FileList(cmd));
             assert_eq!(last_toast(&state).1, crate::toast::Level::Error);
         }
@@ -2680,7 +2783,7 @@ mod tests {
         assert_eq!(last_toast(&state).0, "The list has no such column");
         state.run(
             0,
-            Action::FileList(FileListCmd::SetColumnName(5, "X".into())),
+            Action::FileList(FileListCmd::SetColumnName(own(&state), 5, "X".into())),
         );
         assert_eq!(last_toast(&state).1, crate::toast::Level::Error);
         let tab = state.tab(0);
@@ -2693,7 +2796,7 @@ mod tests {
         let d = Dir::new("ren-col-save");
         let text = "Filename,Size,Comment\n/nowhere/a.txt,1,one\n/nowhere/b.txt,2,two\n";
         let (mut state, path) = opened_text(&d, "notes.efu", text);
-        let cmd = FileListCmd::SetColumnName(0, "Notes".into());
+        let cmd = FileListCmd::SetColumnName(own(&state), 0, "Notes".into());
         state.run(0, Action::FileList(cmd));
         saved(&mut state);
         let list = read_file(&path, &Limits::default()).unwrap();
@@ -2732,7 +2835,7 @@ mod tests {
             }
             _ => panic!("no column value dialog"),
         }
-        let cmd = FileListCmd::SetValue(1, " cy ".into());
+        let cmd = FileListCmd::SetValue(own(&state), 1, " cy ".into());
         state.run(0, Action::FileList(cmd));
         assert_eq!(last_toast(&state).0, "Set Owner for 1 rows");
         assert!(state.tab(0).filelist_edited);
@@ -2774,7 +2877,7 @@ mod tests {
         let before = state.tab(0).filelist.clone().unwrap();
         select(&mut state, &["a.txt"]);
         for value in ["a\nb", "a\rb"] {
-            let cmd = FileListCmd::SetValue(0, value.into());
+            let cmd = FileListCmd::SetValue(own(&state), 0, value.into());
             state.run(0, Action::FileList(cmd));
             assert_eq!(last_toast(&state).0, tr("menu.value_newline"));
         }
@@ -2794,7 +2897,7 @@ mod tests {
         let before = state.tab(0).filelist.clone().unwrap();
         assert_eq!(before.list().kind, Some(ListKind::Tsv));
         select(&mut state, &["a.txt"]);
-        let cmd = FileListCmd::SetValue(0, "a\tb".into());
+        let cmd = FileListCmd::SetValue(own(&state), 0, "a\tb".into());
         state.run(0, Action::FileList(cmd));
         assert_eq!(last_toast(&state).0, tr("menu.value_tab"));
         assert!(!state.tab(0).filelist_edited);
@@ -2809,7 +2912,7 @@ mod tests {
         let d = Dir::new("set-value-save");
         let (mut state, path) = opened_text(&d, "owners.csv", OWNERS);
         select(&mut state, &["a.txt", "b.txt"]);
-        let cmd = FileListCmd::SetValue(0, "x, \"y\"".into());
+        let cmd = FileListCmd::SetValue(own(&state), 0, "x, \"y\"".into());
         state.run(0, Action::FileList(cmd));
         assert_eq!(last_toast(&state).0, "Set Comment for 2 rows");
         saved(&mut state);
@@ -2828,7 +2931,10 @@ mod tests {
         state.run(0, Action::FileList(FileListCmd::EditValue(0)));
         assert!(state.dialog.is_none());
         assert_eq!(last_toast(&state).0, tr("menu.value_nothing_selected"));
-        state.run(0, Action::FileList(FileListCmd::SetValue(0, "x".into())));
+        state.run(
+            0,
+            Action::FileList(FileListCmd::SetValue(own(&state), 0, "x".into())),
+        );
         assert_eq!(last_toast(&state).0, tr("menu.value_nothing_selected"));
         select(&mut state, &["a.txt"]);
         state.run(0, Action::FileList(FileListCmd::EditValue(5)));
@@ -2944,7 +3050,7 @@ mod tests {
             }
             _ => panic!("no column name dialog"),
         }
-        let cmd = FileListCmd::NewColumn(" Notes ".into());
+        let cmd = FileListCmd::NewColumn(own(&state), " Notes ".into());
         state.run(0, Action::FileList(cmd));
         assert_eq!(last_toast(&state).0, "Added the column Notes");
         let tab = state.tab(0);
@@ -2995,7 +3101,10 @@ mod tests {
                 toast.starts_with("Text and M3U lists have no columns"),
                 "{toast}"
             );
-            state.run(0, Action::FileList(FileListCmd::NewColumn("Notes".into())));
+            state.run(
+                0,
+                Action::FileList(FileListCmd::NewColumn(own(&state), "Notes".into())),
+            );
             let tab = state.tab(0);
             assert!(!tab.filelist_edited, "{file}");
             assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
@@ -3007,7 +3116,7 @@ mod tests {
         let d = Dir::new("add-col-save");
         let text = "Filename,Size,Comment\n/nowhere/a.txt,1,one\n/nowhere/b.txt,2,two\n";
         let (mut state, path) = opened_text(&d, "notes.efu", text);
-        let cmd = FileListCmd::NewColumn("Notes".into());
+        let cmd = FileListCmd::NewColumn(own(&state), "Notes".into());
         state.run(0, Action::FileList(cmd));
         saved(&mut state);
         let list = read_file(&path, &Limits::default()).unwrap();
@@ -3239,5 +3348,133 @@ mod tests {
         assert!(h.query_by_label("Save as…").is_none());
         drop(h);
         crate::i18n::set("en");
+    }
+
+    #[test]
+    fn save_refuses_a_list_too_wide_to_read_back() {
+        let d = Dir::new("too-wide");
+        let n = filelist::MAX_COLUMNS - 4;
+        let names: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+        let text = format!(
+            "Filename,{}\n/nowhere/a.txt{}\n",
+            names.join(","),
+            ",".repeat(n)
+        );
+        let (mut state, path) = opened_text(&d, "wide.csv", &text);
+        assert_eq!(
+            state.tab(0).filelist.as_ref().unwrap().list().columns.len(),
+            n
+        );
+        state.run(0, Action::FileList(FileListCmd::Save));
+        let (toast, level) = last_toast(&state);
+        assert_eq!(level, crate::toast::Level::Error);
+        let max = (filelist::MAX_COLUMNS - 5).to_string();
+        assert_eq!(toast, tr("menu.save_too_wide").replace("{max}", &max));
+        no_filelist_msg(&mut state);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn save_refuses_a_row_too_long_to_read_back() {
+        let d = Dir::new("too-long");
+        let (mut state, path) = opened_text(&d, "owners.csv", OWNERS);
+        select(&mut state, &["a.txt"]);
+        let value = "x".repeat(300 * 1024);
+        let cmd = FileListCmd::SetValue(own(&state), 0, value);
+        state.run(0, Action::FileList(cmd));
+        assert!(state.tab(0).filelist_edited);
+        saved(&mut state);
+        let (toast, level) = last_toast(&state);
+        assert_eq!(level, crate::toast::Level::Error);
+        assert!(toast.contains("longer than"), "{toast}");
+        assert_eq!(std::fs::read(&path).unwrap(), OWNERS.as_bytes());
+        // The temporary file is gone too.
+        assert_eq!(std::fs::read_dir(&d.0).unwrap().count(), 1);
+        assert!(state.tab(0).filelist_edited);
+    }
+
+    #[test]
+    fn export_from_a_list_tab_keeps_its_columns_and_data() {
+        let d = Dir::new("export-list");
+        let text = "Filename,Size,Date Modified,Date Created,Attributes,Comment\n\
+            /nowhere/a.txt,1,133000000000000000,132000000000000000,33,first\n\
+            /nowhere/b.txt,,,132500000000000000,33,second\n\
+            /nowhere/c.txt,3,,,32,third\n";
+        let (mut state, _) = opened_text(&d, "notes.efu", text);
+        select(&mut state, &["b.txt", "a.txt"]);
+        state.tab_mut(0).visible(false);
+        let tab = state.tab(0);
+        let out = export_rows(tab, true);
+        assert_eq!(out.columns, ["Comment"]);
+        // The rows in the order shown, as the list holds them.
+        let shown: Vec<String> = rows(tab, true)
+            .entries
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        let got: Vec<String> = (out.entries.iter())
+            .map(|e| VPath::local(&e.path).display())
+            .collect();
+        assert_eq!(got, shown);
+        assert_eq!(got.len(), 2);
+        let list = tab.filelist.as_ref().unwrap().list();
+        for e in &out.entries {
+            let own = list.entries.iter().find(|l| l.path == e.path).unwrap();
+            assert_eq!(e, own);
+            assert!(e.created.is_some());
+            assert_eq!(e.attributes, Some(0x21));
+        }
+        let b = out
+            .entries
+            .iter()
+            .find(|e| e.path.ends_with("b.txt"))
+            .unwrap();
+        assert_eq!(b.size, None);
+        assert_eq!(b.extra, ["second"]);
+        // Every shown row when not only the selection.
+        assert_eq!(export_rows(tab, false).entries.len(), 3);
+        // Written and read back with its column.
+        let file = d.0.join("out.efu");
+        write_list(&out, &ExportOptions::new(Format::Efu), &file).unwrap();
+        let back = read_file(&file, &Limits::default()).unwrap();
+        assert_eq!(back.columns, ["Comment"]);
+        assert_eq!(back.entries, out.entries);
+    }
+
+    #[test]
+    fn column_dialog_acts_only_on_its_own_list() {
+        let d = Dir::new("own-list");
+        let (mut state, _) = opened_text(&d, "a.csv", OWNERS);
+        let a = own(&state);
+        let b_path = d.0.join("b.csv");
+        std::fs::write(&b_path, OWNERS).unwrap();
+        state.run(0, Action::FileList(FileListCmd::Open(Some(b_path))));
+        loaded(&mut state);
+        searched(&mut state);
+        let b = own(&state);
+        assert!(a != b);
+        select(&mut state, &["a.txt"]);
+        for cmd in [
+            FileListCmd::SetColumnName(a.clone(), 0, "Notes".into()),
+            FileListCmd::NewColumn(a.clone(), "Notes".into()),
+            FileListCmd::SetValue(a.clone(), 0, "x".into()),
+        ] {
+            state.run(0, Action::FileList(cmd));
+            assert_eq!(
+                last_toast(&state),
+                (
+                    tr("menu.list_changed").to_owned(),
+                    crate::toast::Level::Error
+                )
+            );
+        }
+        let tab = state.tab(0);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &b.0));
+        assert!(!tab.filelist_edited);
+        let tab_a = (state.panes[0].tabs.iter())
+            .find(|t| t.filelist.as_ref().is_some_and(|l| Arc::ptr_eq(l, &a.0)))
+            .expect("tab A keeps its list");
+        assert!(!tab_a.filelist_edited);
+        assert_eq!(a.0.list().columns, ["Comment", "Owner"]);
     }
 }
