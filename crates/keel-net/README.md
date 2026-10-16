@@ -211,6 +211,17 @@ per device and minute (the rest waits for the next minute) through
 (`forget_peer` turns sync with it off; what arrived stays). A pull that changed the
 library emits `NetEvent::LibrarySynced`. Sync pulls are not written to the op log.
 
+## Search between devices
+
+`Node::search(peer, text, max)` sends `Request::Search` (text 1 to `MAX_SEARCH_TEXT`
+bytes, at most `SEARCH_LIMIT` hits) and gets `Response::Hits { hits, truncated }`, each
+`SearchHit` a source and relative path the asker opens as `node://`. A host answers only
+devices named in `Node::set_search_peers` (empty by default; `forget_peer` removes one),
+`Response::Denied("search is off")` otherwise. It runs `Handler::search` on a blocking
+thread, which must return only hits inside sources it serves to that device, then drops
+every hit a `Stat` of it would be refused for. A Keel that predates search resets the
+stream, and `Node::search` fails with "that device's Keel cannot search".
+
 ## Spacedrop
 
 `spacedrop::send(node, lib, peer, paths)` starts a durable keel-core job (kind
