@@ -61,6 +61,31 @@ pub fn settings_page(ui: &mut Ui, s: &mut DuSettings) {
         tr("settings.disk_usage_page.exclude_links"),
     )
     .on_hover_text(tr("settings.disk_usage_page.exclude_links_tip"));
+    ui.horizontal(|ui| {
+        ui.label(tr("settings.disk_usage_page.exclude_names"));
+        ui.add(egui::TextEdit::singleline(&mut s.exclude_names).hint_text("*.tmp; node_modules"))
+            .on_hover_text(tr("settings.disk_usage_page.exclude_names_tip"));
+    });
+    ui.horizontal(|ui| {
+        ui.label(tr("settings.disk_usage_page.min_size"));
+        ui.add(egui::TextEdit::singleline(&mut s.min_size).hint_text("1MB"))
+            .on_hover_text(tr("settings.disk_usage_page.min_size_tip"));
+    });
+    ui.checkbox(
+        &mut s.exclude_hidden,
+        tr("settings.disk_usage_page.exclude_hidden"),
+    )
+    .on_hover_text(tr("settings.disk_usage_page.exclude_hidden_tip"));
+    if cfg!(windows) {
+        ui.checkbox(
+            &mut s.exclude_system,
+            tr("settings.disk_usage_page.exclude_system"),
+        )
+        .on_hover_text(tr("settings.disk_usage_page.exclude_system_tip"));
+    }
+    if let Err(e) = s.scan_filters() {
+        ui.colored_label(ui.visuals().error_fg_color, e);
+    }
     ui.separator();
     ui.strong(tr("disk_usage.columns"));
     ui.horizontal_wrapped(|ui| {
@@ -165,5 +190,61 @@ mod tests {
         };
         assert_eq!(shows("es"), (true, false));
         assert_eq!(shows("en"), (false, true));
+        crate::i18n::set("es");
+        assert!(harness(DuSettings::default())
+            .query_by_label("Dejar fuera los elementos ocultos")
+            .is_some());
+        crate::i18n::set("en");
+    }
+
+    #[test]
+    fn scan_filters_from_settings() {
+        crate::i18n::set("en");
+        let s = DuSettings {
+            exclude_names: "*.tmp; node_modules,".into(),
+            min_size: "1MB".into(),
+            exclude_hidden: true,
+            ..DuSettings::default()
+        };
+        let f = s.scan_filters().unwrap();
+        assert_eq!(f.exclude_names, ["*.tmp", "node_modules"]);
+        assert_eq!(f.min_size, keel_vfs::du::analysis::parse_size("1MB"));
+        assert!(f.min_size.is_some());
+        assert!(f.exclude_hidden && !f.exclude_system);
+        assert_eq!(s.scan_options().filters, f);
+        assert!(DuSettings::default().scan_filters().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bad_min_size_is_an_error_and_shown() {
+        crate::i18n::set("en");
+        let s = DuSettings {
+            min_size: "abc".into(),
+            ..DuSettings::default()
+        };
+        let e = s.scan_filters().unwrap_err();
+        assert!(e.contains("abc"), "{e}");
+        let h = harness(s);
+        assert!(h.query_by_label_contains(&e).is_some());
+        // The window refuses to scan rather than scanning without the filter.
+        let ctx = egui::Context::default();
+        let mut du = super::super::DiskUsage::default();
+        du.poll(&ctx, h.state());
+        du.start(vec![super::super::Root::Path(std::env::temp_dir())]);
+        assert!(du.scanning().is_none());
+        assert_eq!(du.error.as_deref(), Some(&*e));
+    }
+
+    #[test]
+    fn old_config_without_filters_loads() {
+        #[derive(serde::Deserialize)]
+        struct Cfg {
+            disk_usage: DuSettings,
+        }
+        let c: Cfg = toml::from_str("[disk_usage]\ngrid = true\nexclude_links = true\n").unwrap();
+        assert!(c.disk_usage.grid && c.disk_usage.exclude_links);
+        assert!(c.disk_usage.exclude_names.is_empty() && c.disk_usage.min_size.is_empty());
+        assert!(!c.disk_usage.exclude_hidden && !c.disk_usage.exclude_system);
+        assert!(c.disk_usage.scan_filters().unwrap().is_empty());
     }
 }
