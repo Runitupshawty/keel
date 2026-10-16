@@ -181,6 +181,13 @@ pub enum FileListMsg {
         changed: usize,
         missing: usize,
     },
+    /// A column edit of `list` (the tab's list when it was asked) made on a worker: the
+    /// edited list and its filled toast, or the i18n key of why not.
+    Edited {
+        pane: usize,
+        list: Arc<FileListSearcher>,
+        result: Result<(FileList, String), &'static str>,
+    },
 }
 
 /// Why an Import added nothing.
@@ -610,23 +617,26 @@ impl AppState {
                 let Some(name) = old.list().columns.get(i).cloned() else {
                     return self.toasts.error(tr("menu.no_such_column"));
                 };
-                replace_list(self.tab_mut(p), drop_column(old.list(), i));
-                self.toasts
-                    .info(tr("menu.removed_column").replace("{name}", &name));
+                let toast = tr("menu.removed_column").replace("{name}", &name);
+                self.edit_list(p, old, move |l| Ok((drop_column(l, i), toast)));
             }
             FileListCmd::MoveColumn(i, right) => {
                 let Some(old) = self.tab(p).filelist.clone() else {
                     return self.toasts.error(tr("menu.not_a_list"));
                 };
-                match move_column(old.list(), i, right) {
-                    Ok(list) => {
-                        let name = list.columns[if right { i + 1 } else { i - 1 }].clone();
-                        replace_list(self.tab_mut(p), list);
-                        self.toasts
-                            .info(tr("menu.moved_column").replace("{name}", &name));
-                    }
-                    Err(key) => self.toasts.error(tr(key)),
+                let columns = &old.list().columns;
+                let j = if right {
+                    i.checked_add(1)
+                } else {
+                    i.checked_sub(1)
+                };
+                if i >= columns.len() || j.is_none_or(|j| j >= columns.len()) {
+                    return self.toasts.error(tr("menu.no_such_column"));
                 }
+                let toast = tr("menu.moved_column").replace("{name}", &columns[i]);
+                self.edit_list(p, old, move |l| {
+                    move_column(l, i, right).map(|l| (l, toast))
+                });
             }
             FileListCmd::RenameColumn(i) => {
                 let Some(list) = self.tab(p).filelist.clone() else {
@@ -667,14 +677,14 @@ impl AppState {
                     return self.toasts.error(tr("menu.list_changed"));
                 }
                 let old = list.0;
-                match add_column(old.list(), &name) {
-                    Ok(list) => {
-                        replace_list(self.tab_mut(p), list);
-                        self.toasts
-                            .info(tr("menu.added_column").replace("{name}", name.trim()));
-                    }
-                    Err(key) => self.toasts.error(tr(key)),
+                let columns = &old.list().columns;
+                let refusal = add_column_refusal(old.list())
+                    .or_else(|| column_name_error(columns, columns.len(), &name));
+                if let Some(key) = refusal {
+                    return self.toasts.error(tr(key));
                 }
+                let toast = tr("menu.added_column").replace("{name}", name.trim());
+                self.edit_list(p, old, move |l| add_column(l, &name).map(|l| (l, toast)));
             }
             FileListCmd::EditValue(i) => {
                 let Some(old) = self.tab(p).filelist.clone() else {
@@ -714,18 +724,14 @@ impl AppState {
                 if rows.is_empty() {
                     return self.toasts.error(tr("menu.value_nothing_selected"));
                 }
-                match set_value(old.list(), &rows, i, &value) {
-                    Ok(list) => {
-                        let n = selected_entries(old.list(), &rows).count();
-                        replace_list(self.tab_mut(p), list);
-                        self.toasts.info(
-                            tr("menu.set_value")
-                                .replace("{name}", &old.list().columns[i])
-                                .replace("{n}", &n.to_string()),
-                        );
-                    }
-                    Err(key) => self.toasts.error(tr(key)),
+                if let Some(key) = value_refusal(old.list(), i, &value) {
+                    return self.toasts.error(tr(key));
                 }
+                let toast = tr("menu.set_value").replace("{name}", &old.list().columns[i]);
+                self.edit_list(p, old, move |l| {
+                    let (l, n) = set_value(l, &rows, i, &value)?;
+                    Ok((l, toast.replace("{n}", &n.to_string())))
+                });
             }
             FileListCmd::SetColumnName(list, i, name) => {
                 if !is_tab_list(self.tab(p), &list) {
@@ -738,17 +744,15 @@ impl AppState {
                 if was == name.trim() {
                     return;
                 }
-                match rename_column(old.list(), i, &name) {
-                    Ok(list) => {
-                        replace_list(self.tab_mut(p), list);
-                        self.toasts.info(
-                            tr("menu.renamed_column")
-                                .replace("{old}", &was)
-                                .replace("{new}", name.trim()),
-                        );
-                    }
-                    Err(key) => self.toasts.error(tr(key)),
+                if let Some(key) = column_name_error(&old.list().columns, i, &name) {
+                    return self.toasts.error(tr(key));
                 }
+                let toast = tr("menu.renamed_column")
+                    .replace("{old}", &was)
+                    .replace("{new}", name.trim());
+                self.edit_list(p, old, move |l| {
+                    rename_column(l, i, &name).map(|l| (l, toast))
+                });
             }
             FileListCmd::Update => {
                 let Some(list) = self.tab(p).filelist.clone() else {
@@ -917,6 +921,40 @@ impl AppState {
                 }
                 self.toasts.info(text);
             }
+            FileListMsg::Edited { pane, list, result } => {
+                let Some(tab) = self.list_tab(pane, &list) else {
+                    return self.toasts.error(tr("menu.list_changed"));
+                };
+                match result {
+                    Ok((list, toast)) => {
+                        replace_list(tab, list);
+                        self.toasts.info(toast);
+                    }
+                    Err(key) => self.toasts.error(tr(key)),
+                }
+            }
+        }
+    }
+
+    /// Runs `edit` (the edited list and its toast) on `list`, pane `p`'s list, on a worker:
+    /// it walks every row, and a list can have millions. Applied by `FileListMsg::Edited`.
+    fn edit_list(
+        &mut self,
+        p: usize,
+        list: Arc<FileListSearcher>,
+        edit: impl FnOnce(&FileList) -> Result<(FileList, String), &'static str> + Send + 'static,
+    ) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        if !worker::spawn("keel-filelist-edit", move || {
+            let result = edit(list.list());
+            let msg = FileListMsg::Edited {
+                pane: p,
+                list,
+                result,
+            };
+            worker::send(&tx, &ctx, Msg::FileList(msg));
+        }) {
+            self.toasts.error(tr("menu.edit_failed"));
         }
     }
 
@@ -988,40 +1026,50 @@ fn selected_entries<'a>(
     (list.entries.iter()).filter(|e| rows.contains(&VPath::local(&e.path).display()))
 }
 
+/// Why extra column `i` of `list` cannot be set to `value` (an i18n key), if so: no such
+/// column, a line break (no list format keeps one on every reader) or, in a TSV list, a tab.
+fn value_refusal(list: &FileList, i: usize, value: &str) -> Option<&'static str> {
+    if i >= list.columns.len() {
+        Some("menu.no_such_column")
+    } else if value.contains(['\r', '\n']) {
+        Some("menu.value_newline")
+    } else if list.kind == Some(ListKind::Tsv) && value.contains('\t') {
+        Some("menu.value_tab")
+    } else {
+        None
+    }
+}
+
 /// `list` with extra column `i` set to `value` (kept as typed) in the rows whose path is in
-/// `rows`; short rows are padded. Refuses a line break (no list format keeps one on every
-/// reader) and, in a TSV list, a tab.
+/// `rows`, and how many rows those were; short rows are padded. Refuses as `value_refusal`.
 fn set_value(
     list: &FileList,
     rows: &HashSet<String>,
     i: usize,
     value: &str,
-) -> Result<FileList, &'static str> {
-    if i >= list.columns.len() {
-        return Err("menu.no_such_column");
+) -> Result<(FileList, usize), &'static str> {
+    if let Some(key) = value_refusal(list, i, value) {
+        return Err(key);
     }
-    if value.contains(['\r', '\n']) {
-        return Err("menu.value_newline");
-    }
-    if list.kind == Some(ListKind::Tsv) && value.contains('\t') {
-        return Err("menu.value_tab");
-    }
+    let mut changed = 0;
     let entries = (list.entries.iter())
         .map(|e| {
             let mut e = e.clone();
             if rows.contains(&VPath::local(&e.path).display()) {
                 e.extra.resize(e.extra.len().max(i + 1), String::new());
                 e.extra[i] = value.to_owned();
+                changed += 1;
             }
             e
         })
         .collect();
-    Ok(FileList {
+    let list = FileList {
         columns: list.columns.clone(),
         entries,
         kind: list.kind,
         lossy: list.lossy.clone(),
-    })
+    };
+    Ok((list, changed))
 }
 
 /// Drops the rows of `tab`'s file list whose path (display form) is in `gone` and searches
@@ -2665,6 +2713,7 @@ mod tests {
         let d = Dir::new("rm-col");
         let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
         state.run(0, Action::FileList(FileListCmd::RemoveColumn(0)));
+        loaded(&mut state);
         assert_eq!(last_toast(&state).0, "Removed the column Comment");
         let tab = state.tab(0);
         assert!(tab.filelist_edited);
@@ -2679,6 +2728,7 @@ mod tests {
         let d = Dir::new("rm-col-save");
         let (mut state, path) = opened_text(&d, "owners.csv", OWNERS);
         state.run(0, Action::FileList(FileListCmd::RemoveColumn(0)));
+        loaded(&mut state);
         saved(&mut state);
         let text = std::fs::read_to_string(&path).unwrap();
         let header = text.lines().next().unwrap();
@@ -2715,6 +2765,7 @@ mod tests {
         }
         let cmd = FileListCmd::SetColumnName(own(&state), 0, " Notes ".into());
         state.run(0, Action::FileList(cmd));
+        loaded(&mut state);
         assert_eq!(last_toast(&state).0, "Renamed the column Comment to Notes");
         let tab = state.tab(0);
         assert!(tab.filelist_edited);
@@ -2798,6 +2849,7 @@ mod tests {
         let (mut state, path) = opened_text(&d, "notes.efu", text);
         let cmd = FileListCmd::SetColumnName(own(&state), 0, "Notes".into());
         state.run(0, Action::FileList(cmd));
+        loaded(&mut state);
         saved(&mut state);
         let list = read_file(&path, &Limits::default()).unwrap();
         assert_eq!(list.columns, ["Notes"]);
@@ -2837,6 +2889,7 @@ mod tests {
         }
         let cmd = FileListCmd::SetValue(own(&state), 1, " cy ".into());
         state.run(0, Action::FileList(cmd));
+        loaded(&mut state);
         assert_eq!(last_toast(&state).0, "Set Owner for 1 rows");
         assert!(state.tab(0).filelist_edited);
         assert_eq!(extras(&state), [["one", " cy "], ["two", "bob"]]);
@@ -2850,6 +2903,50 @@ mod tests {
     }
 
     #[test]
+    fn set_value_counts_only_the_rows_it_changed() {
+        let list =
+            keel_search::filelist::read(OWNERS.as_bytes(), ListKind::Csv, &Limits::default())
+                .unwrap();
+        let rows = HashSet::from([
+            VPath::local("/nowhere/b.txt").display(),
+            VPath::local("/nowhere/not-in-the-list.txt").display(),
+        ]);
+        let (set, n) = set_value(&list, &rows, 0, "x").unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(set.entries[0].extra, ["one", "ann"]);
+        assert_eq!(set.entries[1].extra, ["x", "bob"]);
+        assert_eq!(set_value(&list, &HashSet::new(), 0, "x").unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_column_edit_is_dropped_when_the_list_changed_meanwhile() {
+        let d = Dir::new("edit-stale");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        let stale = state.tab(0).filelist.clone().unwrap();
+        state.tab_mut(0).filelist = Some(Arc::new(
+            FileListSearcher::new(stale.label(), stale.list().clone()).with_cap(LIST_HITS),
+        ));
+        let current = state.tab(0).filelist.clone().unwrap();
+        let edited = drop_column(stale.list(), 0);
+        state.apply(Msg::FileList(FileListMsg::Edited {
+            pane: 0,
+            list: stale,
+            result: Ok((edited, "Removed the column Comment".into())),
+        }));
+        let tab = state.tab(0);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &current));
+        assert!(!tab.filelist_edited);
+        assert_eq!(tab.filelist.as_ref().unwrap().list().columns.len(), 2);
+        assert_eq!(
+            last_toast(&state),
+            (
+                tr("menu.list_changed").to_owned(),
+                crate::toast::Level::Error
+            )
+        );
+    }
+
+    #[test]
     fn setting_a_value_pads_short_rows() {
         let list = keel_search::filelist::read(
             "Filename,Comment,Owner\n/nowhere/a.txt\n/nowhere/b.txt,two,bob\n".as_bytes(),
@@ -2860,7 +2957,8 @@ mod tests {
         let mut list = list;
         list.entries[0].extra.clear();
         let rows = HashSet::from([VPath::local("/nowhere/a.txt").display()]);
-        let set = set_value(&list, &rows, 1, "cy").unwrap();
+        let (set, n) = set_value(&list, &rows, 1, "cy").unwrap();
+        assert_eq!(n, 1);
         assert_eq!(set.entries[0].extra, ["", "cy"]);
         assert_eq!(set.entries[1].extra, ["two", "bob"]);
         assert_eq!(set.kind, list.kind);
@@ -2914,6 +3012,7 @@ mod tests {
         select(&mut state, &["a.txt", "b.txt"]);
         let cmd = FileListCmd::SetValue(own(&state), 0, "x, \"y\"".into());
         state.run(0, Action::FileList(cmd));
+        loaded(&mut state);
         assert_eq!(last_toast(&state).0, "Set Comment for 2 rows");
         saved(&mut state);
         assert!(!state.tab(0).filelist_edited);
@@ -2967,6 +3066,7 @@ mod tests {
         let d = Dir::new("mv-col");
         let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
         state.run(0, Action::FileList(FileListCmd::MoveColumn(0, true)));
+        loaded(&mut state);
         assert_eq!(last_toast(&state).0, "Moved the column Comment");
         let tab = state.tab(0);
         assert!(tab.filelist_edited);
@@ -2975,6 +3075,7 @@ mod tests {
         let extra: Vec<_> = list.entries.iter().map(|e| e.extra.clone()).collect();
         assert_eq!(extra, [["ann", "one"], ["bob", "two"]]);
         state.run(0, Action::FileList(FileListCmd::MoveColumn(1, false)));
+        loaded(&mut state);
         let list = state.tab(0).filelist.as_ref().unwrap().list();
         assert_eq!(list.columns, ["Comment", "Owner"]);
         assert_eq!(list.entries[0].extra, ["one", "ann"]);
@@ -3030,6 +3131,7 @@ mod tests {
         let d = Dir::new("mv-col-save");
         let (mut state, path) = opened_text(&d, "owners.csv", OWNERS);
         state.run(0, Action::FileList(FileListCmd::MoveColumn(1, false)));
+        loaded(&mut state);
         saved(&mut state);
         let list = read_file(&path, &Limits::default()).unwrap();
         assert_eq!(list.columns, ["Owner", "Comment"]);
@@ -3052,6 +3154,7 @@ mod tests {
         }
         let cmd = FileListCmd::NewColumn(own(&state), " Notes ".into());
         state.run(0, Action::FileList(cmd));
+        loaded(&mut state);
         assert_eq!(last_toast(&state).0, "Added the column Notes");
         let tab = state.tab(0);
         assert!(tab.filelist_edited);
@@ -3118,6 +3221,7 @@ mod tests {
         let (mut state, path) = opened_text(&d, "notes.efu", text);
         let cmd = FileListCmd::NewColumn(own(&state), "Notes".into());
         state.run(0, Action::FileList(cmd));
+        loaded(&mut state);
         saved(&mut state);
         let list = read_file(&path, &Limits::default()).unwrap();
         assert_eq!(list.columns, ["Comment", "Notes"]);
@@ -3382,6 +3486,7 @@ mod tests {
         let value = "x".repeat(300 * 1024);
         let cmd = FileListCmd::SetValue(own(&state), 0, value);
         state.run(0, Action::FileList(cmd));
+        loaded(&mut state);
         assert!(state.tab(0).filelist_edited);
         saved(&mut state);
         let (toast, level) = last_toast(&state);
