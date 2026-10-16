@@ -410,6 +410,40 @@ pub fn number_pages_cancellable(
     }
 }
 
+/// `stamp_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (tests).
+pub fn stamp_pages_cancellable(
+    input: &Path,
+    pages: Option<&str>,
+    text: &str,
+    at: &str,
+    size: u32,
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => {
+            let size = size.to_string();
+            let mut args = vec![
+                crate::pdf::STAMP_ARG.as_ref(),
+                input.as_os_str(),
+                out.as_os_str(),
+                at.as_ref(),
+                size.as_ref(),
+                text.as_ref(),
+            ];
+            args.extend(pages.map(std::ffi::OsStr::new));
+            count_in_child(&program, &args, None, out, "the PDF stamper", cancel)
+        }
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => stamp_pages(input, pages, text, at, size, out),
+    }
+}
+
 /// `remove_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
 /// pdfium's lock stays free for previews; in this process otherwise (tests).
 pub fn remove_pages_cancellable(
@@ -1075,49 +1109,123 @@ pub fn number_pages(
     for &index in &listed {
         let mut page = doc.pages().get(index).map_err(|e| fail(index, e))?;
         let number = start + u32::from(index);
-        let mut text = PdfPageTextObject::new(&doc, number, font, PdfPoints::new(10.0))
+        let text = PdfPageTextObject::new(&doc, number, font, PdfPoints::new(10.0))
             .map_err(|e| fail(index, e))?;
-        let size = text.bounds().map_err(|e| fail(index, e))?;
-        let (w, h) = (size.width().value, size.height().value);
-        // pdfium's page bounding box is the CropBox clipped to the MediaBox: what a viewer shows.
-        let shown = page
-            .boundaries()
-            .bounding()
-            .map_err(|e| fail(index, e))?
-            .bounds;
-        let (left, bottom) = (shown.left().value, shown.bottom().value);
-        let (right, top) = (shown.right().value, shown.top().value);
-        let rotation = page.rotation().map_err(|e| fail(index, e))?;
-        let tall = match rotation {
-            PdfPageRenderRotation::Degrees90 | PdfPageRenderRotation::Degrees270 => right - left,
-            _ => top - bottom,
-        };
-        let m = 36f32.min((tall - h) / 2.0).max(0.0);
-        // /Rotate turns the page clockwise on screen, so the shown bottom is the unrotated
-        // bottom, right, top or left edge; the number is turned to read upright there.
-        let (x, y) = match rotation {
-            PdfPageRenderRotation::None => ((left + right - w) / 2.0, bottom + m),
-            PdfPageRenderRotation::Degrees90 => {
-                text.rotate_counter_clockwise_degrees(90.0)
-                    .map_err(|e| fail(index, e))?;
-                (right - m, (bottom + top - w) / 2.0)
-            }
-            PdfPageRenderRotation::Degrees180 => {
-                text.rotate_counter_clockwise_degrees(180.0)
-                    .map_err(|e| fail(index, e))?;
-                ((left + right + w) / 2.0, top - m)
-            }
-            PdfPageRenderRotation::Degrees270 => {
-                text.rotate_clockwise_degrees(90.0)
-                    .map_err(|e| fail(index, e))?;
-                (left + m, (bottom + top + w) / 2.0)
-            }
-        };
-        text.translate(PdfPoints::new(x), PdfPoints::new(y))
+        place(&mut page, text, Edge::Bottom).map_err(|e| fail(index, e))?;
+    }
+    save(&doc, out)?;
+    Ok(listed.len() as u32)
+}
+
+/// Where [`place`] puts text on the page as a viewer shows it.
+#[derive(Clone, Copy)]
+enum Edge {
+    Top,
+    Center,
+    Bottom,
+}
+
+/// Adds `text` to `page`, horizontally centred on the shown box (pdfium's bounding box:
+/// the CropBox clipped to the MediaBox) at `edge`, turned to read upright under /Rotate.
+fn place<'a>(
+    page: &mut PdfPage<'a>,
+    mut text: PdfPageTextObject<'a>,
+    edge: Edge,
+) -> Result<(), PdfiumError> {
+    let size = text.bounds()?;
+    let (w, h) = (size.width().value, size.height().value);
+    let shown = page.boundaries().bounding()?.bounds;
+    let (left, bottom) = (shown.left().value, shown.bottom().value);
+    let (right, top) = (shown.right().value, shown.top().value);
+    let rotation = page.rotation()?;
+    let tall = match rotation {
+        PdfPageRenderRotation::Degrees90 | PdfPageRenderRotation::Degrees270 => right - left,
+        _ => top - bottom,
+    };
+    let m = 36f32.min((tall - h) / 2.0).max(0.0);
+    // How far above the shown bottom edge the baseline sits, measured up the shown page.
+    let up = match edge {
+        Edge::Bottom => m,
+        Edge::Top => tall - m - h,
+        Edge::Center => (tall - h) / 2.0,
+    };
+    // /Rotate turns the page clockwise on screen, so the shown bottom is the unrotated
+    // bottom, right, top or left edge; the text is turned to read upright there.
+    let (x, y) = match rotation {
+        PdfPageRenderRotation::None => ((left + right - w) / 2.0, bottom + up),
+        PdfPageRenderRotation::Degrees90 => {
+            text.rotate_counter_clockwise_degrees(90.0)?;
+            (right - up, (bottom + top - w) / 2.0)
+        }
+        PdfPageRenderRotation::Degrees180 => {
+            text.rotate_counter_clockwise_degrees(180.0)?;
+            ((left + right + w) / 2.0, top - up)
+        }
+        PdfPageRenderRotation::Degrees270 => {
+            text.rotate_clockwise_degrees(90.0)?;
+            (left + up, (bottom + top + w) / 2.0)
+        }
+    };
+    text.translate(PdfPoints::new(x), PdfPoints::new(y))?;
+    page.objects_mut().add_text_object(text)?;
+    Ok(())
+}
+
+/// The trimmed `text` when the built-in font can draw it: 1 to 200 characters, each
+/// printable in WinAnsi (Latin-1 and the cp1252 extras such as the euro and smart quotes).
+fn stamp_text(text: &str) -> Result<&str, String> {
+    const CP1252: &str = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("--text is empty".into());
+    }
+    if text.chars().count() > 200 {
+        return Err("--text is longer than 200 characters".into());
+    }
+    match text
+        .chars()
+        .find(|&c| !matches!(c, ' '..='~' | '\u{a0}'..='\u{ff}') && !CP1252.contains(c))
+    {
+        Some(c) => Err(format!("--text: the built-in font cannot draw {c:?}")),
+        None => Ok(text),
+    }
+}
+
+/// Writes `input` to the new file `out` with `text` in `size`-point Helvetica on the pages
+/// of `pages` (`"1-3,5,7-"`, 1-based; `None`: every page), centred across the page at `at`
+/// (`top`, `center` or `bottom`) as a viewer shows it. The number of pages stamped.
+pub fn stamp_pages(
+    input: &Path,
+    pages: Option<&str>,
+    text: &str,
+    at: &str,
+    size: u32,
+    out: &Path,
+) -> Result<u32, String> {
+    let text = stamp_text(text)?;
+    let edge = match at {
+        "top" => Edge::Top,
+        "center" => Edge::Center,
+        "bottom" => Edge::Bottom,
+        _ => return Err(format!("--at {at}: use top, center or bottom")),
+    };
+    if !(4..=200).contains(&size) {
+        return Err(format!("--size {size}: use 4 to 200 points"));
+    }
+    free(out)?;
+    let pdfium = pdfium()?;
+    let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut doc, count) = open_for_edit(pdfium, input)?;
+    let listed = listed_pages(pages, count)?;
+    let font = doc.fonts_mut().helvetica();
+    let fail = |index: PdfPageIndex, error: PdfiumError| {
+        format!("{}: page {}: {error}", input.display(), index + 1)
+    };
+    for &index in &listed {
+        let mut page = doc.pages().get(index).map_err(|e| fail(index, e))?;
+        let object = PdfPageTextObject::new(&doc, text, font, PdfPoints::new(size as f32))
             .map_err(|e| fail(index, e))?;
-        page.objects_mut()
-            .add_text_object(text)
-            .map_err(|e| fail(index, e))?;
+        place(&mut page, object, edge).map_err(|e| fail(index, e))?;
     }
     save(&doc, out)?;
     Ok(listed.len() as u32)

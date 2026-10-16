@@ -27,6 +27,8 @@ pub(crate) const IMAGES_ARG: &str = "--pdf-images-child";
 pub(crate) const ROTATE_ARG: &str = "--pdf-rotate-child";
 /// The page-number child's argument: `--pdf-number-child <input> <out> <start> [pages]`.
 pub(crate) const NUMBER_ARG: &str = "--pdf-number-child";
+/// The stamp child's argument: `--pdf-stamp-child <input> <out> <at> <size> <text> [pages]`.
+pub(crate) const STAMP_ARG: &str = "--pdf-stamp-child";
 /// The remove-pages child's argument: `--pdf-remove-pages-child <input> <out> <pages>`.
 pub(crate) const REMOVE_ARG: &str = "--pdf-remove-pages-child";
 /// The extract-pages child's argument: `--pdf-extract-child <input> <out> <pages>`.
@@ -169,7 +171,8 @@ pub fn isolate_pdf_text(program: PathBuf) {
 /// (inputs on stdin too) it makes a PDF from images for `images_to_pdf_cancellable`, as `--pdf-split-child <input> <out_dir>
 /// [ranges]` it splits for `split_pdf_cancellable`, as `--pdf-images-child <input> <out_dir>
 /// <dpi> [ranges]` it renders pages for `pdf_to_images_cancellable`, as `--pdf-rotate-child <input> <out>
-/// <degrees> [pages]` it rotates for `rotate_pdf_cancellable`, as `--pdf-remove-pages-child
+/// <degrees> [pages]` it rotates for `rotate_pdf_cancellable`, as `--pdf-stamp-child <input>
+/// <out> <at> <size> <text> [pages]` it stamps for `stamp_pages_cancellable`, as `--pdf-remove-pages-child
 /// <input> <out> <pages>` it removes pages for `remove_pages_cancellable`, as
 /// `--pdf-extract-child <input> <out> <pages>` it extracts pages for
 /// `extract_pages_cancellable`, as `--pdf-text-file-child <input> <out> [pages]` it writes
@@ -201,6 +204,9 @@ pub fn pdf_text_child() {
     }
     if first.as_deref() == Some(NUMBER_ARG.as_ref()) {
         pages_child(PagesOp::Number, args.collect());
+    }
+    if first.as_deref() == Some(STAMP_ARG.as_ref()) {
+        pages_child(PagesOp::Stamp, args.collect());
     }
     if first.as_deref() == Some(REMOVE_ARG.as_ref()) {
         pages_child(PagesOp::Remove, args.collect());
@@ -374,6 +380,7 @@ fn split_child(dpi: Option<u32>, args: Vec<std::ffi::OsString>) -> ! {
 enum PagesOp {
     Rotate,
     Number,
+    Stamp,
     Remove,
     Extract,
     Insert,
@@ -381,11 +388,12 @@ enum PagesOp {
 }
 
 /// The rotate child (`Rotate`: `<input> <out> <degrees> [pages]`), the page-number child
-/// (`Number`: `<input> <out> <start> [pages]`), or the remove- or
+/// (`Number`: `<input> <out> <start> [pages]`), the stamp child (`Stamp`: `<input> <out> <at>
+/// <size> <text> [pages]`), or the remove- or
 /// extract-pages child (`<input> <out> <pages>`), or the text-file child (`Text`: `<input>
 /// <out> [pages]`), or the insert-pages child (`Insert`: `<base> <out> <from> <at> [pages]`).
-/// Exit codes: 0 done (the count `rotate_pdf`, `number_pages`, `remove_pages`, `extract_pages`,
-/// `insert_pages` or `pdf_to_text` returns, on stdout), 2 failed (the reason), 6 the parent
+/// Exit codes: 0 done (the count `rotate_pdf`, `number_pages`, `stamp_pages`, `remove_pages`,
+/// `extract_pages`, `insert_pages` or `pdf_to_text` returns, on stdout), 2 failed (the reason), 6 the parent
 /// is gone, 64 bad arguments.
 fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
     use std::io::Write;
@@ -397,14 +405,23 @@ fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
         _ => (None, rest),
     };
     let rest: Vec<Option<&str>> = rest.iter().map(|a| a.to_str()).collect();
+    // `Stamp`'s `<at> <text>`, its `<size>` going in `degrees`.
+    let (stamp, rest) = match (op, &rest[..]) {
+        (PagesOp::Stamp, [Some(at), size, Some(text), pages @ ..]) => {
+            (Some((*at, *text)), [&[*size][..], pages].concat())
+        }
+        (PagesOp::Stamp, _) => std::process::exit(64),
+        _ => (None, rest.clone()),
+    };
     // `degrees` is the insert position for `Insert` and the first number for `Number`.
     let job = match (op, &rest[..]) {
-        (PagesOp::Rotate | PagesOp::Number | PagesOp::Insert, [Some(degrees)]) => {
+        (PagesOp::Rotate | PagesOp::Number | PagesOp::Stamp | PagesOp::Insert, [Some(degrees)]) => {
             degrees.parse().ok().map(|d| (d, None))
         }
-        (PagesOp::Rotate | PagesOp::Number | PagesOp::Insert, [Some(degrees), Some(pages)]) => {
-            degrees.parse().ok().map(|d| (d, Some(*pages)))
-        }
+        (
+            PagesOp::Rotate | PagesOp::Number | PagesOp::Stamp | PagesOp::Insert,
+            [Some(degrees), Some(pages)],
+        ) => degrees.parse().ok().map(|d| (d, Some(*pages))),
         (PagesOp::Text, []) => Some((0, None)),
         (PagesOp::Remove | PagesOp::Extract | PagesOp::Text, [Some(pages)]) => {
             Some((0, Some(*pages)))
@@ -427,6 +444,12 @@ fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
     let done = match op {
         PagesOp::Rotate => crate::pdf_edit::rotate_pdf(input, pages, degrees, out),
         PagesOp::Number => crate::pdf_edit::number_pages(input, pages, degrees, out),
+        PagesOp::Stamp => {
+            let Some((at, text)) = stamp else {
+                std::process::exit(64);
+            };
+            crate::pdf_edit::stamp_pages(input, pages, text, at, degrees, out)
+        }
         PagesOp::Remove => crate::pdf_edit::remove_pages(input, pages.unwrap_or_default(), out),
         PagesOp::Extract => crate::pdf_edit::extract_pages(input, pages.unwrap_or_default(), out),
         PagesOp::Insert => {

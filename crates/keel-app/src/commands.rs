@@ -1464,6 +1464,23 @@ fn pdf(cmd: PdfCmd) -> i32 {
             keel_preview::number_pages_cancellable(&input, pages.as_deref(), start, &output, &never)
                 .map(|n| vec![format!("{} ({n} pages numbered)", output.display())])
         }
+        PdfCmd::Stamp {
+            input,
+            text,
+            pages,
+            at,
+            size,
+            output,
+        } => keel_preview::stamp_pages_cancellable(
+            &input,
+            pages.as_deref(),
+            &text,
+            &at,
+            size,
+            &output,
+            &never,
+        )
+        .map(|n| vec![format!("{} ({n} pages stamped)", output.display())]),
         PdfCmd::RemovePages {
             input,
             pages,
