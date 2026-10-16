@@ -727,7 +727,7 @@ impl LibraryQuery {
         })
     }
 
-    fn wants(&self, src: &Source) -> bool {
+    pub(crate) fn wants(&self, src: &Source) -> bool {
         self.within_rel(src).is_some()
             && (self.sources.is_empty()
                 || self
@@ -1344,6 +1344,9 @@ pub struct LibrarySearcher(pub Arc<Library>);
 
 impl keel_search::Searcher for LibrarySearcher {
     fn query(&self, q: &keel_search::Query) -> Result<Vec<keel_search::Hit>> {
+        if !q.regex && crate::search_query::library_needs_query(&q.text) {
+            return self.0.search_everything(q);
+        }
         let mut lq = LibraryQuery::parse(&q.text, self.0.utc_offset())?;
         if q.folders_only {
             lq.kind = Some(KindFilter::Folder);

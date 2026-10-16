@@ -15,9 +15,12 @@ everything Everything supports keeps working there.
 > `dm:`, `ext:`, ...), `|`, `!` or `< >` is evaluated by `keel-query` against the index's names,
 > paths, sizes, modified and created dates and attributes, while plain words, wildcards, `folder:`,
 > `in:` and `regex:` keep the faster matcher. There a typed `in:` replaces the pane's folder and is
-> resolved like one (links followed, case ignored), and results are listed by path. The library search and the other backends (the NTFS index,
-> folder indexes, Spotlight, locate, ETP) do not use it yet; they move over in a following
-> change. Until then the library keeps the syntax described in [Library](library.md).
+> resolved like one (links followed, case ignored), and results are listed by path. The library
+> search evaluates the full language too when a query uses an operator (`|`, `!`, `< >`) or a
+> function its own syntax does not have (`dupe:`, `startwith:`, `dc:`, ...), over each source's
+> names, paths, sizes and dates; `in:` and `source:` still name a library source. Other library
+> queries keep the syntax described in [Library](library.md). The other backends (the NTFS index,
+> folder indexes, Spotlight, locate, ETP) do not use it yet; they move over in a following change.
 
 ## Terms and operators
 

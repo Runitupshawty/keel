@@ -51,6 +51,7 @@ mod plan;
 pub mod portable;
 mod protect;
 mod search;
+mod search_query;
 mod sidecar_job;
 mod sidecars;
 mod styles;

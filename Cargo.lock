@@ -4857,6 +4857,7 @@ dependencies = [
  "ignore",
  "image",
  "kamadak-exif",
+ "keel-query",
  "keel-search",
  "keel-vfs",
  "libc",
