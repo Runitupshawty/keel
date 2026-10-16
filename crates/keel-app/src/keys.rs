@@ -242,6 +242,8 @@ pub enum Action {
     ConvertImages {
         src: Vec<PathBuf>,
         format: crate::image_convert::Format,
+        turn: crate::image_convert::Turn,
+        flip: crate::image_convert::Flip,
         max: Option<u32>,
     },
     ConvertVideo,
