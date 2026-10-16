@@ -542,10 +542,12 @@ impl Jobs {
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn convert_images(
         &mut self,
         src: Vec<PathBuf>,
         format: crate::image_convert::Format,
+        quality: crate::image_convert::JpegQuality,
         turn: crate::image_convert::Turn,
         flip: crate::image_convert::Flip,
         max: Option<u32>,
@@ -555,7 +557,7 @@ impl Jobs {
             format!("Converting {}", items(src.len())),
             tx,
             move |report, cancel| {
-                crate::image_convert::run(&src, format, turn, flip, max, report, cancel)
+                crate::image_convert::run(&src, format, quality, turn, flip, max, report, cancel)
             },
         );
         self.mark_stop_on_exit(id)
