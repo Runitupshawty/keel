@@ -37,7 +37,7 @@ fn taken(path: &Path) -> Result<(), String> {
 
 /// `taken`, and also refused when `out`'s hidden partial is left from an earlier run, so a
 /// multi-file job fails before writing its first file rather than halfway.
-fn free(out: &Path) -> Result<(), String> {
+pub(crate) fn free(out: &Path) -> Result<(), String> {
     taken(out)?;
     let partial = partial_of(out)?;
     match partial.symlink_metadata() {
@@ -71,12 +71,20 @@ fn check_total(total: u32, add: u32) -> Result<u32, String> {
     }
 }
 
-/// The `.keel-partial-<name>` file `save` writes before renaming it to `out`.
-fn partial_of(out: &Path) -> Result<PathBuf, String> {
+/// The `.keel-partial-<name>` file `save` writes before renaming it to `out`, the name cut on
+/// a char boundary to at most 241 bytes so the whole partial name fits 255 bytes.
+pub(crate) fn partial_of(out: &Path) -> Result<PathBuf, String> {
     let name = out
         .file_name()
-        .ok_or_else(|| format!("{}: not a file name", out.display()))?;
-    Ok(out.with_file_name(format!(".keel-partial-{}", name.to_string_lossy())))
+        .ok_or_else(|| format!("{}: not a file name", out.display()))?
+        .to_string_lossy();
+    // shortcut: two outputs sharing their first 241 bytes in one folder share a partial, so
+    // create_new refuses the second while the first is written; hash the tail if that matters.
+    let mut end = name.len().min(255 - 14);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(out.with_file_name(format!(".keel-partial-{}", &name[..end])))
 }
 
 /// `stem` cut on a char boundary to at most 217 bytes, so `.keel-partial-` (14) + it + the
