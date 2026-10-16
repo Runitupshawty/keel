@@ -127,6 +127,11 @@ newer DST files are replaced too, and each `delete` step moves the DST entry to 
   file that fails leaves no temporary file behind, but Ctrl-C (which kills the run) can
   leave a `.keel-sync-partial` file; the next run into that folder removes it. A very
   long name is shortened in the temporary name to keep it within 255 bytes.
+  A preview never lists keel's own `.<name>.keel-sync-partial` files, on either side:
+  they are never copied, and mirror mode never deletes them.
+- On macOS and Linux an update keeps the mode of the DST file it replaces, and a new
+  file gets the source's mode without group and other write (a source with mode 0777,
+  as exFAT, FAT and SMB report every file, becomes 0644).
 - Just before each file is written it is checked again: the source must still be a
   regular file (links are never followed); for a new file the DST name must still be
   free (a file that appeared since the preview is not overwritten, and is reported as a

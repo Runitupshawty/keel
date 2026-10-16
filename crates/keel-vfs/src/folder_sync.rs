@@ -399,7 +399,11 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Matches an `--exclude` pattern, or is one of keel's own partial files: no step at all.
     fn excluded(&self, name: &OsStr) -> bool {
+        if is_partial_name(name) {
+            return true;
+        }
         if self.exclude.is_empty() {
             return false;
         }
@@ -845,9 +849,28 @@ fn put_file(src: &Path, dst: &Path, was: Option<(u64, SystemTime)>) -> anyhow::R
         (Some(d), Some(n)) => (d, n),
         _ => return Err(anyhow!("no file name")),
     };
+    // fs::copy gives the source's mode, and exFAT, FAT and SMB report 0777 for every file:
+    // an update keeps the replaced file's mode; a new file loses group and other write.
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        if update {
+            fs::symlink_metadata(dst)?.permissions().mode() & 0o7777
+        } else {
+            match sm.permissions().mode() & 0o777 {
+                0o777 => 0o644,
+                m => m & !0o022,
+            }
+        }
+    };
     let tmp = partial(dir, name)?;
     let written = (|| -> anyhow::Result<u64> {
         let n = fs::copy(src, &tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
         // The copy has the source's mode (maybe read-only), so set the time without write
         // access: futimens needs ownership; Windows needs FILE_WRITE_ATTRIBUTES.
         #[cfg(not(windows))]
@@ -870,12 +893,21 @@ fn put_file(src: &Path, dst: &Path, was: Option<(u64, SystemTime)>) -> anyhow::R
     written
 }
 
+const PARTIAL: &str = ".keel-sync-partial";
+
+/// A name [`partial`] makes: `.`, a (maybe shortened) name, [`PARTIAL`], then any digits.
+fn is_partial_name(name: &OsStr) -> bool {
+    let b = name.as_encoded_bytes();
+    let end = b.len() - b.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    b.starts_with(b".") && end > PARTIAL.len() && b[..end].ends_with(PARTIAL.as_bytes())
+}
+
 /// Creates an empty `.<name>.keel-sync-partial` in `dir` (a counter added when it is taken),
 /// `name` shortened so the whole name fits in 255 bytes. Partial files a killed run left for
 /// the same name are removed first.
 fn partial(dir: &Path, name: &OsStr) -> anyhow::Result<PathBuf> {
     // 255 less the dot, the suffix and up to 4 counter digits.
-    const MAX: usize = 255 - 1 - ".keel-sync-partial".len() - 4;
+    const MAX: usize = 255 - 1 - PARTIAL.len() - 4;
     let mut stem = name.to_os_string();
     if stem.len() > MAX {
         let s = name.to_string_lossy();
@@ -888,7 +920,7 @@ fn partial(dir: &Path, name: &OsStr) -> anyhow::Result<PathBuf> {
     let at = |n: u32| {
         let mut t = OsString::from(".");
         t.push(&stem);
-        t.push(".keel-sync-partial");
+        t.push(PARTIAL);
         if n > 0 {
             t.push(n.to_string());
         }
@@ -1432,6 +1464,103 @@ mod tests {
         let got = apply(&s, &d, &run(&s, &d, Mode::Copy), &AtomicBool::new(false)).unwrap();
         assert_eq!(got.copied, 1, "{got:?}");
         assert_eq!(names(&d), vec![".a.txt.keel-sync-partial2", "a.txt"]);
+    }
+
+    #[test]
+    fn is_partial_name_matches_only_keel_temp_names() {
+        let long = format!(".{}{PARTIAL}12", "x".repeat(232));
+        for n in [
+            ".a.txt.keel-sync-partial",
+            ".a.txt.keel-sync-partial3",
+            &long,
+        ] {
+            assert!(is_partial_name(OsStr::new(n)), "{n}");
+        }
+        for n in [
+            "x.keel-sync-partial.txt",
+            "keel-sync-partial",
+            "a.keel-sync-partial",
+            ".keel-sync-partial",
+            ".a.keel-sync-partial-1",
+            "a.txt",
+        ] {
+            assert!(!is_partial_name(OsStr::new(n)), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_two_way_preview_ignores_partial_files() {
+        let (_t, s, d) = pair();
+        put(&s, "x.txt", "x", 100);
+        put(&d, ".a.txt.keel-sync-partial", "half", 100);
+        put(&s, ".b.txt.keel-sync-partial3", "half", 100);
+        let plan = run(&s, &d, Mode::TwoWay);
+        assert_eq!(plan.steps.len(), 1, "{plan:?}");
+        assert!(!plan
+            .steps
+            .iter()
+            .any(|s| s.rel().to_string_lossy().contains("keel-sync-partial")));
+    }
+
+    #[test]
+    fn a_mirror_never_deletes_partial_files() {
+        let (_t, s, d) = pair();
+        put(&d, ".a.txt.keel-sync-partial", "half", 100);
+        put(&d, "sub/.b.txt.keel-sync-partial1", "half", 100);
+        put(&s, "sub/b.txt", "b", 100);
+        let plan = run(&s, &d, Mode::Mirror);
+        assert!(
+            !plan.steps.iter().any(|s| matches!(s, Step::Delete { .. })),
+            "{plan:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn chmod(p: &Path, m: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_copied_back_is_not_world_writable() {
+        let (_t, s, d) = pair();
+        put(&d, "b.txt", "b", 100);
+        chmod(&d.join("b.txt"), 0o777);
+        let got = two_way_run(&s, &d);
+        assert_eq!((got.copied, got.failed.clone()), (1, vec![]), "{got:?}");
+        assert_eq!(mode_of(&s.join("b.txt")), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_keeps_the_replaced_files_mode() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "old", 1000);
+        put(&d, "a.txt", "dst newer", 100);
+        chmod(&s.join("a.txt"), 0o600);
+        chmod(&d.join("a.txt"), 0o777);
+        let got = two_way_run(&s, &d);
+        assert_eq!((got.updated, got.failed.clone()), (1, vec![]), "{got:?}");
+        assert_eq!(fs::read_to_string(s.join("a.txt")).unwrap(), "dst newer");
+        assert_eq!(mode_of(&s.join("a.txt")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_drops_group_and_other_write() {
+        let (_t, s, d) = pair();
+        put(&s, "a.sh", "a", 100);
+        chmod(&s.join("a.sh"), 0o775);
+        let got = apply(&s, &d, &run(&s, &d, Mode::Copy), &AtomicBool::new(false)).unwrap();
+        assert_eq!((got.copied, got.failed.clone()), (1, vec![]), "{got:?}");
+        assert_eq!(mode_of(&d.join("a.sh")), 0o755);
     }
 
     /// A remove that records each path and moves it into `bin` (a stand-in for the Trash).
