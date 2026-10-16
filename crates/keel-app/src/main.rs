@@ -100,6 +100,7 @@ mod treemap; // Task 83: treemap, sunburst and flame graph
 mod undo; // Ctrl+Z for file operations
 mod update;
 mod video_convert; // ffmpeg video and audio conversion
+mod video_join; // join clips with ffmpeg's concat demuxer, no re-encoding
 mod video_player;
 mod view_columns;
 mod view_details;

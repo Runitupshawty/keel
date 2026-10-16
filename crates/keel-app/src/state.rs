@@ -2885,6 +2885,22 @@ impl AppState {
                 self.jobs
                     .convert_media(src, format, max_height, trim, edit, self.tx.clone());
             }
+            Action::JoinMedia => {
+                let paths = self.target_paths(p);
+                if paths.len() < 2
+                    || self
+                        .tab(p)
+                        .targets()
+                        .iter()
+                        .any(|e| e.kind == keel_vfs::Kind::Dir)
+                    || !paths.iter().all(crate::video_convert::supported)
+                {
+                    return self.toasts.error(tr("state.select_media_to_join"));
+                }
+                self.undo.refuse("media join");
+                let src = paths.iter().filter_map(VPath::to_local_path).collect();
+                self.jobs.join_media(src, self.tx.clone());
+            }
             Action::MergePdfs => {
                 let paths = self.target_paths(p);
                 if paths.len() < 2 || !paths.iter().all(crate::pdf_merge::is_pdf) {

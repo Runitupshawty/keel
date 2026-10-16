@@ -610,6 +610,30 @@ impl Jobs {
         )
     }
 
+    /// Join clips into one file: a toast names the new file and its folder is refreshed.
+    pub fn join_media(&mut self, src: Vec<PathBuf>, tx: Sender<Msg>) -> u64 {
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let n = src.len().to_string();
+        let note = tr("jobs.note.joined_media").replace("{n}", &n);
+        let id = self.spawn(
+            fill(
+                tr("jobs.title.join_media"),
+                &[("{items}", &n_items(src.len()))],
+            ),
+            tx,
+            move |report, cancel| {
+                let file = crate::video_join::run(&src, report, cancel)?;
+                send(&ntx, &ctx, Msg::Note(note.replace("{file}", &file)));
+                if let Some(dir) = src[0].parent() {
+                    let dir = VPath::local(dir);
+                    send(&ntx, &ctx, Msg::Changed { dir });
+                }
+                Ok(())
+            },
+        );
+        self.mark_stop_on_exit(id)
+    }
+
     /// Merge PDFs: a toast names the new file and its folder is refreshed.
     pub fn merge_pdfs(&mut self, src: Vec<PathBuf>, name: String, tx: Sender<Msg>) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
