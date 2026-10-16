@@ -2850,10 +2850,11 @@ impl AppState {
                 src,
                 format,
                 max_height,
+                trim,
             } => {
                 self.undo.refuse("media conversion");
                 self.jobs
-                    .convert_media(src, format, max_height, self.tx.clone());
+                    .convert_media(src, format, max_height, trim, self.tx.clone());
             }
             Action::MergePdfs => {
                 let paths = self.target_paths(p);

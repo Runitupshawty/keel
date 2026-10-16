@@ -56,19 +56,100 @@ pub fn supported(path: &VPath) -> bool {
     })
 }
 
+/// The part of each file to keep, in milliseconds; `None` keeps the start or the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trim {
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+}
+
+impl Trim {
+    /// The dialog's two fields; the end must come after the start.
+    pub fn parse(start: &str, end: &str) -> Result<Self, String> {
+        let trim = Self {
+            start_ms: parse_time(start)?,
+            end_ms: parse_time(end)?,
+        };
+        if trim.valid() {
+            Ok(trim)
+        } else {
+            Err("The end must be after the start".into())
+        }
+    }
+
+    fn valid(self) -> bool {
+        self.end_ms.is_none_or(|e| e > self.start_ms.unwrap_or(0))
+    }
+}
+
+/// Milliseconds from `SS`, `MM:SS` or `HH:MM:SS`, the seconds with up to three decimals;
+/// blank is `None`.
+pub fn parse_time(text: &str) -> Result<Option<u64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let bad = || format!("\"{text}\" is not a time; use seconds, M:SS or H:MM:SS");
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let fields: Vec<&str> = text.split(':').collect();
+    let (last, rest) = fields.split_last().ok_or_else(bad)?;
+    if rest.len() > 2 {
+        return Err(bad());
+    }
+    let (whole, frac) = match last.split_once('.') {
+        Some((w, f)) if digits(f) && f.len() <= 3 => (w, f),
+        Some(_) => return Err(bad()),
+        None => (*last, ""),
+    };
+    let mut secs: u64 = 0;
+    for (i, field) in rest.iter().copied().chain([whole]).enumerate() {
+        let n: u64 = field
+            .parse()
+            .ok()
+            .filter(|_| digits(field))
+            .ok_or_else(bad)?;
+        if i > 0 && n >= 60 {
+            return Err(bad());
+        }
+        secs = secs
+            .checked_mul(60)
+            .and_then(|s| s.checked_add(n))
+            .ok_or_else(bad)?;
+    }
+    let ms: u64 = format!("{frac:0<3}").parse().unwrap_or(0);
+    secs.checked_mul(1000)
+        .and_then(|s| s.checked_add(ms))
+        .map(Some)
+        .ok_or_else(bad)
+}
+
+/// `ms` as ffmpeg seconds, `12.345`, the same in every locale.
+fn secs(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
 /// The ffmpeg command line; `-y` writes over `output`, which `reserve_output` created empty.
 /// `max_height` caps an MP4's height (keeping its shape); audio formats ignore it.
+/// The trim's start seeks the input (`-ss` before `-i`), its end limits the output's length.
 pub fn args(
     ffmpeg_has_x264: bool,
     format: Format,
     max_height: Option<u32>,
+    trim: Trim,
     input: &Path,
     output: &Path,
 ) -> Vec<OsString> {
-    let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]
+    let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error", "-y"]
         .map(OsString::from)
         .into();
-    a.push(input.into());
+    if let Some(start) = trim.start_ms {
+        a.extend(["-ss".into(), secs(start).into()]);
+    }
+    a.extend(["-i".into(), input.into()]);
+    if let Some(end) = trim.end_ms {
+        let length = end.saturating_sub(trim.start_ms.unwrap_or(0));
+        a.extend(["-t".into(), secs(length).into()]);
+    }
     if format == Format::Mp4 {
         // Even sizes for yuv420p; -2 keeps the aspect with an even width, min() never upscales.
         a.push("-vf".into());
@@ -188,6 +269,9 @@ pub struct ConvertDialog {
     src: Vec<PathBuf>,
     format: Format,
     max_height: Option<u32>,
+    /// The trim fields as typed, applied to every file.
+    start: String,
+    end: String,
     /// From the encoder cache when the dialog opens; true when ffmpeg is missing or not yet
     /// probed (run() reports a missing encoder).
     mp3: bool,
@@ -199,6 +283,8 @@ impl ConvertDialog {
             src,
             format: Format::Mp4,
             max_height: None,
+            start: String::new(),
+            end: String::new(),
             mp3: mp3_known_or_unknown(),
         }
     }
@@ -243,16 +329,40 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             .response
             .on_hover_text("Smaller sizes make smaller files. Videos are never made larger.");
     }
+    let hover = "Leave blank to keep the whole file. Times as seconds, M:SS or H:MM:SS.";
+    egui::Grid::new("convert_media_trim")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (label, text, hint) in [
+                ("Start", &mut d.start, "0:00"),
+                ("End", &mut d.end, "end of file"),
+            ] {
+                let label = ui.label(label);
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text(hint)
+                        .desired_width(100.0),
+                )
+                .labelled_by(label.id)
+                .on_hover_text(hover);
+                ui.end_row();
+            }
+        });
+    let trim = Trim::parse(&d.start, &d.end);
+    if let Err(e) = &trim {
+        ui.colored_label(ui.visuals().error_fg_color, e);
+    }
     ui.weak("Uses ffmpeg. Existing files are kept. Audio formats keep only the first audio track.");
     let mut out = None;
     ui.horizontal(|ui| {
-        let go = ui.button("Convert");
+        let go = ui.add_enabled(trim.is_ok(), egui::Button::new("Convert"));
         crate::a11y::first_focus(&go);
-        if go.clicked() {
+        if let (true, Ok(trim)) = (go.clicked(), trim) {
             out = Some(Action::ConvertMedia {
                 src: d.src.clone(),
                 format: d.format,
                 max_height: d.max_height,
+                trim,
             });
         }
         *cancel |= ui.button("Cancel").clicked();
@@ -264,11 +374,13 @@ pub fn run(
     src: &[PathBuf],
     format: Format,
     max_height: Option<u32>,
+    trim: Trim,
     report: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<()> {
     let cancelled = || cancel.load(Ordering::Relaxed);
     anyhow::ensure!(!cancelled(), "operation cancelled");
+    anyhow::ensure!(trim.valid(), "The end must be after the start");
     let ffmpeg = keel_core::find_tool("ffmpeg")
         .ok_or_else(|| anyhow::anyhow!("ffmpeg was not found; install it to convert media"))?;
     anyhow::ensure!(
@@ -298,14 +410,22 @@ pub fn run(
             .with_context(|| format!("Could not create the output for {}", path.display()))?;
         progress.current = format!("Converting {name}");
         report(progress.clone());
-        let total = duration(path);
+        let probed = duration(path);
+        let start = trim.start_ms.unwrap_or(0) as f64 / 1000.0;
+        // The trimmed length, which ffmpeg's out_time counts up to.
+        let total = probed.map(|d| {
+            let end = trim.end_ms.map_or(d, |e| d.min(e as f64 / 1000.0));
+            (end - start).max(0.001)
+        });
         // Cancel pressed while ffprobe ran: skip ffmpeg, clean up like any other failure.
         let result = if cancelled() {
             Err(anyhow::anyhow!("operation cancelled"))
+        } else if probed.is_some_and(|d| start >= d) {
+            Err(anyhow::anyhow!("the trim starts after the end of the file"))
         } else {
             convert(
                 &ffmpeg,
-                &args(x264, format, max_height, path, &output),
+                &args(x264, format, max_height, trim, path, &output),
                 cancel,
                 |us| {
                     if let Some(total) = total {
@@ -502,9 +622,16 @@ mod tests {
     #[test]
     fn arguments_never_overwrite_and_pick_codecs() {
         let (i, o) = (Path::new("in.mkv"), Path::new("out.mp4"));
-        let x264 = strings(args(true, Format::Mp4, None, i, o));
-        let mpeg4 = strings(args(false, Format::Mp4, None, i, o));
-        let m4a = strings(args(true, Format::M4a, None, i, Path::new("out.m4a")));
+        let x264 = strings(args(true, Format::Mp4, None, Trim::default(), i, o));
+        let mpeg4 = strings(args(false, Format::Mp4, None, Trim::default(), i, o));
+        let m4a = strings(args(
+            true,
+            Format::M4a,
+            None,
+            Trim::default(),
+            i,
+            Path::new("out.m4a"),
+        ));
         for a in [&x264, &mpeg4, &m4a] {
             assert_eq!(
                 a[..7],
@@ -532,8 +659,22 @@ mod tests {
         assert!(mpeg4.windows(2).any(|w| w == even));
         assert!(!m4a.contains(&"-vf".into()));
         assert_eq!(m4a.last().unwrap(), "out.m4a");
-        let mp3 = strings(args(true, Format::Mp3, None, i, Path::new("out.mp3")));
-        let flac = strings(args(true, Format::Flac, None, i, Path::new("out.flac")));
+        let mp3 = strings(args(
+            true,
+            Format::Mp3,
+            None,
+            Trim::default(),
+            i,
+            Path::new("out.mp3"),
+        ));
+        let flac = strings(args(
+            true,
+            Format::Flac,
+            None,
+            Trim::default(),
+            i,
+            Path::new("out.flac"),
+        ));
         assert!(mp3.windows(2).any(|w| w == ["-c:a", "libmp3lame"]));
         assert!(flac.windows(2).any(|w| w == ["-c:a", "flac"]));
         for a in [&mp3, &flac] {
@@ -553,18 +694,134 @@ mod tests {
         };
         let capped = "scale=-2:'min(720,trunc(ih/2)*2)'";
         assert_eq!(
-            vf(args(true, Format::Mp4, Some(720), i, o)).unwrap(),
+            vf(args(true, Format::Mp4, Some(720), Trim::default(), i, o)).unwrap(),
             capped
         );
         assert_eq!(
-            vf(args(false, Format::Mp4, Some(480), i, o)).unwrap(),
+            vf(args(false, Format::Mp4, Some(480), Trim::default(), i, o)).unwrap(),
             "scale=-2:'min(480,trunc(ih/2)*2)'"
         );
         assert_eq!(
-            vf(args(true, Format::Mp4, None, i, o)).unwrap(),
+            vf(args(true, Format::Mp4, None, Trim::default(), i, o)).unwrap(),
             "scale=trunc(iw/2)*2:trunc(ih/2)*2"
         );
-        assert_eq!(vf(args(true, Format::Mp3, Some(720), i, o)), None);
+        assert_eq!(
+            vf(args(true, Format::Mp3, Some(720), Trim::default(), i, o)),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_time_reads_seconds_minutes_and_hours() {
+        assert_eq!(parse_time("90"), Ok(Some(90_000)));
+        assert_eq!(parse_time(" 1:30 "), Ok(Some(90_000)));
+        assert_eq!(parse_time("1:02:03.5"), Ok(Some(3_723_500)));
+        assert_eq!(parse_time("0.125"), Ok(Some(125)));
+        assert_eq!(parse_time(""), Ok(None));
+        assert_eq!(parse_time("  "), Ok(None));
+        for bad in [
+            "1:75", "abc", "-3", "1:2:3:4", "1.2345", "1:", ":5", "5.", "1.5:00",
+        ] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Trim::parse("1:00", ""),
+            Ok(Trim {
+                start_ms: Some(60_000),
+                end_ms: None
+            })
+        );
+        assert!(Trim::parse("10", "5").is_err());
+        assert!(Trim::parse("10", "10").is_err());
+        assert!(Trim::parse("", "0").is_err());
+        assert!(Trim::parse("x", "").is_err());
+    }
+
+    #[test]
+    fn trim_puts_seek_before_input_and_length_after() {
+        let (i, o) = (Path::new("in.mkv"), Path::new("out.mp4"));
+        let plain = strings(args(true, Format::Mp4, None, Trim::default(), i, o));
+        assert!(!plain.contains(&"-ss".into()) && !plain.contains(&"-t".into()));
+        let both = Trim {
+            start_ms: Some(1_500),
+            end_ms: Some(4_000),
+        };
+        let a = strings(args(true, Format::Mp4, None, both, i, o));
+        assert_eq!(
+            a[..9],
+            [
+                "-hide_banner",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                "1.500",
+                "-i",
+                "in.mkv"
+            ]
+        );
+        assert_eq!(a[9..11], ["-t", "2.500"]);
+        let end_only = Trim {
+            start_ms: None,
+            end_ms: Some(62_005),
+        };
+        let a = strings(args(true, Format::M4a, None, end_only, i, o));
+        assert!(!a.contains(&"-ss".into()));
+        assert_eq!(a[5..9], ["-i", "in.mkv", "-t", "62.005"]);
+        let start_only = Trim {
+            start_ms: Some(30_000),
+            end_ms: None,
+        };
+        let a = strings(args(true, Format::Flac, None, start_only, i, o));
+        assert_eq!(a[5..9], ["-ss", "30.000", "-i", "in.mkv"]);
+        assert!(!a.contains(&"-t".into()));
+    }
+
+    #[test]
+    fn trimming_makes_a_shorter_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        if keel_core::find_tool("ffprobe").is_none() {
+            eprintln!("skipped: ffprobe is not installed");
+            return;
+        }
+        let trim = Trim {
+            start_ms: Some(400),
+            end_ms: Some(1_200),
+        };
+        let reports = std::cell::RefCell::new(Vec::new());
+        run(
+            std::slice::from_ref(&clip),
+            Format::Mp4,
+            None,
+            trim,
+            &|p| reports.borrow_mut().push(p),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = dir.path().join("clip - converted 1.mp4");
+        let length = duration(&out).unwrap();
+        assert!((length - 0.8).abs() < 0.15, "{length}");
+        assert!(reports.borrow().iter().any(|p| p.current.ends_with("%)")));
+        // A start past the end fails that file and leaves no output behind.
+        let late = Trim {
+            start_ms: Some(5_000),
+            end_ms: None,
+        };
+        let error = run(
+            std::slice::from_ref(&clip),
+            Format::M4a,
+            None,
+            late,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("starts after the end of the file"));
+        assert!(!dir.path().join("clip.m4a").exists());
     }
 
     #[test]
@@ -591,6 +848,7 @@ mod tests {
                 std::slice::from_ref(&src),
                 Format::Mp4,
                 Some(720),
+                Trim::default(),
                 &|_| {},
                 &AtomicBool::new(false),
             )
@@ -658,6 +916,7 @@ mod tests {
                 std::slice::from_ref(&clip),
                 format,
                 None,
+                Trim::default(),
                 &|p| reports.borrow_mut().push(p),
                 &AtomicBool::new(false),
             )
@@ -688,6 +947,7 @@ mod tests {
                 std::slice::from_ref(&clip),
                 format,
                 None,
+                Trim::default(),
                 &|_| {},
                 &AtomicBool::new(false),
             )
@@ -711,6 +971,7 @@ mod tests {
             std::slice::from_ref(&clip),
             Format::Mp4,
             None,
+            Trim::default(),
             &|_| {},
             &AtomicBool::new(true)
         )
@@ -722,6 +983,7 @@ mod tests {
             std::slice::from_ref(&clip),
             Format::M4a,
             None,
+            Trim::default(),
             &|_| cancel.store(true, Ordering::Relaxed),
             &cancel,
         )
@@ -734,6 +996,7 @@ mod tests {
             std::slice::from_ref(&clip),
             Format::M4a,
             None,
+            Trim::default(),
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -758,6 +1021,7 @@ mod tests {
             std::slice::from_ref(&clip),
             Format::Mp4,
             None,
+            Trim::default(),
             &|_| {},
             &AtomicBool::new(false),
         )
@@ -789,6 +1053,7 @@ mod tests {
                 &[input],
                 Format::M4a,
                 None,
+                Trim::default(),
                 &|_| {},
                 &AtomicBool::new(false),
             );
