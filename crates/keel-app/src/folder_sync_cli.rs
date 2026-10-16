@@ -2,8 +2,8 @@
 //! mirror between two local folders would do, through `keel_vfs::folder_sync`; nothing is
 //! written. `keel folder-sync run <SRC> <DST>` runs the copy (new and changed files, never
 //! a delete); with `--mirror` it also replaces newer DST files and moves what SRC lacks to
-//! the Trash, never deleting for good. `preview --two-way` lists a two-way sync (newer side
-//! wins, nothing deleted); it cannot be run yet. `--exclude PATTERN` (repeatable) leaves out
+//! the Trash, never deleting for good. `--two-way` previews or runs a two-way sync (newer
+//! side wins, a change on both sides is skipped, nothing deleted). `--exclude PATTERN` (repeatable) leaves out
 //! matching names on both sides. Names are shown with control characters escaped.
 
 use crate::cli::FolderSyncCmd;
@@ -28,8 +28,9 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             src,
             dst,
             mirror,
+            two_way,
             exclude,
-        } => (src, dst, mode(mirror, false), exclude, true),
+        } => (src, dst, mode(mirror, two_way), exclude, true),
     };
     let done = folder_sync::preview_excluding(&src, &dst, mode, &exclude, &no).and_then(|p| {
         let applied = match (apply, mode) {
@@ -38,8 +39,7 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             (true, Mode::Mirror) => Some(folder_sync::apply_with(&src, &dst, &p, &no, &|p| {
                 keel_vfs::local::trash_local(p).map(|_| ())
             })?),
-            // `run` has no --two-way; apply refuses a two-way preview anyway.
-            (true, Mode::TwoWay) => Some(folder_sync::apply(&src, &dst, &p, &no)?),
+            (true, Mode::TwoWay) => Some(folder_sync::apply_two_way(&src, &dst, &p, &no)?),
         };
         Ok((p, applied))
     });
@@ -163,6 +163,9 @@ fn written(out: &mut impl Write, p: &Preview, a: &Applied) -> io::Result<()> {
             Step::Update { .. } => "updated",
             Step::MakeFolder { .. } => "mkdir  ",
             Step::Delete { .. } => "trashed",
+            Step::CopyBack { .. } => "copied back",
+            Step::UpdateBack { .. } => "updated back",
+            Step::MakeFolderBack { .. } => "mkdir back",
             _ => continue,
         };
         writeln!(out, "{verb} {}", shown(&step.rel().to_string_lossy()))?;
@@ -251,5 +254,31 @@ mod tests {
              mkdir       x\n\
              1 to copy, 0 to update, 1 to copy back, 0 to update back (5 B to write), 0 the same\n"
         );
+    }
+
+    #[test]
+    fn a_two_way_run_syncs_both_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, d) = (t.path().join("s"), t.path().join("d"));
+        std::fs::create_dir_all(s.join("x")).unwrap();
+        std::fs::create_dir_all(d.join("only")).unwrap();
+        std::fs::write(s.join("a.txt"), "aa").unwrap();
+        std::fs::write(d.join("only/b.txt"), "bbb").unwrap();
+        let no = AtomicBool::new(false);
+        let p = folder_sync::preview(&s, &d, Mode::TwoWay, &no).unwrap();
+        let a = folder_sync::apply_two_way(&s, &d, &p, &no).unwrap();
+        let mut out = Vec::new();
+        written(&mut out, &p, &a).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "copied  a.txt\nmkdir back only\ncopied back only/b.txt\nmkdir   x\n\
+             2 copied, 0 updated (5 B written), 0 failed\n"
+        );
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "aa");
+        assert_eq!(
+            std::fs::read_to_string(s.join("only/b.txt")).unwrap(),
+            "bbb"
+        );
+        assert!(d.join("x").is_dir());
     }
 }

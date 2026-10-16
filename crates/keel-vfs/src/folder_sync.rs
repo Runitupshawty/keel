@@ -24,7 +24,7 @@ pub enum Mode {
     /// and what the source lacks is deleted.
     Mirror,
     /// New and changed files go both ways; the newer side wins; nothing is deleted; a file
-    /// changed on both sides with the same time is a conflict. Preview only for now.
+    /// changed on both sides with the same time is a conflict. Run with [`apply_two_way`].
     TwoWay,
 }
 
@@ -560,8 +560,7 @@ pub struct Failure {
     pub error: String,
 }
 
-/// shortcut: two-way previews are listed but not run; a run needs a record of the last
-/// sync first (see docs/folder-sync.md).
+/// A two-way preview only runs through [`apply_two_way`], which splits it into two copy runs.
 fn refuse_two_way(preview: &Preview) -> anyhow::Result<()> {
     let two_way = preview.steps.iter().any(|s| match s {
         Step::CopyBack { .. } | Step::UpdateBack { .. } | Step::MakeFolderBack { .. } => true,
@@ -569,9 +568,66 @@ fn refuse_two_way(preview: &Preview) -> anyhow::Result<()> {
         _ => false,
     });
     if two_way {
-        return Err(anyhow!("two-way previews cannot be run yet"));
+        return Err(anyhow!("a two-way preview runs both ways (apply_two_way)"));
     }
     Ok(())
+}
+
+/// Runs a two-way `preview` (or a copy one): its SRC-to-DST steps as a copy run, then its
+/// back steps as a copy run from `dst` into `src`, so each pass keeps [`apply`]'s checks.
+/// Keep-newer and skip steps (a change on both sides among them) are left alone; nothing is
+/// deleted, and a preview with deletes is refused. A back pass failure reads `to SRC: ...`.
+pub fn apply_two_way(
+    src: &Path,
+    dst: &Path,
+    preview: &Preview,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Applied> {
+    if preview
+        .steps
+        .iter()
+        .any(|s| matches!(s, Step::Delete { .. }))
+    {
+        return Err(anyhow!(
+            "this preview deletes files (mirror mode); a two-way run never deletes"
+        ));
+    }
+    let (mut forward, mut back) = (Preview::default(), Preview::default());
+    for s in &preview.steps {
+        match s.clone() {
+            s @ (Step::Copy { .. } | Step::Update { .. } | Step::MakeFolder { .. }) => {
+                forward.steps.push(s)
+            }
+            Step::CopyBack { rel, bytes } => back.steps.push(Step::Copy { rel, bytes }),
+            Step::UpdateBack {
+                rel,
+                bytes,
+                dst_bytes,
+                dst_modified,
+            } => back.steps.push(Step::Update {
+                rel,
+                bytes,
+                dst_bytes,
+                dst_modified,
+            }),
+            Step::MakeFolderBack { rel } => back.steps.push(Step::MakeFolder { rel }),
+            _ => {}
+        }
+    }
+    let mut out = apply(src, dst, &forward, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("operation cancelled"));
+    }
+    let b = apply(dst, src, &back, cancel)?;
+    out.copied += b.copied;
+    out.updated += b.updated;
+    out.folders += b.folders;
+    out.bytes += b.bytes;
+    out.failed.extend(b.failed.into_iter().map(|f| Failure {
+        error: format!("to SRC: {}", f.error),
+        ..f
+    }));
+    Ok(out)
 }
 
 /// Runs a copy-mode `preview` of `src` to `dst`: makes its folders and writes its copies
@@ -1619,7 +1675,10 @@ mod tests {
         let plan = run(&s, &d, Mode::TwoWay);
         let no = AtomicBool::new(false);
         let e = apply(&s, &d, &plan, &no).unwrap_err();
-        assert_eq!(e.to_string(), "two-way previews cannot be run yet");
+        assert_eq!(
+            e.to_string(),
+            "a two-way preview runs both ways (apply_two_way)"
+        );
         assert!(apply_with(&s, &d, &plan, &no, &|_| unreachable!()).is_err());
         assert!(!d.join("a.txt").exists() && !s.join("b.txt").exists());
         // The both-sides skip alone is refused too.
@@ -1628,5 +1687,104 @@ mod tests {
         let plan = run(&s, &d, Mode::TwoWay);
         assert_eq!(plan.steps.len(), 1);
         assert!(apply(&s, &d, &plan, &no).is_err());
+    }
+
+    fn two_way_run(s: &Path, d: &Path) -> Applied {
+        let plan = run(s, d, Mode::TwoWay);
+        apply_two_way(s, d, &plan, &AtomicBool::new(false)).unwrap()
+    }
+
+    #[test]
+    fn two_way_run_copies_both_ways() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "aa", 100);
+        put(&d, "b.txt", "bbb", 200);
+        put(&d, "only/c.txt", "c", 300);
+        let got = two_way_run(&s, &d);
+        assert_eq!(
+            (got.copied, got.updated, got.folders, got.bytes),
+            (3, 0, 1, 6)
+        );
+        assert!(got.failed.is_empty(), "{got:?}");
+        for f in ["a.txt", "b.txt", "only/c.txt"] {
+            assert_eq!(
+                fs::read(s.join(f)).unwrap(),
+                fs::read(d.join(f)).unwrap(),
+                "{f}"
+            );
+            assert_eq!(mtime(&s.join(f)), mtime(&d.join(f)), "{f}");
+        }
+        assert!(!run(&s, &d, Mode::TwoWay)
+            .steps
+            .iter()
+            .any(|s| !matches!(s, Step::Skip { .. })));
+    }
+
+    #[test]
+    fn two_way_run_newer_side_wins() {
+        let (_t, s, d) = pair();
+        put(&s, "d.txt", "old", 110);
+        put(&d, "d.txt", "dst newer", 100);
+        put(&s, "s.txt", "src newer", 100);
+        put(&d, "s.txt", "old", 110);
+        let got = two_way_run(&s, &d);
+        assert_eq!((got.copied, got.updated), (0, 2));
+        assert!(got.failed.is_empty(), "{got:?}");
+        for (f, body) in [("d.txt", "dst newer"), ("s.txt", "src newer")] {
+            assert_eq!(fs::read_to_string(s.join(f)).unwrap(), body);
+            assert_eq!(fs::read_to_string(d.join(f)).unwrap(), body);
+        }
+    }
+
+    #[test]
+    fn two_way_run_leaves_conflicts_alone() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "one", 100);
+        put(&d, "a.txt", "other", 100);
+        let got = two_way_run(&s, &d);
+        assert_eq!(got, Applied::default());
+        assert_eq!(fs::read_to_string(s.join("a.txt")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "other");
+    }
+
+    #[test]
+    fn two_way_run_refuses_a_mirror_preview() {
+        let (_t, s, d) = pair();
+        fixture(&s, &d);
+        let plan = run(&s, &d, Mode::Mirror);
+        assert!(apply_two_way(&s, &d, &plan, &AtomicBool::new(false)).is_err());
+        assert!(!d.join("new.txt").exists() && d.join("extra.txt").exists());
+        assert!(!s.join("extra.txt").exists());
+    }
+
+    #[test]
+    fn two_way_run_refuses_a_src_file_changed_since_the_preview() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "old", 1000);
+        put(&d, "a.txt", "dst newer", 100);
+        put(&d, "b.txt", "b", 100);
+        let plan = run(&s, &d, Mode::TwoWay);
+        fs::write(s.join("a.txt"), "my edit").unwrap();
+        let got = apply_two_way(&s, &d, &plan, &AtomicBool::new(false)).unwrap();
+        assert_eq!((got.copied, got.updated), (1, 0));
+        assert_eq!(
+            errors(&got),
+            [(
+                "a.txt".into(),
+                "to SRC: the destination changed since the preview".into()
+            )]
+        );
+        assert_eq!(fs::read_to_string(s.join("a.txt")).unwrap(), "my edit");
+        assert_eq!(fs::read_to_string(s.join("b.txt")).unwrap(), "b");
+    }
+
+    #[test]
+    fn two_way_run_stops_when_cancelled() {
+        let (_t, s, d) = pair();
+        put(&d, "b.txt", "b", 100);
+        let plan = run(&s, &d, Mode::TwoWay);
+        let e = apply_two_way(&s, &d, &plan, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(e.to_string(), "operation cancelled");
+        assert!(!s.join("b.txt").exists());
     }
 }

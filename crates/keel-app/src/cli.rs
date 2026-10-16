@@ -238,7 +238,7 @@ pub enum Command {
     #[command(subcommand)]
     Pdf(PdfCmd),
     /// Folder sync between two local folders. `preview` lists what a one-way copy, mirror or
-    /// two-way sync would do and writes nothing. Exit codes: 0 ok, 1 failed, 2 usage (unusable folders).
+    /// two-way sync would do and writes nothing; `run` carries one out. Exit codes: 0 ok, 1 failed, 2 usage (unusable folders).
     #[command(subcommand)]
     FolderSync(FolderSyncCmd),
     /// MCP server over stdio (for Claude Code, Codex and other MCP clients). `execute`
@@ -601,7 +601,7 @@ pub enum FolderSyncCmd {
         #[arg(long)]
         mirror: bool,
         /// Two-way: new and changed files go both ways, the newer side wins, nothing is
-        /// deleted (preview only; it cannot be run yet).
+        /// deleted.
         #[arg(long, conflicts_with = "mirror")]
         two_way: bool,
         /// Leave out entries whose name matches (`*` any run, `?` one character), on
@@ -610,7 +610,7 @@ pub enum FolderSyncCmd {
         exclude: Vec<String>,
     },
     /// Copy new and changed files from SRC into DST; without --mirror it never deletes and
-    /// never overwrites a newer DST file.
+    /// never overwrites a newer DST file. With --two-way, files also go from DST to SRC.
     Run {
         /// The folder files come from.
         src: PathBuf,
@@ -620,6 +620,10 @@ pub enum FolderSyncCmd {
         /// (never deleted for good).
         #[arg(long)]
         mirror: bool,
+        /// Two-way: new and changed files go both ways, the newer side wins, a file changed
+        /// on both sides is skipped, and nothing is deleted.
+        #[arg(long, conflicts_with = "mirror")]
+        two_way: bool,
         /// Leave out entries whose name matches (`*` any run, `?` one character), on
         /// either side and at any depth; repeatable. Mirror mode never deletes them.
         #[arg(long, value_name = "PATTERN")]
@@ -2208,7 +2212,17 @@ mod tests {
             })
         );
         assert!(parse(&["folder-sync", "preview", "a", "b", "--two-way", "--mirror"]).is_err());
-        assert!(parse(&["folder-sync", "run", "a", "b", "--two-way"]).is_err());
+        assert_eq!(
+            cmd(&["folder-sync", "run", "a", "b", "--two-way"]),
+            Command::FolderSync(FolderSyncCmd::Run {
+                src: "a".into(),
+                dst: "b".into(),
+                mirror: false,
+                two_way: true,
+                exclude: vec![],
+            })
+        );
+        assert!(parse(&["folder-sync", "run", "a", "b", "--two-way", "--mirror"]).is_err());
         assert!(parse(&["folder-sync", "preview", "a"]).is_err());
         assert_eq!(
             cmd(&["folder-sync", "run", "a", "b"]),
@@ -2216,6 +2230,7 @@ mod tests {
                 src: "a".into(),
                 dst: "b".into(),
                 mirror: false,
+                two_way: false,
                 exclude: vec![],
             })
         );
@@ -2254,6 +2269,7 @@ mod tests {
                 src: "a".into(),
                 dst: "b".into(),
                 mirror: false,
+                two_way: false,
                 exclude: x,
             })
         );
@@ -2270,6 +2286,7 @@ mod tests {
                 src: "a".into(),
                 dst: "b".into(),
                 mirror: true,
+                two_way: false,
                 exclude: vec![],
             })
         );
