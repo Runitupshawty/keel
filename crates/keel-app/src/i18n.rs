@@ -202,7 +202,11 @@ mod tests {
                 // color_theme.rs: VS Code color ids such as panel.background look like keys.
                 let vscode =
                     path.file_stem().is_some_and(|s| s == "color_theme") && &c[1] != "color_theme";
-                if tables.contains(&c[1]) && &c[1] != "language" && !command && !vscode {
+                // backend.rs and its tests: daemon method names such as jobs.list look like keys.
+                let rpc = (path.file_stem())
+                    .is_some_and(|s| s.to_string_lossy().starts_with("backend"))
+                    && &c[1] == "jobs";
+                if tables.contains(&c[1]) && &c[1] != "language" && !command && !vscode && !rpc {
                     used += 1;
                     assert!(
                         langs()[0].strings.contains_key(key),
@@ -230,5 +234,22 @@ mod tests {
         let names: Vec<_> = languages().collect();
         assert_eq!(names, [("en", "English"), ("es", "Español")]);
         set("en");
+    }
+
+    #[test]
+    fn update_question_is_translated() {
+        for key in [
+            "update_ask.question",
+            "update_ask.turn_on",
+            "update_ask.not_now",
+        ] {
+            set("en");
+            let en = tr(key).to_owned();
+            set("es");
+            let es = tr(key).to_owned();
+            set("en");
+            assert_ne!(en, key, "{key} missing");
+            assert_ne!(en, es, "{key} not translated");
+        }
     }
 }

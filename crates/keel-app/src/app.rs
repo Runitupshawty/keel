@@ -160,11 +160,12 @@ impl App {
         // Not in tests either: the question changes a setting, the check goes online.
         let updates = persist.is_some().then(|| {
             if crate::update::ask_once(&mut state.settings.updates) {
+                use crate::i18n::tr;
                 state.toasts.ask(
-                    "Check for Keel updates once a day? Only the Keel version is sent, to GitHub.",
-                    "Turn on",
+                    tr("update_ask.question"),
+                    tr("update_ask.turn_on"),
                     Action::EnableUpdateCheck,
-                    "Not now",
+                    tr("update_ask.not_now"),
                 );
             }
             crate::update::Updates::default()
