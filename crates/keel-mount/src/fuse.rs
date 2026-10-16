@@ -273,7 +273,13 @@ impl Filesystem for Fuse {
             (Err(e), _) | (_, Err(e)) => return reply.error(e),
         };
         #[cfg(target_os = "linux")]
-        let replace = !flags.contains(RenameFlags::RENAME_NOREPLACE);
+        let replace = {
+            // RENAME_EXCHANGE / RENAME_WHITEOUT are not a replacing rename: refuse them.
+            if !(flags - RenameFlags::RENAME_NOREPLACE).is_empty() {
+                return reply.error(Errno::EINVAL);
+            }
+            !flags.contains(RenameFlags::RENAME_NOREPLACE)
+        };
         #[cfg(not(target_os = "linux"))]
         let replace = {
             let _ = flags;
