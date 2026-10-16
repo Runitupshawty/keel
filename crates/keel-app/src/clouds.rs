@@ -5,6 +5,7 @@
 //! `SecretStore` (OS keychain), on workers, and only once the sign-in succeeded; no IO here
 //! runs on the UI thread.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::settings::Settings;
 use crate::state::{AppState, Msg};
@@ -78,11 +79,13 @@ pub fn quota_text(slot: Option<&QuotaSlot>) -> String {
     };
     match slot {
         Some(QuotaSlot { value: Some(q), .. }) => match q.total {
-            Some(total) => format!("{} of {} used", size(q.used), size(total)),
-            None => format!("{} used (no limit)", size(q.used)),
+            Some(total) => tr("clouds.quota_used")
+                .replace("{used}", &size(q.used))
+                .replace("{total}", &size(total)),
+            None => tr("clouds.quota_no_limit").replace("{used}", &size(q.used)),
         },
-        Some(s) if s.asking => "Checking storage…".into(),
-        _ => "Quota unknown".into(),
+        Some(s) if s.asking => tr("clouds.quota_checking").into(),
+        _ => tr("clouds.quota_unknown").into(),
     }
 }
 
@@ -135,21 +138,19 @@ pub fn root_of(id: &str) -> VPath {
 
 /// The delete confirmation: what `remove` really does on that service.
 pub fn delete_text(n: usize, kind: RemoveKind) -> String {
-    let items = crate::jobs::items(n);
-    match kind {
-        RemoveKind::Trash => format!("Move {items} to the Drive trash?"),
-        RemoveKind::RecoverableDelete => {
-            format!("Delete {items} on Dropbox? (recoverable for 30 days)")
-        }
-        RemoveKind::Permanent => format!("Delete {items} from the bucket permanently?"),
-    }
+    let key = match kind {
+        RemoveKind::Trash => "clouds.delete_trash",
+        RemoveKind::RecoverableDelete => "clouds.delete_dropbox",
+        RemoveKind::Permanent => "clouds.delete_permanent",
+    };
+    tr(key).replace("{items}", &crate::i18n::items(n))
 }
 
 /// The delete confirmation's button: a move to the Drive trash says so.
 pub fn delete_button(kind: RemoveKind) -> &'static str {
     match kind {
-        RemoveKind::Trash => "Move to trash",
-        RemoveKind::RecoverableDelete | RemoveKind::Permanent => "Delete",
+        RemoveKind::Trash => tr("clouds.move_to_trash"),
+        RemoveKind::RecoverableDelete | RemoveKind::Permanent => tr("clouds.delete"),
     }
 }
 
@@ -500,14 +501,11 @@ impl Clouds {
     /// Settings → Cloud: the account list with Add / Edit / Remove.
     /// Remove asks in the same dialog as the sidebar's (`AppState::cloud_modals`).
     pub fn settings_page(&mut self, ui: &mut egui::Ui, s: &mut Settings, _tx: &Sender<Msg>) {
-        ui.checkbox(
-            &mut s.remote_thumbnails,
-            "Thumbnails for remote and cloud files",
-        )
-        .on_hover_text("Grid view then downloads every image and video it shows");
+        ui.checkbox(&mut s.remote_thumbnails, tr("remotes.thumbnails"))
+            .on_hover_text(tr("remotes.thumbnails_tip"));
         ui.add_space(6.0);
         if s.clouds.is_empty() {
-            ui.weak("No cloud accounts yet.");
+            ui.weak(tr("clouds.empty"));
         }
         let mut ask = Vec::new();
         egui::Grid::new("settings-clouds")
@@ -530,15 +528,15 @@ impl Clouds {
                         ui.label(quota_text(slot));
                         let idle = !slot.is_some_and(|q| q.asking);
                         let refresh = ui
-                            .add_enabled(idle, egui::Button::new("Refresh"))
-                            .on_hover_text("Ask the service for its storage now");
+                            .add_enabled(idle, egui::Button::new(tr("clouds.refresh")))
+                            .on_hover_text(tr("clouds.refresh_tip"));
                         ask.push((a.id.clone(), refresh.clicked()));
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Edit…").clicked() {
+                        if ui.button(tr("clouds.edit")).clicked() {
                             self.wizard = Some(Wizard::edit(a));
                         }
-                        if ui.button("Remove…").clicked() {
+                        if ui.button(tr("clouds.remove_ellipsis")).clicked() {
                             self.removing = Some(a.id.clone());
                         }
                     });
@@ -550,7 +548,10 @@ impl Clouds {
             self.want_quota(&id, force);
         }
         ui.add_space(6.0);
-        let add = ui.add_enabled(self.cpu.is_ok(), egui::Button::new("Add account…"));
+        let add = ui.add_enabled(
+            self.cpu.is_ok(),
+            egui::Button::new(tr("clouds.add_account")),
+        );
         if add.clicked() {
             self.wizard = Some(Wizard::default());
         }
@@ -569,22 +570,22 @@ fn sign_out(
     tx: Sender<Msg>,
     ctx: egui::Context,
 ) {
+    // The texts are read here: `tr` on the worker would always be English.
+    let text = |key: &str| tr(key).replace("{label}", &account.label);
+    let (removed, signed_out, unconfirmed) = (
+        text("clouds.removed"),
+        text("clouds.removed_signed_out"),
+        text("clouds.removed_unconfirmed"),
+    );
     spawn("keel-cloud-sign-out", move || {
-        let label = &account.label;
         let Some(revoke) = revoke else {
             forget_account(&*secrets, &account.id);
-            let text = format!("Removed {label}; its keys are deleted from this PC");
-            return send(&tx, &ctx, Msg::Info(text));
+            return send(&tx, &ctx, Msg::Info(removed));
         };
         let revoked = cloud::sign_out_with(&account, &*secrets, |t, c| revoke(account.kind, t, c));
         let msg = match revoked {
-            Ok(()) => Msg::Info(format!(
-                "Removed {label}; signed out and its keys are deleted from this PC"
-            )),
-            Err(e) => Msg::Toast(format!(
-                "Removed {label} and deleted its keys from this PC, but the service did not \
-                 confirm the sign-out: {e:#}"
-            )),
+            Ok(()) => Msg::Info(signed_out),
+            Err(e) => Msg::Toast(unconfirmed.replace("{error}", &format!("{e:#}"))),
         };
         send(&tx, &ctx, msg);
     });
@@ -592,23 +593,12 @@ fn sign_out(
 
 /// The "Remove?" question: what each answer does on that service.
 pub fn remove_text(a: &CloudAccount) -> String {
-    let label = &a.label;
-    match a.kind {
-        CloudKind::S3 | CloudKind::AzureBlob => format!(
-            "Remove {label}? Keel deletes its keys from this PC (revoke them in the \
-             provider's console); the files in storage stay."
-        ),
-        CloudKind::WebDav => format!(
-            "Remove {label}? Keel deletes its password from this PC (change it on the server \
-             if you want it invalid); the files on the server stay."
-        ),
-        _ => format!(
-            "Remove {label}?\n\nSign out and remove: signs this app out of {label} everywhere \
-             it uses this client id and deletes its keys from this PC.\n\nRemove from this PC \
-             only: deletes its keys here; other devices stay signed in.\n\nThe files in the \
-             cloud stay."
-        ),
-    }
+    let key = match a.kind {
+        CloudKind::S3 | CloudKind::AzureBlob => "clouds.remove_keys",
+        CloudKind::WebDav => "clouds.remove_password",
+        _ => "clouds.remove_oauth",
+    };
+    tr(key).replace("{label}", &a.label)
 }
 
 /// The "Remove?" dialog: Some(answer) once answered, `Some(None)` = cancelled.
@@ -620,18 +610,18 @@ fn remove_ui(ctx: &egui::Context, a: &CloudAccount) -> Option<Option<CloudCmd>> 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if !uses_oauth(a.kind) {
-                if ui.button("Remove").clicked() {
+                if ui.button(tr("clouds.remove")).clicked() {
                     answer = Some(Some(CloudCmd::RemoveLocal));
                 }
             } else {
-                if ui.button("Sign out and remove").clicked() {
+                if ui.button(tr("clouds.sign_out_and_remove")).clicked() {
                     answer = Some(Some(CloudCmd::RemoveNow));
                 }
-                if ui.button("Remove from this PC only").clicked() {
+                if ui.button(tr("clouds.remove_local")).clicked() {
                     answer = Some(Some(CloudCmd::RemoveLocal));
                 }
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(tr("clouds.cancel")).clicked() {
                 answer = Some(None);
             }
         });
@@ -651,10 +641,10 @@ fn link_ui(ctx: &egui::Context, name: &str, question: &str) -> Option<bool> {
         ui.label(question);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Create link").clicked() {
+            if ui.button(tr("clouds.create_link")).clicked() {
                 answer = Some(true);
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(tr("clouds.cancel")).clicked() {
                 answer = Some(false);
             }
         });
@@ -803,18 +793,16 @@ impl Wizard {
     pub fn build(&self, existing: &[CloudAccount]) -> Result<(CloudAccount, Secrets), String> {
         let label = self.label.trim();
         if label.is_empty() {
-            return Err("Enter a label".into());
+            return Err(tr("clouds.err_label").into());
         }
         let root = self.root.trim().trim_matches('/');
         let bad_segment = |s: &str| s.is_empty() || s == "." || s == "..";
         if root.contains('\\') || (!root.is_empty() && root.split('/').any(bad_segment)) {
-            return Err("The root folder must be a plain path like Photos/2026".into());
+            return Err(tr("clouds.err_root").into());
         }
         if let Some(id) = &self.id {
             if !cloud::valid_id(id) {
-                return Err(format!(
-                    "The id \"{id}\" in config.toml must be lowercase letters, digits, - or _;                      remove this account and add it again"
-                ));
+                return Err(tr("clouds.err_id").replace("{id}", id));
             }
         }
         let new = self.id.is_none();
@@ -832,13 +820,13 @@ impl Wizard {
             let (endpoint, region, bucket) =
                 (self.endpoint.trim(), self.region.trim(), self.bucket.trim());
             if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-                return Err("The endpoint must start with https://".into());
+                return Err(tr("clouds.err_endpoint").into());
             }
             if region.is_empty() {
-                return Err("Enter the region (e.g. us-west-002 for Backblaze B2)".into());
+                return Err(tr("clouds.err_region").into());
             }
             if bucket.is_empty() || bucket.contains(['/', ' ']) {
-                return Err("Enter the bucket name".into());
+                return Err(tr("clouds.err_bucket").into());
             }
             let (ak, sk) = (self.access_key.trim(), self.secret_key.trim());
             match (ak.is_empty(), sk.is_empty()) {
@@ -847,7 +835,7 @@ impl Wizard {
                     secrets.push((key("secret_access_key"), sk.to_owned().into()));
                 }
                 (true, true) if !new => {}
-                _ => return Err("Enter both the access key id and the secret key".into()),
+                _ => return Err(tr("clouds.err_keys").into()),
             }
             Some(S3Config {
                 endpoint: endpoint.to_owned(),
@@ -864,7 +852,7 @@ impl Wizard {
             if !self.secret_key.trim().is_empty() {
                 secrets.push((key("account_key"), self.secret_key.trim().to_owned().into()));
             } else if new {
-                return Err("Enter the account key".into());
+                return Err(tr("clouds.err_account_key").into());
             }
             azure = Some(cfg);
             None
@@ -873,12 +861,12 @@ impl Wizard {
                 .map_err(|e| format!("{e:#}"))?;
             let username = self.username.trim();
             if username.is_empty() {
-                return Err("Enter the user name".into());
+                return Err(tr("clouds.err_user").into());
             }
             if !self.password.is_empty() {
                 secrets.push((key("password"), self.password.to_string().into()));
             } else if new {
-                return Err("Enter the password (an app password works best)".into());
+                return Err(tr("clouds.err_password").into());
             }
             webdav = Some(WebDavConfig {
                 insecure: url.starts_with("http://"),
@@ -888,7 +876,7 @@ impl Wizard {
             None
         } else {
             if client_id.is_empty() && self.kind.default_client().is_none() {
-                return Err("Enter your app's client id (Keel ships none)".into());
+                return Err(tr("clouds.err_client_id").into());
             }
             if !self.client_secret.trim().is_empty() {
                 let secret = self.client_secret.trim().to_owned().into();
@@ -965,7 +953,7 @@ impl Wizard {
             ctx2.request_repaint();
         });
         if !started {
-            self.error = Some("Could not start a worker thread".into());
+            self.error = Some(tr("clouds.no_worker").into());
             return;
         }
         self.error = None;
@@ -986,7 +974,7 @@ impl Wizard {
         let result = match p.rx.try_recv() {
             Ok(r) => r,
             Err(crossbeam_channel::TryRecvError::Empty) => return Outcome::Open,
-            Err(_) => Err("the sign-in worker stopped".into()),
+            Err(_) => Err(tr("clouds.worker_stopped").into()),
         };
         match result {
             Ok(()) => {
@@ -1037,9 +1025,11 @@ impl Wizard {
         let mut outcome = Outcome::Open;
         let mut submit = None;
         let title = match (&self.id, &self.step) {
-            (_, Step::Pending(p)) if p.sign_in => format!("Sign in to {}", kind_name(self.kind)),
-            (Some(_), _) => format!("Edit {} account", kind_name(self.kind)),
-            (None, _) => "Add a cloud account".into(),
+            (_, Step::Pending(p)) if p.sign_in => {
+                tr("clouds.sign_in_title").replace("{service}", kind_name(self.kind))
+            }
+            (Some(_), _) => tr("clouds.edit_title").replace("{service}", kind_name(self.kind)),
+            (None, _) => tr("clouds.add_title").into(),
         };
         let modal = Modal::new(Id::new("keel-cloud-wizard")).show(ctx, |ui| {
             ui.set_width(460.0);
@@ -1047,7 +1037,7 @@ impl Wizard {
             ui.add_space(6.0);
             match &self.step {
                 Step::Kind => {
-                    ui.label("Which service?");
+                    ui.label(tr("clouds.which_service"));
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         for kind in [
@@ -1058,7 +1048,7 @@ impl Wizard {
                             CloudKind::AzureBlob,
                         ] {
                             let text = match kind {
-                                CloudKind::S3 => "S3-compatible (B2, AWS, MinIO)",
+                                CloudKind::S3 => tr("clouds.s3_compatible"),
                                 CloudKind::WebDav => "WebDAV (Nextcloud, ownCloud, NAS)",
                                 k => kind_name(k),
                             };
@@ -1071,7 +1061,7 @@ impl Wizard {
                         }
                     });
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("clouds.cancel")).clicked() {
                         outcome = Outcome::Cancelled;
                     }
                 }
@@ -1079,26 +1069,29 @@ impl Wizard {
                 Step::Pending(p) => {
                     match self.left() {
                         Some(left) => {
-                            ui.label(format!(
-                                "Finish signing in to {} in your browser.",
-                                kind_name(self.kind)
-                            ));
+                            ui.label(
+                                tr("clouds.finish_in_browser")
+                                    .replace("{service}", kind_name(self.kind)),
+                            );
                             ui.horizontal(|ui| {
                                 crate::anim::spinner(ui);
                                 let s = left.as_secs();
-                                ui.weak(format!("{}:{:02} left", s / 60, s % 60));
+                                ui.weak(
+                                    tr("clouds.time_left")
+                                        .replace("{time}", &format!("{}:{:02}", s / 60, s % 60)),
+                                );
                             });
                             ctx.request_repaint_after(Duration::from_secs(1));
                         }
                         None => {
                             ui.horizontal(|ui| {
                                 crate::anim::spinner(ui);
-                                ui.label(format!("Saving {} to the OS keychain…", p.account.label));
+                                ui.label(tr("clouds.saving").replace("{label}", &p.account.label));
                             });
                         }
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("clouds.cancel")).clicked() {
                         outcome = self.cancel();
                     }
                 }
@@ -1128,6 +1121,8 @@ impl Wizard {
         };
         let typed = secrets.into_iter().next().map(|(_, v)| v);
         let (store, ctx) = (store.clone(), ctx.clone());
+        // Read here: `tr` on the worker would always be English.
+        let (ok, no_password) = (tr("clouds.test_ok"), tr("clouds.err_password"));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let started = spawn("keel-cloud-test", move || {
             let list = || -> anyhow::Result<usize> {
@@ -1136,7 +1131,7 @@ impl Wizard {
                     Some(p) => p.to_string(),
                     None => store
                         .get(&key)?
-                        .ok_or_else(|| anyhow::anyhow!("Enter the password"))?,
+                        .ok_or_else(|| anyhow::anyhow!(no_password))?,
                 };
                 let temp = Arc::new(cloud::MemoryStore::default());
                 temp.set(&key, &password)?;
@@ -1144,7 +1139,7 @@ impl Wizard {
                 Ok(dav.list_complete(&root_of(&account.id))?.len())
             };
             let answer = list()
-                .map(|n| format!("Connected: {n} items in the root folder"))
+                .map(|n| ok.replace("{n}", &n.to_string()))
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(answer);
             ctx.request_repaint();
@@ -1152,7 +1147,7 @@ impl Wizard {
         if started {
             self.test = Some(rx);
         } else {
-            self.test_result = Some(Err("Could not start a worker thread".into()));
+            self.test_result = Some(Err(tr("clouds.no_worker").into()));
         }
     }
 
@@ -1192,81 +1187,95 @@ impl Wizard {
                     );
                     ui.end_row();
                 };
-                field(ui, "Label", &mut self.label, kind_name(self.kind));
+                field(
+                    ui,
+                    tr("clouds.label"),
+                    &mut self.label,
+                    kind_name(self.kind),
+                );
                 if oauth {
-                    field(ui, "Root folder", &mut self.root, "/ (optional)");
+                    field(
+                        ui,
+                        tr("clouds.root_folder"),
+                        &mut self.root,
+                        tr("clouds.root_hint"),
+                    );
                     let hint = if self.kind.default_client().is_some() {
-                        "built-in (optional)"
+                        tr("clouds.client_id_builtin")
                     } else {
-                        "required: Keel ships none"
+                        tr("clouds.client_id_required")
                     };
-                    field(ui, "Client id", &mut self.client_id, hint);
+                    field(ui, tr("clouds.client_id"), &mut self.client_id, hint);
                     if self.kind == CloudKind::GoogleDrive {
                         secret(
                             ui,
-                            "Client secret",
+                            tr("clouds.client_secret"),
                             &mut self.client_secret,
-                            "optional; kept in the OS keychain",
+                            tr("clouds.client_secret_hint"),
                         );
                     }
                     ui.label("");
-                    ui.hyperlink_to("Bring your own client id", CLIENT_ID_HELP);
+                    ui.hyperlink_to(tr("clouds.own_client"), CLIENT_ID_HELP);
                     ui.end_row();
                 } else if dav {
                     field(
                         ui,
-                        "Address",
+                        tr("clouds.address"),
                         &mut self.dav_url,
                         "https://host/remote.php/dav/files/<user>/",
                     );
-                    field(ui, "User name", &mut self.username, "");
+                    field(ui, tr("clouds.user_name"), &mut self.username, "");
                     let hint = if editing {
-                        "leave empty to keep the stored one"
+                        tr("clouds.keep_hint")
                     } else {
-                        "app password; kept in the OS keychain"
+                        tr("clouds.app_password_hint")
                     };
-                    secret(ui, "Password", &mut self.password, hint);
-                    field(ui, "Root folder", &mut self.root, "/ (optional)");
+                    secret(ui, tr("clouds.password"), &mut self.password, hint);
+                    field(
+                        ui,
+                        tr("clouds.root_folder"),
+                        &mut self.root,
+                        tr("clouds.root_hint"),
+                    );
                 } else if self.kind == CloudKind::AzureBlob {
                     field(
                         ui,
-                        "Endpoint",
+                        tr("clouds.endpoint"),
                         &mut self.endpoint,
                         "https://account.blob.core.windows.net",
                     );
-                    field(ui, "Account name", &mut self.username, "");
-                    field(ui, "Container", &mut self.bucket, "");
-                    field(ui, "Key prefix", &mut self.root, "(optional)");
+                    field(ui, tr("clouds.account_name"), &mut self.username, "");
+                    field(ui, tr("clouds.container"), &mut self.bucket, "");
+                    let prefix_hint = tr("clouds.optional_hint");
+                    field(ui, tr("clouds.key_prefix"), &mut self.root, prefix_hint);
                     let hint = if editing {
-                        "leave empty to keep the stored one"
+                        tr("clouds.keep_hint")
                     } else {
-                        "kept in the OS keychain"
+                        tr("clouds.keychain_hint")
                     };
-                    secret(ui, "Account key", &mut self.secret_key, hint);
+                    secret(ui, tr("clouds.account_key"), &mut self.secret_key, hint);
                 } else {
                     field(
                         ui,
-                        "Endpoint",
+                        tr("clouds.endpoint"),
                         &mut self.endpoint,
                         "https://s3.us-west-002.backblazeb2.com",
                     );
-                    field(ui, "Region", &mut self.region, "us-west-002");
-                    field(ui, "Bucket", &mut self.bucket, "");
-                    field(ui, "Key prefix", &mut self.root, "(optional)");
+                    field(ui, tr("clouds.region"), &mut self.region, "us-west-002");
+                    field(ui, tr("clouds.bucket"), &mut self.bucket, "");
+                    let prefix_hint = tr("clouds.optional_hint");
+                    field(ui, tr("clouds.key_prefix"), &mut self.root, prefix_hint);
                     let hint = if editing {
-                        "leave empty to keep the stored one"
+                        tr("clouds.keep_hint")
                     } else {
-                        "kept in the OS keychain"
+                        tr("clouds.keychain_hint")
                     };
-                    secret(ui, "Access key id", &mut self.access_key, hint);
-                    secret(ui, "Secret key", &mut self.secret_key, hint);
+                    secret(ui, tr("clouds.access_key_id"), &mut self.access_key, hint);
+                    secret(ui, tr("clouds.secret_key"), &mut self.secret_key, hint);
                 }
             });
         if dav {
-            ui.checkbox(
-                &mut self.insecure,
-                "Allow http:// (files and password travel unencrypted)",
-            );
+            ui.checkbox(&mut self.insecure, tr("clouds.allow_http"));
             if let Some(result) = &self.test_result {
                 let (color, text) = match result {
                     Ok(t) => (ui.visuals().text_color(), t),
@@ -1277,11 +1286,7 @@ impl Wizard {
         }
         if !oauth && !dav && insecure_endpoint(&self.endpoint) {
             ui.add_space(4.0);
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "This http:// endpoint is not on this PC or your network: files travel \
-                 unencrypted. Use https:// if the service offers it.",
-            );
+            ui.colored_label(ui.visuals().warn_fg_color, tr("clouds.insecure_endpoint"));
         }
         if let Some(e) = &self.error {
             ui.add_space(4.0);
@@ -1290,21 +1295,21 @@ impl Wizard {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if oauth && !editing {
-                if ui.button("Sign in…").clicked() {
+                if ui.button(tr("clouds.sign_in")).clicked() {
                     submit = Some(true);
                 }
             } else {
-                if ui.button("Save").clicked() {
+                if ui.button(tr("clouds.save")).clicked() {
                     submit = Some(false);
                 }
-                if oauth && ui.button("Sign in again…").clicked() {
+                if oauth && ui.button(tr("clouds.sign_in_again")).clicked() {
                     submit = Some(true);
                 }
             }
             if dav {
                 let testing = self.test.is_some();
                 if ui
-                    .add_enabled(!testing, egui::Button::new("Test connection"))
+                    .add_enabled(!testing, egui::Button::new(tr("clouds.test_connection")))
                     .clicked()
                 {
                     self.test_connection(existing, store, ctx);
@@ -1313,10 +1318,10 @@ impl Wizard {
                     crate::anim::spinner(ui);
                 }
             }
-            if !editing && ui.button("Back").clicked() {
+            if !editing && ui.button(tr("clouds.back")).clicked() {
                 self.step = Step::Kind;
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(tr("clouds.cancel")).clicked() {
                 *outcome = Outcome::Cancelled;
             }
         });
@@ -1498,9 +1503,7 @@ impl AppState {
             }
             CloudCmd::SignIn => {
                 if self.clouds.wizard.is_some() {
-                    return self
-                        .toasts
-                        .info("Finish or close the open cloud account dialog first");
+                    return self.toasts.info(tr("clouds.finish_dialog"));
                 }
                 let mut w = Wizard::edit(&account);
                 w.submit(
@@ -1612,7 +1615,7 @@ impl AppState {
                 let account = *account;
                 self.clouds.wizard = None;
                 let id = account.id.clone();
-                let text = format!("Saved {}", account.label);
+                let text = tr("clouds.saved").replace("{label}", &account.label);
                 match self.settings.clouds.iter_mut().find(|a| a.id == id) {
                     Some(slot) => *slot = account,
                     None => self.settings.clouds.push(account),
@@ -2247,6 +2250,50 @@ mod tests {
             "moved out of the cloud"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cloud_settings_text_is_spanish() {
+        let s3 = CloudAccount {
+            id: "b2".into(),
+            label: "Fotos".into(),
+            kind: CloudKind::S3,
+            root: None,
+            client_id_override: None,
+            s3: None,
+            webdav: None,
+            azure: None,
+        };
+        let asking = QuotaSlot {
+            at: None,
+            value: None,
+            asking: true,
+        };
+        crate::i18n::set("es");
+        for key in [
+            "clouds.add_account",
+            "clouds.which_service",
+            "clouds.sign_in",
+        ] {
+            assert_ne!(tr(key), key, "{key} is missing");
+        }
+        assert_eq!(tr("clouds.add_account"), "Añadir cuenta…");
+        assert_eq!(
+            delete_text(2, RemoveKind::Trash),
+            "¿Mover 2 elementos a la papelera de Drive?"
+        );
+        assert_eq!(delete_button(RemoveKind::Permanent), "Eliminar");
+        assert!(remove_text(&s3).starts_with("¿Quitar Fotos? Keel elimina sus claves"));
+        assert_eq!(quota_text(Some(&asking)), "Comprobando el almacenamiento…");
+        assert_eq!(quota_text(None), "Cuota desconocida");
+        assert_eq!(
+            Wizard::default().build(&[]).unwrap_err(),
+            "Escribe una etiqueta"
+        );
+        crate::i18n::set("en");
+        assert_eq!(tr("clouds.add_account"), "Add account…");
+        assert_eq!(delete_button(RemoveKind::Permanent), "Delete");
+        assert_eq!(Wizard::default().build(&[]).unwrap_err(), "Enter a label");
     }
 
     #[test]
