@@ -4309,7 +4309,7 @@ fn walkthrough_opens_sync_folders_from_the_palette() {
     assert!(!b.join("fresh.txt").exists(), "nothing synced");
 }
 
-/// Rotate pages…, Remove pages… and Extract pages… show beside Split PDF… for one PDF and open the pages
+/// Rotate pages…, Remove pages…, Extract pages… and Number pages… show beside Split PDF… for one PDF and open the pages
 /// dialog; nothing is written.
 #[test]
 fn rotate_pdf_pages_opens_its_dialog() {
@@ -4322,9 +4322,15 @@ fn rotate_pdf_pages_opens_its_dialog() {
     assert!(!has(&h, "Rotate pages…"), "not a PDF");
     assert!(!has(&h, "Remove pages…"), "not a PDF");
     assert!(!has(&h, "Extract pages…"), "not a PDF");
+    assert!(!has(&h, "Number pages…"), "not a PDF");
     key(&mut h, NONE, Key::Escape);
     sm(&mut h).tab_mut(0).click("a.pdf", false, false);
-    for item in ["Rotate pages…", "Remove pages…", "Extract pages…"] {
+    for item in [
+        "Rotate pages…",
+        "Remove pages…",
+        "Extract pages…",
+        "Number pages…",
+    ] {
         right_click_row(&mut h, "a.pdf");
         click(&mut h, item);
         assert!(

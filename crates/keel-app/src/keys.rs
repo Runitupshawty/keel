@@ -283,6 +283,7 @@ pub enum Action {
     RotatePdfPages,
     RemovePdfPages,
     ExtractPdfPages,
+    NumberPdfPages,
     InsertPdfPages,
     PdfToImages,
     PdfToText,
