@@ -114,35 +114,23 @@ impl Library {
 
     /// The items in order, as records (gone ones included).
     pub(crate) fn item_refs(&self, id: CollectionId) -> Result<Vec<RecordRef>> {
-        let c = self.shared.db.get()?;
-        let mut stmt = c.prepare(
-            "SELECT source, record FROM collection_item WHERE collection = ?1 ORDER BY pos",
-        )?;
-        let rows = stmt.query_map([id], |r| {
-            Ok(RecordRef {
-                source: SourceId(r.get(0)?),
-                id: r.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        item_refs_in(&*self.shared.db.get()?, id)
     }
 
-    /// Writes the collection's items as exactly `items`, in that order.
-    fn write_items(&self, id: CollectionId, items: &[RecordRef]) -> Result<()> {
+    /// Reads the collection's items, lets `edit` change them, and writes them back, all in
+    /// one immediate transaction: a sync apply (on another thread) adding or taking items
+    /// at the same time cannot lose this change or have its own lost.
+    fn edit_items<T>(
+        &self,
+        id: CollectionId,
+        edit: impl FnOnce(Vec<RecordRef>) -> (Vec<RecordRef>, T),
+    ) -> Result<T> {
         let mut c = self.shared.db.get()?;
-        let tx = c.transaction()?;
-        tx.execute("DELETE FROM collection_item WHERE collection = ?1", [id])?;
-        {
-            let mut ins = tx.prepare(
-                "INSERT OR IGNORE INTO collection_item(collection, source, record, pos)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (pos, r) in items.iter().enumerate() {
-                ins.execute(params![id, r.source.0, r.id, pos as i64])?;
-            }
-        }
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (items, out) = edit(item_refs_in(&tx, id)?);
+        write_items_in(&tx, id, &items)?;
         tx.commit()?;
-        Ok(())
+        Ok(out)
     }
 
     /// Appends records at the end; ones already in the collection stay where they are.
@@ -161,15 +149,16 @@ impl Library {
         records: &[RecordRef],
     ) -> Result<Vec<RecordRef>> {
         self.collection_exists(id)?;
-        let mut items = self.item_refs(id)?;
-        let before = items.len();
-        for r in records {
-            if !items.contains(r) {
-                items.push(r.clone());
+        self.edit_items(id, |mut items| {
+            let before = items.len();
+            for r in records {
+                if !items.contains(r) {
+                    items.push(r.clone());
+                }
             }
-        }
-        self.write_items(id, &items)?;
-        Ok(items.split_off(before))
+            let added = items[before..].to_vec();
+            (items, added)
+        })
     }
 
     /// Takes records out of the collection (never touching the files); returns how many.
@@ -187,12 +176,11 @@ impl Library {
         records: &[RecordRef],
     ) -> Result<Vec<RecordRef>> {
         self.collection_exists(id)?;
-        let (removed, kept): (Vec<RecordRef>, Vec<RecordRef>) = self
-            .item_refs(id)?
-            .into_iter()
-            .partition(|r| records.contains(r));
-        self.write_items(id, &kept)?;
-        Ok(removed)
+        self.edit_items(id, |items| {
+            let (removed, kept): (Vec<RecordRef>, Vec<RecordRef>) =
+                items.into_iter().partition(|r| records.contains(r));
+            (kept, removed)
+        })
     }
 
     /// Moves `records` (in their collection order) to just before `before`, or to the end
@@ -205,15 +193,15 @@ impl Library {
         before: Option<&RecordRef>,
     ) -> Result<()> {
         self.collection_exists(id)?;
-        let (moved, mut rest): (Vec<RecordRef>, Vec<RecordRef>) = self
-            .item_refs(id)?
-            .into_iter()
-            .partition(|r| records.contains(r));
-        let at = before
-            .and_then(|b| rest.iter().position(|r| r == b))
-            .unwrap_or(rest.len());
-        rest.splice(at..at, moved);
-        self.write_items(id, &rest)
+        self.edit_items(id, |items| {
+            let (moved, mut rest): (Vec<RecordRef>, Vec<RecordRef>) =
+                items.into_iter().partition(|r| records.contains(r));
+            let at = before
+                .and_then(|b| rest.iter().position(|r| r == b))
+                .unwrap_or(rest.len());
+            rest.splice(at..at, moved);
+            (rest, ())
+        })
     }
 
     /// The collection's files and folders in its order. Items whose record is gone (its
@@ -240,6 +228,32 @@ impl Library {
         }
         Ok(hits)
     }
+}
+
+/// The collection's items in order, as records (gone ones included).
+fn item_refs_in(c: &rusqlite::Connection, id: CollectionId) -> Result<Vec<RecordRef>> {
+    let mut stmt =
+        c.prepare("SELECT source, record FROM collection_item WHERE collection = ?1 ORDER BY pos")?;
+    let rows = stmt.query_map([id], |r| {
+        Ok(RecordRef {
+            source: SourceId(r.get(0)?),
+            id: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Writes the collection's items as exactly `items`, in that order.
+fn write_items_in(tx: &rusqlite::Transaction, id: CollectionId, items: &[RecordRef]) -> Result<()> {
+    tx.execute("DELETE FROM collection_item WHERE collection = ?1", [id])?;
+    let mut ins = tx.prepare(
+        "INSERT OR IGNORE INTO collection_item(collection, source, record, pos)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (pos, r) in items.iter().enumerate() {
+        ins.execute(params![id, r.source.0, r.id, pos as i64])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
