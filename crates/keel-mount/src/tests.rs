@@ -556,6 +556,9 @@ struct Gated {
     inner: Arc<keel_vfs::CloudProvider>,
     hold_read: std::sync::atomic::AtomicBool,
     hold_rename: std::sync::atomic::AtomicBool,
+    /// Whole-file reads and range reads served.
+    reads: std::sync::atomic::AtomicUsize,
+    ranges: std::sync::atomic::AtomicUsize,
     entered: crossbeam_channel::Sender<&'static str>,
     gate: crossbeam_channel::Receiver<()>,
 }
@@ -587,7 +590,18 @@ impl keel_vfs::Provider for Gated {
     }
     fn read(&self, p: &VPath) -> anyhow::Result<Box<dyn Read + Send>> {
         self.wait(&self.hold_read, "read");
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.read(p)
+    }
+    fn read_range(
+        &self,
+        p: &VPath,
+        offset: u64,
+        len: u64,
+    ) -> anyhow::Result<Option<Box<dyn Read + Send>>> {
+        self.ranges
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.read_range(p, offset, len)
     }
     fn write(&self, p: &VPath) -> anyhow::Result<Box<dyn Write + Send>> {
         self.inner.write(p)
@@ -638,6 +652,8 @@ fn gated(f: &Fixture) -> (SourceId, Gate) {
         inner: cloud,
         hold_read: false.into(),
         hold_rename: false.into(),
+        reads: 0.into(),
+        ranges: 0.into(),
         entered: entered_tx,
         gate,
     });
@@ -1061,4 +1077,94 @@ fn a_truncating_write_keeps_the_files_mode() {
         let now = fs::metadata(&a).unwrap().permissions().mode() & 0o777;
         assert_eq!(now, mode, "{now:o}");
     }
+}
+
+#[test]
+fn rename_over_an_existing_name_in_another_case_replaces_it() {
+    let f = fixture();
+    let (id, mem) = memory_source(&f);
+    mem.put("/srv/docs/Report.txt", "old");
+    mem.put("/srv/docs/tmp", "new");
+    // Served on Windows: case folding over a case-sensitive source.
+    let m = mount_fs(&f, &id, "", true);
+    assert!(m.map().fold_case);
+    m.rename(&mp("docs/tmp"), &mp("docs/report.txt"), true)
+        .unwrap();
+    let mut files = mem.files();
+    files.retain(|(p, _)| p.contains("/docs/"));
+    assert_eq!(
+        files,
+        vec![
+            ("/srv/docs/Report.txt".to_owned(), b"new".to_vec()),
+            ("/srv/docs/a.txt".to_owned(), b"0123456789".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn rename_onto_a_file_being_written_in_another_case_is_refused() {
+    let f = fixture();
+    let (id, mem) = memory_source(&f);
+    mem.put("/srv/docs/A.TXT", "upper");
+    mem.put("/srv/docs/b.txt", "bee");
+    let m = mount_fs(&f, &id, "", true);
+    let (w, _) = m.open(&mp("docs/A.TXT"), true, false).unwrap();
+    m.write(w, 0, b"W").unwrap();
+    assert_eq!(
+        m.rename(&mp("docs/b.txt"), &mp("docs/a.txt"), true)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    m.release(w).unwrap();
+    assert_eq!(mem.get("/srv/docs/b.txt").unwrap(), b"bee");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_parent_folder_is_not_followed() {
+    let f = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(outside.path(), f.files.path().join("docs/linkdir")).unwrap();
+    let id = indexed(&f);
+    let m = mount_fs(&f, &id, "", false);
+    assert!(!m.map().fold_case);
+    assert_eq!(
+        m.lookup(&mp("docs/linkdir/secret.txt")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        m.open(&mp("docs/linkdir/secret.txt"), false, false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert!(m.create(&mp("docs/linkdir/new.txt")).is_err());
+    assert_eq!(on_disk(outside.path()), vec!["secret.txt"]);
+}
+
+#[test]
+fn remote_reads_use_ranges_when_the_provider_has_them() {
+    use keel_vfs::Provider;
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = fixture();
+    let (id, (g, _, _)) = gated(&f);
+    let data: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+    let big = VPath::parse("cloud://mem/").unwrap().join("Docs/big.bin");
+    let mut w = g.inner.write(&big).unwrap();
+    w.write_all(&data).unwrap();
+    w.flush().unwrap();
+    drop(w);
+    let m = mount_fs(&f, &id, "", false);
+    let (h, _) = m.open(&mp("Docs/big.bin"), false, false).unwrap();
+    let mut buf = [0; 10];
+    let end = data.len() as u64 - 10;
+    assert_eq!(m.read(h, end, &mut buf).unwrap(), 10);
+    assert_eq!(&buf, &data[data.len() - 10..]);
+    assert_eq!(m.read(h, 0, &mut buf).unwrap(), 10);
+    assert_eq!(&buf, &data[..10]);
+    m.release(h).unwrap();
+    assert_eq!(g.reads.load(SeqCst), 0, "no whole-file read");
+    assert_eq!(g.ranges.load(SeqCst), 2);
 }

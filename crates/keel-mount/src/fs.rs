@@ -272,7 +272,8 @@ impl MountFs {
                 let readonly = self.read_only();
                 let mut out: Vec<DirEntry> = entries
                     .into_iter()
-                    .filter(|e| e.kind != Kind::Symlink)
+                    // Links are not followed (a link to a folder would lead out of the mount).
+                    .filter(|e| e.kind != Kind::Symlink && !e.is_link)
                     .map(|e| DirEntry {
                         name: e.name,
                         attr: Attr {
@@ -314,13 +315,19 @@ impl MountFs {
         self.writes.lock().get(&self.map.key(p)).cloned()
     }
 
-    /// The writes at or below `p`.
+    /// The writes at or below `p`, compared by key (A.TXT and a.txt are one file on a
+    /// case-folding mount).
     fn pending_within(&self, p: &MountPath) -> Vec<Arc<Pending>> {
+        let base = self.map.key(p);
         self.writes
             .lock()
-            .values()
-            .filter(|w| w.path.lock().within(p))
-            .cloned()
+            .iter()
+            .filter(|(k, _)| {
+                base.is_empty()
+                    || **k == base
+                    || k.strip_prefix(&base).is_some_and(|r| r.starts_with('/'))
+            })
+            .map(|(_, w)| Arc::clone(w))
             .collect()
     }
 
@@ -412,13 +419,16 @@ impl MountFs {
         if !self.map.shown(p.name()) {
             return Err(not_found());
         }
+        // The parent first: a stat of the whole path would follow a link in a parent folder.
+        let (parent, parent_attr) = self.lookup_source(&parent)?;
         // Exact name first (one stat), then the folder's listing (case folding, offline).
-        if !self.map.fold_case && !self.offline() {
+        if parent_attr.is_dir && !self.map.fold_case && !self.offline() {
             if let Ok(provider) = self.provider() {
-                match provider.stat(&self.map.vpath(p)).map_err(io_err) {
-                    Ok(e) if e.kind != Kind::Symlink => {
+                let p = parent.join(p.name())?;
+                match provider.stat(&self.map.vpath(&p)).map_err(io_err) {
+                    Ok(e) if e.kind != Kind::Symlink && !e.is_link => {
                         return Ok((
-                            p.clone(),
+                            p,
                             Attr {
                                 is_dir: e.kind == Kind::Dir,
                                 size: e.size,
@@ -433,7 +443,6 @@ impl MountFs {
                 }
             }
         }
-        let (parent, _) = self.lookup_source(&parent)?;
         let entries = self.list(&parent)?;
         let found = entries
             .iter()
@@ -681,11 +690,22 @@ impl MountFs {
         if let Some(local) = target.to_local_path() {
             return read_local(&local, offset, buf);
         }
-        if o.cursor.as_ref().is_none_or(|c| c.pos > offset) {
-            o.cursor = Some(Cursor {
-                reader: provider.read(&target).map_err(io_err)?,
-                pos: 0,
-            });
+        if o.cursor.as_ref().is_none_or(|c| c.pos != offset) {
+            // A provider that reads ranges starts at `offset`; others reopen at 0 or skip.
+            if let Some(reader) = provider
+                .read_range(&target, offset, u64::MAX - offset)
+                .map_err(io_err)?
+            {
+                o.cursor = Some(Cursor {
+                    reader,
+                    pos: offset,
+                });
+            } else if o.cursor.as_ref().is_none_or(|c| c.pos > offset) {
+                o.cursor = Some(Cursor {
+                    reader: provider.read(&target).map_err(io_err)?,
+                    pos: 0,
+                });
+            }
         }
         let c = o.cursor.as_mut().expect("cursor");
         if c.pos < offset {
@@ -881,11 +901,16 @@ impl MountFs {
             return Err(io::Error::from(io::ErrorKind::NotADirectory));
         }
         let to = to_parent.join(to.name())?;
-        let (src, dst) = (self.map.vpath(&from), self.map.vpath(&to));
         let existing = self.lookup(&to).ok();
         let same = existing
             .as_ref()
             .is_some_and(|(p, _)| self.map.key(p) == self.map.key(&from));
+        // Replacing a name spelled differently replaces it under its own spelling (no twin).
+        let to = match &existing {
+            Some((p, _)) if !same => p.clone(),
+            _ => to,
+        };
+        let (src, dst) = (self.map.vpath(&from), self.map.vpath(&to));
         match existing {
             Some((_, a)) if !same => {
                 if !replace || attr.is_dir || a.is_dir {
