@@ -586,13 +586,52 @@ fn insert_pages_refuses_a_position_past_the_end_and_writes_nothing() {
     let out = dir.path().join("out.pdf");
     assert_eq!(
         insert_pages(&base, &other, 3, None, &out),
-        Err("page 3 is past the end (the PDF has 2 pages)".into())
+        Err(format!(
+            "{}: --at 3 is past the end (it has 2 pages)",
+            base.display()
+        ))
     );
     assert_eq!(
         insert_pages(&base, &other, 1, Some("1,9"), &out),
-        Err("page 9 is past the end (the PDF has 2 pages)".into())
+        Err(format!(
+            "{}: --pages: page 9 is past the end (the PDF has 2 pages)",
+            other.display()
+        ))
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn insert_pages_names_the_base_pdf_for_a_bad_at() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (base, other) = (dir.path().join("base.pdf"), dir.path().join("other.pdf"));
+    pdf(&base, "Xray", 3);
+    pdf(&other, "Yankee", 3);
+    let out = dir.path().join("out.pdf");
+    let error = insert_pages(&base, &other, 5, None, &out).unwrap_err();
+    assert!(error.contains("base.pdf"), "{error}");
+    assert!(error.contains("--at"), "{error}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn insert_pages_names_the_other_pdf_for_a_bad_pages_entry() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (base, other) = (dir.path().join("base.pdf"), dir.path().join("other.pdf"));
+    pdf(&base, "Xray", 3);
+    pdf(&other, "Yankee", 3);
+    let out = dir.path().join("out.pdf");
+    let error = insert_pages(&base, &other, 1, Some("5"), &out).unwrap_err();
+    assert!(error.contains("other.pdf"), "{error}");
+    assert!(error.contains("--pages"), "{error}");
+    assert!(!error.contains("base.pdf"), "{error}");
+    assert!(!out.exists());
 }
 
 #[test]
