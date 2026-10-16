@@ -18,7 +18,8 @@ fn concat_line(path: &Path) -> Option<String> {
 }
 
 /// What must match between clips for a stream copy: per stream, its kind and codec, plus
-/// the picture size for video and the sample rate and channels for audio.
+/// the picture size for video and the sample rate and channels for audio. Cover art and data
+/// tracks (camera timecode) are left out: the join does not copy them.
 fn streams(v: &serde_json::Value) -> Vec<String> {
     let streams = v["streams"]
         .as_array()
@@ -26,6 +27,9 @@ fn streams(v: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default();
     streams
         .iter()
+        .filter(|s| {
+            s["codec_type"] != "data" && s["disposition"]["attached_pic"].as_i64() != Some(1)
+        })
         .map(|s| {
             let f = |key: &str| match &s[key] {
                 serde_json::Value::String(t) => t.clone(),
@@ -68,6 +72,33 @@ fn reserve_output(first: &Path) -> std::io::Result<PathBuf> {
             .open(&p)
         {
             Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("unbounded names")
+}
+
+/// Writes the concat `list` to a new file in the temp folder: it holds absolute paths, so its
+/// place does not matter, and a long output name cannot make its name too long.
+fn write_list(list: &str) -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir();
+    for n in 0.. {
+        let p = dir.join(format!("keel-join-{}-{n}.txt", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+        {
+            Ok(mut f) => {
+                return match f.write_all(list.as_bytes()) {
+                    Ok(()) => Ok(p),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&p);
+                        Err(e)
+                    }
+                };
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -141,18 +172,8 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
     let output = reserve_output(&src[0])
         .with_context(|| format!("Could not create the output for {}", src[0].display()))?;
     let out_name = name_of(&output);
-    let list_path = output.with_file_name(format!(".{out_name}.keel-join.txt"));
-    let mut made_list = false;
     let result = (|| -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&list_path)
-            .context("Could not write the list of files to join")?;
-        made_list = true;
-        file.write_all(list.as_bytes())
-            .context("Could not write the list of files to join")?;
-        drop(file);
+        let list_path = write_list(&list).context("Could not write the list of files to join")?;
         let n = src.len();
         progress.current = format!("Joining {n} files");
         report(progress.clone());
@@ -162,21 +183,28 @@ pub fn run(src: &[PathBuf], report: &dyn Fn(Progress), cancel: &AtomicBool) -> R
             .map(OsString::from)
             .collect();
         args.push(list_path.clone().into());
-        args.extend(
-            ["-map", "0", "-c", "copy", "-progress", "pipe:1", "-nostats"].map(OsString::from),
-        );
+        // `V` is video that is not cover art; data tracks such as timecode are not mapped.
+        let maps = ["-map", "0:V?", "-map", "0:a?", "-map", "0:s?"];
+        let rest = [
+            "-c",
+            "copy",
+            "-ignore_unknown",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+        ];
+        args.extend(maps.into_iter().chain(rest).map(OsString::from));
         args.push(output.clone().into());
-        crate::video_convert::convert(&ffmpeg, &args, cancel, |us| {
+        let joined = crate::video_convert::convert(&ffmpeg, &args, cancel, |us| {
             if total > 0.0 {
                 let percent = (us as f64 / 1e6 / total * 100.0).clamp(0.0, 100.0);
                 progress.current = format!("Joining {n} files ({percent:.0}%)");
                 report(progress.clone());
             }
-        })
-    })();
-    if made_list {
+        });
         let _ = std::fs::remove_file(&list_path);
-    }
+        joined
+    })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&output);
         return Err(e).with_context(|| format!("Could not join into {out_name}"));
@@ -239,6 +267,8 @@ mod tests {
         let v = keel_core::ffprobe_json(&dir.path().join(&name)).unwrap();
         let ms = keel_core::parse_probe(&v).duration_ms.unwrap();
         assert!((1700..=2400).contains(&ms), "{ms} ms");
+        let kinds: Vec<_> = streams(&v).iter().map(|s| s[..5].to_string()).collect();
+        assert_eq!(kinds, ["video", "audio"]);
         assert_eq!(names(dir.path()), ["a - joined.mp4", "a.mp4", "b.mp4"]);
     }
 
@@ -273,6 +303,144 @@ mod tests {
             names(dir.path()),
             ["a - joined 2.mp4", "a - joined.mp4", "a.mp4", "b.mp4"]
         );
+    }
+
+    /// Runs ffmpeg with `args`, making `dir/name`, when ffmpeg is installed.
+    fn make(dir: &Path, name: &str, args: &[&str]) -> Option<PathBuf> {
+        let Some(ffmpeg) = keel_core::find_tool("ffmpeg") else {
+            eprintln!("skipped: ffmpeg is not installed");
+            return None;
+        };
+        let out = dir.join(name);
+        let status = Command::new(ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(args)
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not make {name}");
+        Some(out)
+    }
+
+    #[test]
+    fn streams_skip_cover_art_and_data() {
+        let v = serde_json::json!({"streams": [
+            {"codec_type": "audio", "codec_name": "mp3", "sample_rate": "44100", "channels": 2},
+            {"codec_type": "video", "codec_name": "mjpeg", "width": 300, "height": 300,
+             "disposition": {"attached_pic": 1}},
+            {"codec_type": "video", "codec_name": "h264", "width": 64, "height": 48,
+             "disposition": {"attached_pic": 0}},
+            {"codec_type": "data", "codec_name": "none", "codec_tag_string": "tmcd"},
+        ]});
+        assert_eq!(
+            streams(&v),
+            ["audio mp3 44100 Hz 2 channels", "video h264 64x48"]
+        );
+    }
+
+    #[test]
+    fn join_keeps_going_past_a_timecode_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mov = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=64x48:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-timecode",
+            "00:00:00:00",
+        ];
+        let Some(a) = make(dir.path(), "a.mov", &mov) else {
+            return;
+        };
+        let b = make(dir.path(), "b.mov", &mov).unwrap();
+        let v = keel_core::ffprobe_json(&a).unwrap();
+        assert!(
+            v["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["codec_type"] == "data"),
+            "the test clip has no timecode track"
+        );
+        let name = run(&[a, b], &|_| {}, &AtomicBool::new(false)).unwrap();
+        let v = keel_core::ffprobe_json(&dir.path().join(&name)).unwrap();
+        let ms = keel_core::parse_probe(&v).duration_ms.unwrap();
+        assert!((1700..=2400).contains(&ms), "{ms} ms");
+    }
+
+    #[test]
+    fn join_accepts_audio_with_and_without_cover_art() {
+        let dir = tempfile::tempdir().unwrap();
+        let tone = ["-f", "lavfi", "-i", "sine=frequency=440:duration=1"];
+        let Some(plain) = make(
+            dir.path(),
+            "b.mp3",
+            &[&tone[..], &["-c:a", "libmp3lame"]].concat(),
+        ) else {
+            return;
+        };
+        let cover = make(
+            dir.path(),
+            "cover.png",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=32x32",
+                "-frames:v",
+                "1",
+            ],
+        )
+        .unwrap();
+        let cover_arg = cover.to_str().unwrap();
+        let with_cover = make(
+            dir.path(),
+            "a.mp3",
+            &[
+                &tone[..],
+                &[
+                    "-i",
+                    cover_arg,
+                    "-map",
+                    "0:a",
+                    "-map",
+                    "1:v",
+                    "-c:a",
+                    "libmp3lame",
+                ],
+                &["-c:v", "png", "-disposition:v", "attached_pic"],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::remove_file(&cover).unwrap();
+        let name = run(&[with_cover, plain], &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(name, "a - joined.mp3");
+        assert_eq!(names(dir.path()), ["a - joined.mp3", "a.mp3", "b.mp3"]);
+    }
+
+    #[test]
+    fn join_long_first_name_leaves_no_list_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("{}.mp4", "x".repeat(235));
+        let Some(a) = clip(dir.path(), &long, "64x48") else {
+            return;
+        };
+        let b = clip(dir.path(), "b.mp4", "64x48").unwrap();
+        let name = run(&[a, b], &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(name, format!("{} - joined.mp4", "x".repeat(235)));
+        let mut want = vec![name, long, "b.mp4".to_string()];
+        want.sort();
+        assert_eq!(names(dir.path()), want);
     }
 
     #[test]
