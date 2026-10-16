@@ -310,32 +310,69 @@ pub(crate) fn decode_hex(s: &str) -> Result<String, String> {
 /// Content functions read files in chunks of this many bytes.
 const CONTENT_CHUNK: usize = 1 << 20;
 
+/// Content functions never read more than this many bytes of a file.
+const CONTENT_MAX_BYTES: u64 = 256 << 20;
+
 /// Whether the regular file at `path` holds `needle` (already folded with `fold`) once its
 /// bytes are decoded as `enc` and folded. Folders, special files (FIFOs, devices) and files
-/// that cannot be read never match; an empty needle matches every readable file.
+/// that cannot be read never match; an empty needle matches every readable file. Cloud
+/// placeholders (files whose data is not on this machine: opening one downloads it) and files
+/// over [`CONTENT_MAX_BYTES`] never match and are never opened; a file that grows past that
+/// while it is read stops matching at the cap.
 pub(crate) fn file_contains(path: &str, enc: Encoding, needle: &str, fold: Fold) -> bool {
     // shortcut: the path can become a FIFO between `metadata` and `open` (the open would then
     // block); opening with O_NONBLOCK and checking the handle closes that, upgrade if a source
     // hands over paths an attacker can swap.
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+    // shortcut: `path` is the lossy UTF-8 path keel-query sees, so a file whose name is not
+    // valid Unicode is not found here (the audit's lossy-path / os_path finding); pass the OS
+    // path through Props when such names must be searchable.
+    let Ok(m) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !m.is_file() || placeholder(&m) || m.len() > CONTENT_MAX_BYTES {
         return false;
     }
     let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
-    reader_contains(file, enc, needle, fold, CONTENT_CHUNK)
+    reader_contains(file, enc, needle, fold, CONTENT_CHUNK, CONTENT_MAX_BYTES)
+}
+
+/// Whether `m` is a cloud placeholder whose data is not on this machine (iCloud Drive,
+/// OneDrive and other file providers): reading it would download it.
+fn placeholder(m: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // SF_DATALESS
+        m.st_flags() & 0x4000_0000 != 0
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_OFFLINE, _RECALL_ON_OPEN, _RECALL_ON_DATA_ACCESS
+        m.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = m;
+        false
+    }
 }
 
 /// [`file_contains`] over any reader, `chunk` bytes at a time: each chunk is decoded (an
 /// incomplete UTF-8 or UTF-16 sequence waits for the next one), folded and searched together
-/// with the last (needle length - 1) characters of the previous chunk.
+/// with the last (needle length - 1) characters of the previous chunk. Stops without a
+/// match once `max_bytes` have been read.
 fn reader_contains(
-    mut r: impl Read,
+    r: impl Read,
     enc: Encoding,
     needle: &str,
     fold: Fold,
     chunk: usize,
+    max_bytes: u64,
 ) -> bool {
+    let mut r = r.take(max_bytes);
     if needle.is_empty() {
         return true;
     }
@@ -586,15 +623,45 @@ mod tests {
                 for needle in ["aé🙂", "🙂 ünï", "unicode needle z", "z"] {
                     let n = fold.apply(needle).into_owned();
                     assert!(
-                        reader_contains(bytes, enc, &n, fold, chunk),
+                        reader_contains(bytes, enc, &n, fold, chunk, u64::MAX),
                         "{enc:?} {chunk} {needle}"
                     );
                 }
                 assert!(
-                    !reader_contains(bytes, enc, "needles", fold, chunk),
+                    !reader_contains(bytes, enc, "needles", fold, chunk, u64::MAX),
                     "{enc:?} {chunk}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn content_stops_at_the_byte_cap() {
+        let fold = Fold::default();
+        let text = b"0123456789 needle";
+        let at = |max: u64, chunk: usize| {
+            reader_contains(
+                std::io::Cursor::new(text),
+                Encoding::Utf8,
+                "needle",
+                fold,
+                chunk,
+                max,
+            )
+        };
+        for chunk in [1, 4, 64] {
+            assert!(!at(8, chunk), "{chunk}");
+            assert!(!at(16, chunk), "{chunk}");
+            assert!(at(17, chunk), "{chunk}");
+        }
+    }
+
+    #[test]
+    fn a_plain_file_is_not_a_placeholder() {
+        let p = std::env::temp_dir().join(format!("keel-query-plain-{}", std::process::id()));
+        std::fs::write(&p, b"hello").unwrap();
+        let m = std::fs::metadata(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(!placeholder(&m));
     }
 }

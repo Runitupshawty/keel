@@ -1412,17 +1412,77 @@ impl keel_query::Props for IndexRow<'_> {
         None
     }
     fn date(&self, which: keel_query::DateProp) -> Option<keel_query::Timestamp> {
-        let m = self.meta();
-        let t = match which {
-            keel_query::DateProp::Modified => m.mtime,
-            keel_query::DateProp::Created => m.created,
-            _ => NO_TIME,
-        };
-        (t != NO_TIME).then_some(t)
+        meta_date(self.meta(), which)
     }
     fn attributes(&self) -> Option<u32> {
         Some(self.meta().attrs)
     }
+}
+
+/// The date `which` of an entry with `m`, when known.
+fn meta_date(m: Meta, which: keel_query::DateProp) -> Option<keel_query::Timestamp> {
+    let t = match which {
+        keel_query::DateProp::Modified => m.mtime,
+        keel_query::DateProp::Created => m.created,
+        _ => NO_TIME,
+    };
+    (t != NO_TIME).then_some(t)
+}
+
+/// An index entry copied out of the table, so a query that opens files (`content:`)
+/// evaluates it without holding the index lock.
+struct OwnedRow {
+    slot: u32,
+    path: String,
+    /// Where the name (the path's last component) starts in `path`.
+    name_start: usize,
+    meta: Meta,
+}
+
+impl OwnedRow {
+    fn hit(&self) -> Hit {
+        Hit {
+            path: keel_vfs::VPath::local(&self.path),
+            is_dir: self.meta.is_dir,
+            size: self.meta.size,
+            modified: time_of(self.meta.mtime),
+            snippet: None,
+        }
+    }
+}
+
+impl keel_query::Props for OwnedRow {
+    fn name(&self) -> &str {
+        &self.path[self.name_start..]
+    }
+    fn path(&self) -> &str {
+        &self.path
+    }
+    fn is_dir(&self) -> bool {
+        self.meta.is_dir
+    }
+    fn size(&self) -> Option<u64> {
+        (!self.meta.is_dir).then_some(self.meta.size)
+    }
+    fn allocated(&self) -> Option<u64> {
+        None
+    }
+    fn date(&self, which: keel_query::DateProp) -> Option<keel_query::Timestamp> {
+        meta_date(self.meta, which)
+    }
+    fn attributes(&self) -> Option<u32> {
+        Some(self.meta.attrs)
+    }
+}
+
+/// Slots a content query copies out of the table per read guard.
+const CONTENT_SLOTS: usize = if cfg!(test) { 8 } else { 4096 };
+
+#[cfg(test)]
+thread_local! {
+    /// Runs before each chunk of a content query is evaluated (the index lock released).
+    pub(crate) static CONTENT_CHUNK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The keel-query options `q`'s switches stand for.
@@ -1443,7 +1503,9 @@ pub(crate) fn query_options(q: &Query) -> keel_query::Options {
 /// A typed `in:` replaces the pane folder and is resolved like [`compile`] resolves it.
 // shortcut: single-threaded and walks every entry, parallelise with Table::par if large
 // indexes are slow.
-fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
+/// A query with content functions opens files, so it runs through [`content_query`] and
+/// never holds the index lock while it does.
+fn full_query(lock: &RwLock<Table>, q: &Query) -> anyhow::Result<Vec<Hit>> {
     use keel_query::Props as _;
     let opts = query_options(q);
     // shortcut: only the first typed `in:` is taken out; a second one stays for keel-query
@@ -1455,6 +1517,10 @@ fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
         return Ok(Vec::new());
     }
     let within = dir.as_deref().map(within_prefix);
+    if parsed.reads_files() {
+        return content_query(lock, q, &parsed, within.as_deref(), max);
+    }
+    let table = &*lock.read();
     let rows = (table.entries.iter().enumerate())
         .filter(|(_, e)| e.live && e.parent != NONE && (!q.folders_only || e.meta.is_dir))
         .map(|(slot, _)| IndexRow {
@@ -1506,6 +1572,109 @@ fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
         .collect())
 }
 
+/// [`full_query`] for a query that opens files: [`CONTENT_SLOTS`] slots at a time, the rows
+/// that pass the cheap filters (live, folders only, the pane folder) are copied out under
+/// the read guard, then the guard is dropped before they are evaluated, so the index keeps
+/// taking changes (its write lock) while files are read. Results are by path like
+/// [`full_query`]'s; an entry moved to another slot between chunks can be missed or seen
+/// twice, as with any walk of a changing tree.
+fn content_query(
+    lock: &RwLock<Table>,
+    q: &Query,
+    parsed: &keel_query::Query,
+    within: Option<&str>,
+    max: usize,
+) -> anyhow::Result<Vec<Hit>> {
+    let mut pass = parsed.set_pass();
+    // With set functions: every match, the pass's handles index it.
+    let mut kept: Vec<OwnedRow> = Vec::new();
+    // Without: the best `max` matches by (lowercase path, slot), and their rows.
+    let mut best = std::collections::BinaryHeap::with_capacity(max + 1);
+    let mut best_rows: HashMap<u32, OwnedRow> = HashMap::new();
+    let mut start = 0;
+    'chunks: loop {
+        let rows: Vec<OwnedRow> = {
+            let table = lock.read();
+            if start >= table.entries.len() {
+                break;
+            }
+            let end = (start + CONTENT_SLOTS).min(table.entries.len());
+            (start..end)
+                .filter(|&slot| {
+                    let e = &table.entries[slot];
+                    e.live && e.parent != NONE && (!q.folders_only || e.meta.is_dir)
+                })
+                .filter_map(|slot| {
+                    let slot = slot as u32;
+                    let path = (table.path_of(slot))
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if within
+                        .is_some_and(|w| !path.replace('\\', "/").to_lowercase().starts_with(w))
+                    {
+                        return None;
+                    }
+                    let e = &table.entries[slot as usize];
+                    let name = table.name_of(e);
+                    let name_start = if path.ends_with(name) {
+                        path.len() - name.len()
+                    } else {
+                        path.rfind(std::path::MAIN_SEPARATOR).map_or(0, |i| i + 1)
+                    };
+                    Some(OwnedRow {
+                        slot,
+                        path,
+                        name_start,
+                        meta: e.meta,
+                    })
+                })
+                .collect()
+        };
+        start += CONTENT_SLOTS;
+        #[cfg(test)]
+        CONTENT_CHUNK_HOOK.with_borrow_mut(|h| h.as_mut().map(|h| h()));
+        for r in rows {
+            if !parsed.matches(&r) {
+                continue;
+            }
+            match &mut pass {
+                Some(p) => {
+                    let more = p.push(kept.len() as u64, &r, None)?;
+                    kept.push(r);
+                    if !more {
+                        break 'chunks;
+                    }
+                }
+                None => {
+                    best.push((r.path.to_ascii_lowercase(), r.slot));
+                    best_rows.insert(r.slot, r);
+                    if best.len() > max {
+                        if let Some((_, slot)) = best.pop() {
+                            best_rows.remove(&slot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(match pass {
+        Some(p) => {
+            let mut found: Vec<(String, usize)> = (p.finish().into_iter())
+                .map(|h| (kept[h as usize].path.to_ascii_lowercase(), h as usize))
+                .collect();
+            if found.len() > max {
+                found.select_nth_unstable(max - 1);
+                found.truncate(max);
+            }
+            found.sort_unstable();
+            found.into_iter().map(|(_, i)| kept[i].hit()).collect()
+        }
+        None => (best.into_sorted_vec().into_iter())
+            .filter_map(|(_, slot)| best_rows.get(&slot).map(OwnedRow::hit))
+            .collect(),
+    })
+}
+
 /// Absolute, resolved (macOS reports `/private/var/...` for `/var/...`), sorted, and
 /// without roots that sit inside another root.
 pub(crate) fn normalize_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -1553,7 +1722,7 @@ impl Searcher for WalkIndexSearcher {
             self.status().unwrap_or_else(|| "index not ready".into())
         );
         if needs_query(q) {
-            return full_query(&self.shared.table.read(), q);
+            return full_query(&self.shared.table, q);
         }
         let matcher = compile(q)?;
         let table = self.shared.table.read();

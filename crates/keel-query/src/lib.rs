@@ -188,6 +188,7 @@ pub struct Query {
     root: eval::Node,
     env: Arc<eval::Env>,
     sets: Option<Arc<set::SetSpec>>,
+    reads_files: bool,
 }
 
 impl fmt::Debug for Query {
@@ -216,6 +217,13 @@ impl Query {
     /// then the matching items go through [`Query::set_pass`].
     pub fn has_set_functions(&self) -> bool {
         self.sets.is_some()
+    }
+
+    /// Whether evaluating the query opens files: it has a content function (`content:`,
+    /// `utf8content:`, `utf16content:`, `utf16becontent:`, `ansicontent:`), typed or from a
+    /// macro.
+    pub fn reads_files(&self) -> bool {
+        self.reads_files
     }
 
     /// A pass for the query's set functions, or `None` when it has none: push every item
@@ -285,20 +293,54 @@ pub fn compile(mut ast: Ast, opts: &Options) -> Result<Query, Error> {
     let mut filter = ast.clone();
     set::take(&mut filter.expr, true, &mut terms)?;
     let sets = set::compile(&terms, &env)?.map(Arc::new);
-    let root = eval::Compiler {
+    let compiler = eval::Compiler {
         env: &env,
         substituted: false,
-    }
-    .ast(&filter)?;
+        reads_files: Default::default(),
+    };
+    let root = compiler.ast(&filter)?;
+    let reads_files = compiler.reads_files.get();
     Ok(Query {
         ast,
         root,
         env,
         sets,
+        reads_files,
     })
 }
 
 /// Keel's built-in type description for an item (`Text Document`, `File folder`, `XYZ File`).
 pub fn builtin_type(item: &dyn Props) -> String {
     eval::builtin_type(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_files_only_with_content_functions() {
+        let mut opts = Options::default();
+        opts.macros
+            .insert("mine".into(), "ansicontent:secret".into());
+        let reads = |text: &str| parse(text, &opts).unwrap().reads_files();
+        for text in [
+            "content:x",
+            "a | utf8content:y",
+            "!utf16content:z",
+            "utf16becontent:z dupe:size",
+            "content:$name:",
+            "mine:",
+        ] {
+            assert!(reads(text), "{text}");
+        }
+        for text in [
+            "ext:pdf size:>1mb",
+            "content.txt",
+            "dupe:size",
+            "\"content:x\"",
+        ] {
+            assert!(!reads(text), "{text}");
+        }
+    }
 }

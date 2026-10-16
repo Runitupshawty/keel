@@ -315,6 +315,8 @@ pub(crate) struct Compiler<'e> {
     pub env: &'e Env,
     /// Compiling a substituted copy: `$` is text now.
     pub substituted: bool,
+    /// Set once a term that reads file contents (`content:` and its encodings) is compiled.
+    pub reads_files: std::cell::Cell<bool>,
 }
 
 impl Compiler<'_> {
@@ -343,6 +345,14 @@ impl Compiler<'_> {
     }
 
     pub fn term(&self, t: &Term) -> Result<Node, Error> {
+        if matches!(
+            t.function.as_ref().map(|f| f.kind),
+            Some(FnKind::Content(_))
+        ) {
+            // Also when `$` makes it a per-item (dynamic) leaf: that compiles a Content leaf
+            // later.
+            self.reads_files.set(true);
+        }
         let s = settings(&t.modifiers, &self.env.opts);
         let dynamic = !self.substituted
             && !s.no_substitute
@@ -1427,6 +1437,7 @@ impl Test {
                 let c = Compiler {
                     env,
                     substituted: true,
+                    reads_files: Default::default(),
                 };
                 c.term(&t).is_ok_and(|n| n.eval(p, env, ctx))
             }

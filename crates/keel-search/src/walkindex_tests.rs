@@ -2,6 +2,8 @@ use super::*;
 use crate::folder_index;
 use crate::index_settings::{ExcludeSettings, Schedule};
 use crate::schedule::fake::FakeClock;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
 
 struct Dirs {
@@ -1022,4 +1024,65 @@ fn merged_full_query_results_rank_by_path() {
     let merged = merge_hits(&query, vec![hit("/b/report.pdf"), hit("/a/my report.pdf")]);
     let got: Vec<String> = merged.iter().map(|h| h.path.display()).collect();
     assert_eq!(got, ["/a/my report.pdf", "/b/report.pdf"]);
+}
+
+#[test]
+fn content_query_over_the_index_finds_file_text() {
+    let d = Dirs::new();
+    for i in 0..20 {
+        d.file(&format!("a/plain{i}.txt"), b"nothing here");
+    }
+    d.file("a/deep/hit.txt", b"a needle in it");
+    d.file("b/other.txt", b"another needle");
+    std::fs::create_dir_all(d.root.join("a/needle folder")).unwrap();
+    let s = d.open();
+    assert_eq!(names(&s, &q("content:needle")), ["hit.txt", "other.txt"]);
+    // Both hits hold 14 bytes.
+    assert_eq!(
+        names(&s, &q("content:needle dupe:size")),
+        ["hit.txt", "other.txt"]
+    );
+    assert_eq!(
+        names(&s, &q("content:needle count:1")),
+        ["hit.txt"],
+        "set functions see content matches"
+    );
+    let pane = Query {
+        within: Some(d.root.join("a")),
+        ..q("content:needle")
+    };
+    assert_eq!(paths(&s, &pane), [d.root.join("a/deep/hit.txt")]);
+    let folders = Query {
+        folders_only: true,
+        ..q("needle | content:needle")
+    };
+    assert_eq!(names(&s, &folders), ["needle folder"]);
+}
+
+#[test]
+fn content_query_lets_the_index_take_its_write_lock() {
+    let d = Dirs::new();
+    // More entries than one chunk of CONTENT_SLOTS (8 in tests).
+    for i in 0..30 {
+        d.file(
+            &format!("f{i:02}.txt"),
+            if i == 17 { b"needle" } else { b"hay" },
+        );
+    }
+    let s = d.open();
+    let shared = s.shared.clone();
+    let chunks = Rc::new(Cell::new(0));
+    let seen = chunks.clone();
+    CONTENT_CHUNK_HOOK.with_borrow_mut(|h| {
+        *h = Some(Box::new(move || {
+            // The query holds no guard here, so the writer gets in (a held read guard on
+            // this thread would make this time out).
+            assert!(shared.table.try_write_for(Duration::from_secs(5)).is_some());
+            seen.set(seen.get() + 1);
+        }))
+    });
+    let got = names(&s, &q("content:needle"));
+    CONTENT_CHUNK_HOOK.with_borrow_mut(|h| *h = None);
+    assert_eq!(got, ["f17.txt"]);
+    assert!(chunks.get() > 1, "{} chunks", chunks.get());
 }

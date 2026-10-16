@@ -248,7 +248,10 @@ characters here, not wildcards. It follows the term's case and diacritics settin
 (`case:content:Invoice`). `content:` alone matches every file Keel can read. Only regular files
 are read, from the local disk, in 1 MiB chunks, stopping at the first match; folders, special
 files (pipes, devices) and files that cannot be read never match. Content terms run after every
-other term of the query, so `ext:txt content:invoice` reads only the text files.
+other term of the query, so `ext:txt content:invoice` reads only the text files. Cloud-only
+placeholder files (iCloud Drive, OneDrive files not downloaded) and files over 256 MiB never
+match and are never opened, so a search never downloads them. A file list tab refuses content
+functions: it would open the listed files.
 
 ### Tree functions
 
