@@ -187,54 +187,45 @@ impl Sidebar {
                 ui.separator();
                 spaces_menu(ui, prefs, out);
             };
-            // Each section in the user's order, then a gap; a section with nothing to show
-            // (no collections, bookmarks or tags) is left out, gap and all.
-            for section in prefs.section_order() {
+            // Each drawn section in the user's order, then a gap.
+            let drawn = drawn_sections(prefs, library, ui.ctx());
+            for &section in &drawn {
                 match section {
                     Section::Favorites => {
-                        if header(ui, section, prefs, theme, out, fav_menu) {
+                        if header(ui, section, prefs, &drawn, theme, out, fav_menu) {
                             self.favorites(ui, prefs, current, out);
                         }
                     }
                     Section::Locations => {
-                        if header(ui, section, prefs, theme, out, add_menu) {
+                        if header(ui, section, prefs, &drawn, theme, out, add_menu) {
                             self.locations(ui, current, archives, out);
                         }
                     }
                     Section::Library => {
-                        if header(ui, section, prefs, theme, out, |_, _| ()) {
+                        if header(ui, section, prefs, &drawn, theme, out, |_, _| ()) {
                             crate::library_ui::sidebar(ui, library, current, out);
                         }
                     }
                     // Hand-ordered collections.
                     Section::Collections => {
-                        if !library.is_open() || library.collections.is_empty() {
-                            continue;
-                        }
                         let new = |ui: &mut egui::Ui, out: &mut Vec<Action>| {
                             if ui.button("New collection…").clicked() {
                                 out.push(Action::Library(LibCmd::NewCollection { add: false }));
                                 ui.close_menu();
                             }
                         };
-                        if header(ui, section, prefs, theme, out, new) {
+                        if header(ui, section, prefs, &drawn, theme, out, new) {
                             crate::library_ui::sidebar_collections(ui, library, out);
                         }
                     }
                     // Task 76: bookmarks of searches.
                     Section::Bookmarks => {
-                        if crate::bookmarks::published(ui.ctx()).bookmarks.is_empty() {
-                            continue;
-                        }
-                        if header(ui, section, prefs, theme, out, |_, _| ()) {
+                        if header(ui, section, prefs, &drawn, theme, out, |_, _| ()) {
                             crate::bookmarks::sidebar(ui, out);
                         }
                     }
                     Section::Tags => {
-                        if !library.is_open() || library.tags.is_empty() {
-                            continue;
-                        }
-                        if header(ui, section, prefs, theme, out, |_, _| ()) {
+                        if header(ui, section, prefs, &drawn, theme, out, |_, _| ()) {
                             crate::library_ui::sidebar_tags(ui, library, out);
                         }
                     }
@@ -553,12 +544,30 @@ pub fn gap_at(rows: &[(usize, Rect, Option<VPath>)], y: f32, len: usize) -> usiz
         .map_or(len, |(i, ..)| *i)
 }
 
+/// The sections the sidebar draws, in the user's order: a section with nothing to show (no
+/// collections, bookmarks or tags, or the library closed) is left out.
+pub(crate) fn drawn_sections(
+    prefs: &SidebarSettings,
+    library: &crate::library::LibraryUi,
+    ctx: &egui::Context,
+) -> Vec<Section> {
+    let mut order = prefs.section_order();
+    order.retain(|s| match s {
+        Section::Collections => library.is_open() && !library.collections.is_empty(),
+        Section::Bookmarks => !crate::bookmarks::published(ctx).bookmarks.is_empty(),
+        Section::Tags => library.is_open() && !library.tags.is_empty(),
+        Section::Favorites | Section::Locations | Section::Library => true,
+    });
+    order
+}
+
 /// A section header: its title, and Hide / Show while hovered or focused (a click
 /// toggles). Right-click: Hide / Show and `menu`. Returns whether the section is shown.
 fn header(
     ui: &mut egui::Ui,
     section: Section,
     prefs: &SidebarSettings,
+    drawn: &[Section],
     theme: &Theme,
     out: &mut Vec<Action>,
     menu: impl FnOnce(&mut egui::Ui, &mut Vec<Action>),
@@ -605,14 +614,14 @@ fn header(
             out.push(toggle);
             ui.close_menu();
         }
-        let order = prefs.section_order();
-        let at = order.iter().position(|s| *s == section);
+        // Up / Down skip the sections that are not drawn.
+        let at = drawn.iter().position(|s| *s == section);
         for (up, key, ok) in [
             (true, "sidebar.move_section_up", at.is_some_and(|i| i > 0)),
             (
                 false,
                 "sidebar.move_section_down",
-                at.is_some_and(|i| i + 1 < order.len()),
+                at.is_some_and(|i| i + 1 < drawn.len()),
             ),
         ] {
             if ui.add_enabled(ok, egui::Button::new(tr(key))).clicked() {
@@ -960,7 +969,8 @@ impl AppState {
             }
             SidebarCmd::Toggle(section) => self.settings.sidebar.toggle(section),
             SidebarCmd::MoveSection { section, up } => {
-                self.settings.sidebar.move_section(section, up)
+                let drawn = drawn_sections(&self.settings.sidebar, &self.library, &self.ctx);
+                self.settings.sidebar.move_section(section, up, &drawn)
             }
             SidebarCmd::ResetFavorites => {
                 self.settings.sidebar.favorites = crate::sidebar_prefs::seeds();
@@ -1217,6 +1227,35 @@ mod tests {
         }
         assert!(s.settings.sidebar.is_hidden(Section::Locations));
         assert_eq!(s.settings.sidebar.section_order()[1], Section::Library);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A new profile draws no Collections, Bookmarks or Tags: Move down on the last drawn
+    /// section does nothing, and a move steps over the sections not drawn.
+    #[test]
+    fn move_section_skips_sections_that_are_not_drawn() {
+        use Section::*;
+        let tmp = std::env::temp_dir().join(format!("keel-sidebar-drawn-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut s = state(&tmp);
+        let drawn = drawn_sections(&s.settings.sidebar, &s.library, &s.ctx);
+        assert_eq!(drawn, [Favorites, Locations, Library]);
+        let mv = |s: &mut AppState, section, up| {
+            s.run(0, Action::Sidebar(SidebarCmd::MoveSection { section, up }))
+        };
+        mv(&mut s, Library, false);
+        assert_eq!(
+            s.settings.sidebar.section_order(),
+            Section::ALL,
+            "last drawn"
+        );
+        s.settings.sidebar.order = vec![Favorites, Collections, Locations, Library];
+        mv(&mut s, Library, true);
+        let order = s.settings.sidebar.section_order();
+        assert_eq!(order[..4], [Favorites, Collections, Library, Locations]);
+        mv(&mut s, Library, true);
+        let order = s.settings.sidebar.section_order();
+        assert_eq!(order[..4], [Library, Collections, Favorites, Locations]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -162,6 +162,7 @@ pub struct SidebarSettings {
     #[serde(deserialize_with = "lenient")]
     pub order: Vec<Section>,
     /// The active Space's name; "" = the default Favorites list.
+    #[serde(deserialize_with = "lenient_name")]
     pub space: String,
     /// The Spaces not shown now (the default list, named "", is here while another is
     /// active).
@@ -203,11 +204,18 @@ pub fn seeds() -> Vec<Favorite> {
         .collect()
 }
 
-/// The items of an array that parse; the others are left out (with a log line).
+/// The items of an array that parse; the others are left out (with a log line). A value
+/// that is not an array counts as empty, so it never resets the whole profile.
 fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
     d: D,
 ) -> Result<Vec<T>, D::Error> {
-    let items = Vec::<toml::Value>::deserialize(d)?;
+    let items = match toml::Value::deserialize(d)? {
+        toml::Value::Array(items) => items,
+        other => {
+            tracing::warn!("config.toml [sidebar]: expected a list, skipped {other}");
+            return Ok(Vec::new());
+        }
+    };
     Ok(items
         .into_iter()
         .filter_map(|item| match item.try_into() {
@@ -219,6 +227,29 @@ fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
         })
         .collect())
 }
+
+/// A string; anything else becomes "" (the default list) with a log line.
+fn lenient_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match toml::Value::deserialize(d)? {
+        toml::Value::String(s) => s,
+        other => {
+            tracing::warn!("config.toml [sidebar]: space is not a name, skipped {other}");
+            String::new()
+        }
+    })
+}
+
+/// `base` with the suffix `" (n)"`, the base cut (on a char boundary) so the whole fits the
+/// Space-name limit.
+fn suffixed(base: &str, n: usize) -> String {
+    let suffix = format!(" ({n})");
+    let keep = MAX_SPACE_NAME.saturating_sub(suffix.chars().count());
+    let base: String = base.chars().take(keep).collect();
+    format!("{base}{suffix}")
+}
+
+/// The longest Space name, in characters.
+const MAX_SPACE_NAME: usize = 64;
 
 impl SidebarSettings {
     /// Where `path` already is in Favorites (a pinned folder, or a place resolving to it).
@@ -276,20 +307,34 @@ impl SidebarSettings {
         at
     }
 
-    /// Drops stored Spaces that repeat the active one's name or an earlier one's (a
-    /// hand-edited config), so each name is one list.
-    fn normalize(&mut self) {
+    /// Renames stored Spaces that repeat (in any case) the active one's name or an
+    /// earlier one's (a hand-edited config) to the first free "<name> (2)", "<name> (3)"...;
+    /// a second default list (name "") becomes the first free "Space N". Nothing is
+    /// dropped, and afterwards each name is one list.
+    pub(crate) fn normalize(&mut self) {
+        let mut taken: Vec<String> = (self.spaces.iter().map(|sp| &sp.name))
+            .chain([&self.space])
+            .map(|n| n.to_lowercase())
+            .collect();
         let mut seen = vec![self.space.to_lowercase()];
-        self.spaces.retain(|sp| {
-            let key = sp.name.to_lowercase();
-            let new = !seen.contains(&key);
-            seen.push(key);
-            new
-        });
+        for sp in &mut self.spaces {
+            if seen.contains(&sp.name.to_lowercase()) {
+                let free = |n: &String| !taken.contains(&n.to_lowercase());
+                let name = match sp.name.is_empty() {
+                    true => (1..).map(|n| format!("Space {n}")).find(free),
+                    false => (2..).map(|n| suffixed(&sp.name, n)).find(free),
+                };
+                tracing::warn!("config.toml [sidebar]: a repeated Space name, renamed");
+                sp.name = name.expect("a free number");
+                taken.push(sp.name.to_lowercase());
+            }
+            seen.push(sp.name.to_lowercase());
+        }
     }
 
     /// Every Space's name: "" (the default Favorites) first, then the rest sorted
-    /// case-insensitively, the active one included.
+    /// case-insensitively, the active one included. Each can be passed to `switch_to`
+    /// (names are unique once `normalize` ran, as it does on load and on every change).
     pub fn space_names(&self) -> Vec<String> {
         let mut names: Vec<String> = (self.spaces.iter().map(|sp| &sp.name))
             .chain([&self.space])
@@ -297,7 +342,6 @@ impl SidebarSettings {
             .cloned()
             .collect();
         names.sort_by_key(|n| n.to_lowercase());
-        names.dedup_by_key(|n| n.to_lowercase());
         names.insert(0, String::new());
         names
     }
@@ -342,7 +386,7 @@ impl SidebarSettings {
         if self.space.is_empty()
             || name.is_empty()
             || name != name.trim()
-            || name.chars().count() > 64
+            || name.chars().count() > MAX_SPACE_NAME
         {
             return Err("sidebar.space_name_invalid");
         }
@@ -395,14 +439,19 @@ impl SidebarSettings {
         order
     }
 
-    /// Swaps `s` with the section above (`up`) or below it; nothing at either end.
-    pub fn move_section(&mut self, s: Section, up: bool) {
+    /// Swaps `s` with the nearest section above (`up`) or below it that is drawn
+    /// (`drawn`); sections not drawn keep their place. Nothing at either end.
+    pub fn move_section(&mut self, s: Section, up: bool, drawn: &[Section]) {
         let mut order = self.section_order();
         let Some(i) = order.iter().position(|o| *o == s) else {
             return;
         };
-        let j = if up { i.checked_sub(1) } else { Some(i + 1) };
-        if let Some(j) = j.filter(|j| *j < order.len()) {
+        let shown = |j: &usize| drawn.contains(&order[*j]);
+        let j = match up {
+            true => (0..i).rev().find(shown),
+            false => (i + 1..order.len()).find(shown),
+        };
+        if let Some(j) = j {
             order.swap(i, j);
             self.order = order;
         }
@@ -665,15 +714,109 @@ mod tests {
         assert_eq!(s.space_names(), ["", "Space 1", "Work"]);
         // "Space 2" is free again; "space 1" is taken in any case.
         assert_eq!(s.new_space(), "Space 2");
-        // A hand-edited config repeating the active name keeps one list per name.
+        // A hand-edited config repeating the active name: renamed, not dropped.
         s.spaces.push(Space {
             name: "Space 2".into(),
             favorites: seeds(),
             ..Space::default()
         });
-        assert_eq!(s.space_names(), ["", "Space 1", "Space 2", "Work"]);
         assert!(s.switch_to("Work"));
         assert_eq!(s.spaces.iter().filter(|sp| sp.name == "Space 2").count(), 1);
+        assert!(s.switch_to("Space 2 (2)"));
+        assert_eq!(s.favorites, seeds());
+    }
+
+    #[test]
+    fn duplicate_space_names_are_renamed_not_dropped() {
+        let text = "[sidebar]\nspace = \"work\"\n\
+                    [[sidebar.spaces]]\nname = \"Work\"\n\
+                    [[sidebar.spaces.favorites]]\nplace = \"home\"\n\
+                    [[sidebar.spaces.favorites]]\nplace = \"desktop\"\n";
+        let (s, dropped) = crate::settings::parse_lenient(text).unwrap();
+        assert!(dropped.is_empty());
+        let mut s = s.sidebar;
+        assert_eq!(s.spaces[0].name, "Work (2)");
+        assert_eq!(s.spaces[0].favorites.len(), 2);
+        assert_eq!(s.space_names(), ["", "work", "Work (2)"]);
+        assert!(s.switch_to("Work (2)"));
+        assert_eq!(labels(&s), ["Home", "Desktop"]);
+        // A second default list gets a name; a long name keeps within the limit.
+        let long = "é".repeat(64);
+        let mut s = SidebarSettings {
+            spaces: vec![
+                Space::default(),
+                Space {
+                    name: long.clone(),
+                    ..Space::default()
+                },
+                Space {
+                    name: long.to_uppercase(),
+                    ..Space::default()
+                },
+            ],
+            ..SidebarSettings::default()
+        };
+        s.normalize();
+        assert_eq!(s.spaces[0].name, "Space 1");
+        assert_eq!(s.spaces[1].name, long);
+        assert_eq!(s.spaces[2].name, format!("{} (2)", "É".repeat(60)));
+        assert_eq!(s.spaces.len(), 3);
+    }
+
+    #[test]
+    fn every_listed_space_can_be_switched_to() {
+        let mut s = SidebarSettings {
+            space: "A".into(),
+            spaces: ["a", "", "B", "b", "", "a (2)"]
+                .map(|name| Space {
+                    name: name.into(),
+                    ..Space::default()
+                })
+                .into(),
+            ..SidebarSettings::default()
+        };
+        s.normalize();
+        let names = s.space_names();
+        assert_eq!(names.len(), 7, "{names:?}");
+        for name in &names {
+            assert!(s.switch_to(name), "{name:?} in {names:?}");
+            assert_eq!(&s.space, name);
+            assert_eq!(s.space_names(), names);
+        }
+    }
+
+    #[test]
+    fn a_scalar_where_spaces_belong_keeps_the_rest_of_the_profile() {
+        let text = "theme = \"light\"\n[sidebar]\nspace = 3\nspaces = \"x\"\norder = 3\n\
+                    hidden = \"tags\"\n[[sidebar.favorites]]\nplace = \"home\"\n";
+        let (s, _) = crate::settings::parse_lenient(text).unwrap();
+        assert_eq!(s.theme, "light");
+        assert_eq!(s.sidebar.space, "");
+        assert!(s.sidebar.spaces.is_empty());
+        assert!(s.sidebar.order.is_empty() && s.sidebar.hidden.is_empty());
+        assert_eq!(labels(&s.sidebar), ["Home"]);
+        // Read directly too (no parse_lenient around it).
+        let direct: Settings = toml::from_str(text).unwrap();
+        assert_eq!(direct.sidebar.space, "");
+        assert!(direct.sidebar.spaces.is_empty());
+    }
+
+    #[test]
+    fn move_section_skips_sections_that_are_not_drawn() {
+        use Section::*;
+        let drawn = [Favorites, Locations, Library];
+        let mut s = SidebarSettings {
+            order: vec![Favorites, Collections, Locations, Library],
+            ..SidebarSettings::default()
+        };
+        s.move_section(Favorites, false, &drawn);
+        assert_eq!(s.order[..4], [Locations, Collections, Favorites, Library]);
+        s.move_section(Library, false, &drawn);
+        assert_eq!(s.order[..4], [Locations, Collections, Favorites, Library]);
+        s.move_section(Locations, true, &drawn);
+        assert_eq!(s.order[..4], [Locations, Collections, Favorites, Library]);
+        s.move_section(Library, true, &drawn);
+        assert_eq!(s.order[..4], [Locations, Collections, Library, Favorites]);
     }
 
     #[test]
@@ -736,15 +879,15 @@ mod tests {
     fn moving_a_section_changes_the_order_and_stops_at_the_ends() {
         use Section::*;
         let mut s = SidebarSettings::default();
-        s.move_section(Favorites, true);
-        s.move_section(Tags, false);
+        s.move_section(Favorites, true, &Section::ALL);
+        s.move_section(Tags, false, &Section::ALL);
         assert!(s.order.is_empty(), "nothing moves past an end");
-        s.move_section(Library, true);
+        s.move_section(Library, true, &Section::ALL);
         assert_eq!(
             s.section_order(),
             [Favorites, Library, Locations, Collections, Bookmarks, Tags]
         );
-        s.move_section(Favorites, false);
+        s.move_section(Favorites, false, &Section::ALL);
         assert_eq!(
             s.order,
             [Library, Favorites, Locations, Collections, Bookmarks, Tags]
@@ -757,7 +900,7 @@ mod tests {
         let mut s = SidebarSettings::default();
         s.new_space();
         s.toggle(Locations);
-        s.move_section(Library, true);
+        s.move_section(Library, true, &Section::ALL);
         let space1 = s.section_order();
         assert_eq!(space1[..3], [Favorites, Library, Locations]);
         assert!(s.switch_to(""));

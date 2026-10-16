@@ -467,6 +467,10 @@ pub fn parse_lenient(text: &str) -> Result<(Settings, Vec<String>), String> {
     let bookmarks = entries(&mut table, "bookmarks", &mut dropped);
     let filters = entries(&mut table, "filters", &mut dropped);
     let cleanups = entries(&mut table, "cleanups", &mut dropped);
+    // Spaces that do not parse are named (and the file backed up), never lost silently.
+    let sidebar = table.get_mut("sidebar").and_then(|v| v.as_table_mut());
+    let spaces = sidebar.and_then(|t| t.remove("spaces"));
+    let spaces = take_entries(spaces, "sidebar.spaces", &mut dropped);
     let mut s: Settings = toml::Value::Table(table)
         .try_into()
         .map_err(|e: toml::de::Error| e.to_string())?;
@@ -475,6 +479,8 @@ pub fn parse_lenient(text: &str) -> Result<(Settings, Vec<String>), String> {
     s.bookmarks = bookmarks;
     s.filters = filters;
     s.cleanups = cleanups;
+    s.sidebar.spaces = spaces;
+    s.sidebar.normalize();
     s.devices.migrate();
     // A hand-edited keymap: unknown commands and bad keys are left out, and an essential
     // command (the palette, Esc) never ends up without a key.
@@ -493,7 +499,17 @@ fn entries<T: serde::de::DeserializeOwned>(
     key: &str,
     dropped: &mut Vec<String>,
 ) -> Vec<T> {
-    let items = match table.remove(key) {
+    take_entries(table.remove(key), key, dropped)
+}
+
+/// The valid entries of `value` (the array `[[key]]`, removed from its table); the others
+/// are named in `dropped` by their label or name.
+fn take_entries<T: serde::de::DeserializeOwned>(
+    value: Option<toml::Value>,
+    key: &str,
+    dropped: &mut Vec<String>,
+) -> Vec<T> {
+    let items = match value {
         None => return Vec::new(),
         Some(toml::Value::Array(items)) => items,
         Some(_) => {
@@ -503,9 +519,9 @@ fn entries<T: serde::de::DeserializeOwned>(
     };
     let mut out = Vec::new();
     for (n, item) in items.into_iter().enumerate() {
-        let label = item
-            .get("label")
+        let label = (item.get("label").or_else(|| item.get("name")))
             .and_then(|l| l.as_str())
+            .filter(|l| !l.is_empty())
             .map(str::to_owned);
         match item.try_into() {
             Ok(v) => out.push(v),
@@ -1191,6 +1207,43 @@ label = "nas"
         assert_eq!(dropped, [r#"[[clouds]] "My Box""#, r#"[[remotes]] "nas""#]);
         // Broken TOML is still an error for the whole file.
         assert!(super::parse_lenient("theme = [").is_err());
+    }
+
+    #[test]
+    fn a_bad_space_entry_is_reported_and_backed_up() {
+        let text = r#"
+theme = "light"
+[sidebar]
+space = ""
+[[sidebar.spaces]]
+favorites = []
+[[sidebar.spaces]]
+name = "Work"
+[[sidebar.spaces.favorites]]
+place = "home"
+[[sidebar.spaces]]
+name = 7
+[[sidebar.spaces]]
+name = "Bad"
+hidden = 3
+favorites = [{ place = "home" }, { place = "airdrop" }]
+"#;
+        let (s, dropped) = super::parse_lenient(text).unwrap();
+        assert_eq!(s.theme, "light");
+        let names: Vec<&str> = s.sidebar.spaces.iter().map(|sp| sp.name.as_str()).collect();
+        assert_eq!(names, ["Work", "Bad"]);
+        assert_eq!(s.sidebar.spaces[0].favorites.len(), 1);
+        assert_eq!(s.sidebar.spaces[1].favorites.len(), 1, "bad items skipped");
+        assert_eq!(dropped, ["[[sidebar.spaces]] #1", "[[sidebar.spaces]] #3"]);
+        // A file with a dropped entry is backed up, with a notice.
+        let dir = std::env::temp_dir().join(format!("keel-bad-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        let (_, notice) = Settings::read_from(&path);
+        assert!(notice.is_some());
+        assert!(dir.join("config.toml.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
