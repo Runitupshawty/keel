@@ -231,6 +231,8 @@ fn secs(ms: u64) -> String {
 /// `max_height` caps an MP4's, WebM's or GIF's height (keeping its shape); audio formats ignore it.
 /// The trim's start seeks the input (`-ss` before `-i`), its end limits the output's length.
 /// The edit's turn comes before the scale, so sizes stay even after a 90° swap.
+/// `remux` is the input's ffprobe stream list, used only by MKV; empty when unknown.
+#[allow(clippy::too_many_arguments)]
 pub fn args(
     ffmpeg_has_x264: bool,
     format: Format,
@@ -239,6 +241,7 @@ pub fn args(
     edit: Edit,
     input: &Path,
     output: &Path,
+    remux: &[StreamInfo],
 ) -> Vec<OsString> {
     let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error", "-y"]
         .map(OsString::from)
@@ -368,6 +371,9 @@ pub fn args(
     } else {
         a.extend(rest.iter().map(OsString::from));
     }
+    if format == Format::Mkv {
+        a.extend(mkv_stream_fixes(trim, remux));
+    }
     a.extend(["-progress", "pipe:1", "-nostats"].map(OsString::from));
     a.push(output.into());
     a
@@ -439,13 +445,62 @@ fn makes(format: Format, has: impl Fn(&str) -> bool) -> bool {
     needs(format).iter().all(|name| has(name))
 }
 
-/// What one ffprobe run says about a file; both fields are `None` when ffprobe is missing
-/// or cannot read it.
+/// Subtitle codecs Matroska holds as they are; mov_text is turned into SRT instead.
+const MKV_SUBTITLES: &[&str] = &[
+    "subrip",
+    "ass",
+    "ssa",
+    "webvtt",
+    "text",
+    "hdmv_pgs_subtitle",
+    "dvd_subtitle",
+    "dvb_subtitle",
+];
+
+/// The MKV remux's per-stream exceptions to `-map 0 -c copy`: subtitles Matroska cannot
+/// hold are dropped, MP4 text subtitles become SRT, and a trimmed remux drops cover art,
+/// whose t=0 packet would sit at -start and shift every other stream by the start.
+fn mkv_stream_fixes(trim: Trim, streams: &[StreamInfo]) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    // Position among the output's subtitle streams, which `-c:s:<k>` counts.
+    let mut k = 0;
+    for s in streams {
+        let drop = if s.kind == "subtitle" {
+            s.codec != "mov_text" && !MKV_SUBTITLES.contains(&s.codec.as_str())
+        } else {
+            s.cover && trim.start_ms.is_some()
+        };
+        if drop {
+            a.extend(["-map".into(), format!("-0:{}", s.index).into()]);
+        } else if s.kind == "subtitle" {
+            if s.codec == "mov_text" {
+                a.extend([format!("-c:s:{k}").into(), "srt".into()]);
+            }
+            k += 1;
+        }
+    }
+    a
+}
+
+/// One stream from ffprobe's `streams` list.
+#[derive(Clone, Debug, Default)]
+pub struct StreamInfo {
+    pub index: usize,
+    /// ffprobe's codec_type: video, audio, subtitle, data, attachment.
+    pub kind: String,
+    pub codec: String,
+    /// Attached picture (cover art).
+    pub cover: bool,
+}
+
+/// What one ffprobe run says about a file; the fields are `None` or empty when ffprobe is
+/// missing or cannot read it.
 struct Probe {
     /// Seconds of media.
     duration: Option<f64>,
     /// Whether any stream is a picture (cover art in a music file is not).
     picture: Option<bool>,
+    streams: Vec<StreamInfo>,
 }
 
 /// Probes `input` once, when ffprobe is installed and can read it within keel-core's tool
@@ -455,6 +510,7 @@ fn probe(input: &Path) -> Probe {
         return Probe {
             duration: None,
             picture: None,
+            streams: Vec::new(),
         };
     };
     Probe {
@@ -463,7 +519,26 @@ fn probe(input: &Path) -> Probe {
             .map(|ms| ms as f64 / 1000.0)
             .filter(|d| *d > 0.0),
         picture: has_picture(&v),
+        streams: stream_infos(&v),
     }
+}
+
+/// ffprobe's `streams` list; empty when there is none.
+fn stream_infos(v: &serde_json::Value) -> Vec<StreamInfo> {
+    let Some(streams) = v.get("streams").and_then(|s| s.as_array()) else {
+        return Vec::new();
+    };
+    let text = |s: &serde_json::Value, key: &str| s[key].as_str().unwrap_or_default().to_string();
+    streams
+        .iter()
+        .enumerate()
+        .map(|(i, s)| StreamInfo {
+            index: s["index"].as_u64().map_or(i, |n| n as usize),
+            kind: text(s, "codec_type"),
+            codec: text(s, "codec_name"),
+            cover: s["disposition"]["attached_pic"].as_i64() == Some(1),
+        })
+        .collect()
 }
 
 /// Whether ffprobe's `streams` list a video stream that is not attached cover art; `None`
@@ -741,6 +816,7 @@ pub fn run(
                 })?);
             progress.current = format!("Converting {name}");
             report(progress.clone());
+            let streams = probed.streams;
             let probed = probed.duration;
             let start = trim.start_ms.unwrap_or(0) as f64 / 1000.0;
             // The trimmed length, which ffmpeg's out_time counts up to.
@@ -755,7 +831,7 @@ pub fn run(
             let mut reached = 0u64;
             convert(
                 &ffmpeg,
-                &args(x264, format, max_height, trim, edit, path, out),
+                &args(x264, format, max_height, trim, edit, path, out, &streams),
                 cancel,
                 |us| {
                     reached = reached.max(us);
@@ -1024,6 +1100,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         let mpeg4 = strings(args(
             false,
@@ -1033,6 +1110,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         let m4a = strings(args(
             true,
@@ -1042,6 +1120,7 @@ mod tests {
             Edit::default(),
             i,
             Path::new("out.m4a"),
+            &[],
         ));
         for a in [&x264, &mpeg4, &m4a] {
             assert_eq!(
@@ -1078,6 +1157,7 @@ mod tests {
             Edit::default(),
             i,
             Path::new("out.mp3"),
+            &[],
         ));
         let flac = strings(args(
             true,
@@ -1087,6 +1167,7 @@ mod tests {
             Edit::default(),
             i,
             Path::new("out.flac"),
+            &[],
         ));
         assert!(mp3.windows(2).any(|w| w == ["-c:a", "libmp3lame"]));
         assert!(flac.windows(2).any(|w| w == ["-c:a", "flac"]));
@@ -1114,7 +1195,8 @@ mod tests {
                 Trim::default(),
                 Edit::default(),
                 i,
-                o
+                o,
+                &[]
             ))
             .unwrap(),
             capped
@@ -1127,7 +1209,8 @@ mod tests {
                 Trim::default(),
                 Edit::default(),
                 i,
-                o
+                o,
+                &[]
             ))
             .unwrap(),
             "scale=-2:'min(480,trunc(ih/2)*2)'"
@@ -1140,7 +1223,8 @@ mod tests {
                 Trim::default(),
                 Edit::default(),
                 i,
-                o
+                o,
+                &[]
             ))
             .unwrap(),
             "scale=trunc(iw/2)*2:trunc(ih/2)*2"
@@ -1153,7 +1237,8 @@ mod tests {
                 Trim::default(),
                 Edit::default(),
                 i,
-                o
+                o,
+                &[]
             )),
             None
         );
@@ -1170,6 +1255,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         assert!(a.contains(&"-an".into()));
         assert!(a.windows(2).any(|w| w == ["-map", "0:v:0"]));
@@ -1189,6 +1275,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         let vf = &original[original.iter().position(|s| s == "-vf").unwrap() + 1];
         assert!(vf.contains("scale=trunc(iw/2)*2:trunc(ih/2)*2") && !vf.contains("min("));
@@ -1210,6 +1297,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         let at = |s: &str| a.iter().position(|x| x == s).unwrap();
         assert_eq!(a[at("-ss") + 1], "2.000");
@@ -1295,13 +1383,23 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         assert!(!plain.contains(&"-ss".into()) && !plain.contains(&"-t".into()));
         let both = Trim {
             start_ms: Some(1_500),
             end_ms: Some(4_000),
         };
-        let a = strings(args(true, Format::Mp4, None, both, Edit::default(), i, o));
+        let a = strings(args(
+            true,
+            Format::Mp4,
+            None,
+            both,
+            Edit::default(),
+            i,
+            o,
+            &[],
+        ));
         assert_eq!(
             a[..9],
             [
@@ -1329,6 +1427,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         assert!(!a.contains(&"-ss".into()));
         assert_eq!(a[5..9], ["-i", "in.mkv", "-t", "62.005"]);
@@ -1344,6 +1443,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         assert_eq!(a[5..9], ["-ss", "30.000", "-i", "in.mkv"]);
         assert!(!a.contains(&"-t".into()));
@@ -1360,7 +1460,7 @@ mod tests {
             turn: Turn::Right,
             ..Edit::default()
         };
-        let a = strings(args(true, Format::Png, None, trim, turned, i, o));
+        let a = strings(args(true, Format::Png, None, trim, turned, i, o, &[]));
         let at = |s: &str| a.iter().position(|x| x == s).unwrap();
         assert_eq!(a[at("-ss") + 1], "2.000");
         assert!(at("-ss") < at("-i"));
@@ -1370,9 +1470,18 @@ mod tests {
         assert!(a.contains(&"-an".into()));
         assert_eq!(a[at("-vf") + 1], "transpose=1");
         assert_eq!(a.last().unwrap(), "out.png");
-        let plain = strings(args(true, Format::Png, None, trim, Edit::default(), i, o));
+        let plain = strings(args(
+            true,
+            Format::Png,
+            None,
+            trim,
+            Edit::default(),
+            i,
+            o,
+            &[],
+        ));
         assert!(!plain.contains(&"-vf".into()), "{plain:?}");
-        let small = strings(args(true, Format::Png, Some(480), trim, turned, i, o));
+        let small = strings(args(true, Format::Png, Some(480), trim, turned, i, o, &[]));
         let vf = &small[small.iter().position(|s| s == "-vf").unwrap() + 1];
         assert_eq!(vf, "transpose=1,scale=-1:'min(480,ih)'");
         assert_eq!(Format::Png.extension(), "png");
@@ -1481,7 +1590,16 @@ mod tests {
         // Without ffprobe's duration: ffmpeg exits 0 and the empty file decides.
         let ffmpeg = keel_core::find_tool("ffmpeg").unwrap();
         let out = reserve_output(&clip, Format::Png).unwrap();
-        let a = args(false, Format::Png, None, late, Edit::default(), &clip, &out);
+        let a = args(
+            false,
+            Format::Png,
+            None,
+            late,
+            Edit::default(),
+            &clip,
+            &out,
+            &[],
+        );
         convert(&ffmpeg, &a, &AtomicBool::new(false), |_| {}).unwrap();
         assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
     }
@@ -1549,7 +1667,16 @@ mod tests {
             };
             let out = reserve_output(&clip, Format::M4a).unwrap();
             let mut reached = 0u64;
-            let a = args(false, Format::M4a, None, trim, Edit::default(), &clip, &out);
+            let a = args(
+                false,
+                Format::M4a,
+                None,
+                trim,
+                Edit::default(),
+                &clip,
+                &out,
+                &[],
+            );
             convert(&ffmpeg, &a, &AtomicBool::new(false), |us| {
                 reached = reached.max(us)
             })
@@ -1652,7 +1779,7 @@ mod tests {
                 turn,
                 ..Edit::default()
             };
-            let a = strings(args(true, format, None, Trim::default(), edit, i, o));
+            let a = strings(args(true, format, None, Trim::default(), edit, i, o, &[]));
             a[a.iter().position(|s| s == "-vf").unwrap() + 1].clone()
         };
         assert!(vf(Format::Mp4, Turn::Right).starts_with("transpose=1,scale="));
@@ -1673,7 +1800,7 @@ mod tests {
             (false, Format::Mp4),
             (true, Format::Webm),
         ] {
-            let a = strings(args(x264, format, None, Trim::default(), mute, i, o));
+            let a = strings(args(x264, format, None, Trim::default(), mute, i, o, &[]));
             assert!(a.contains(&"-an".to_string()), "{a:?}");
             assert!(a.contains(&"0:v:0?".to_string()), "{a:?}");
             assert!(
@@ -1694,8 +1821,17 @@ mod tests {
         };
         for format in [Format::M4a, Format::Mp3, Format::Flac, Format::Wav] {
             assert_eq!(
-                args(true, format, None, Trim::default(), edit, i, o),
-                args(true, format, None, Trim::default(), Edit::default(), i, o)
+                args(true, format, None, Trim::default(), edit, i, o, &[]),
+                args(
+                    true,
+                    format,
+                    None,
+                    Trim::default(),
+                    Edit::default(),
+                    i,
+                    o,
+                    &[]
+                )
             );
         }
     }
@@ -1910,6 +2046,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         assert!(a.windows(2).any(|w| w == ["-c:a", "pcm_s16le"]));
         assert!(a.windows(2).any(|w| w == ["-map", "0:a:0"]));
@@ -1930,6 +2067,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         assert_eq!(vf(&a), "scale=-2:'min(720,trunc(ih/2)*2)'");
         for pair in [
@@ -1954,6 +2092,7 @@ mod tests {
             Edit::default(),
             i,
             o,
+            &[],
         ));
         assert_eq!(vf(&original), "scale=trunc(iw/2)*2:trunc(ih/2)*2");
     }
@@ -1966,7 +2105,7 @@ mod tests {
                 ..Edit::default()
             };
             let (i, o) = (Path::new("in.mov"), Path::new("out"));
-            let a = strings(args(x264, format, None, Trim::default(), edit, i, o));
+            let a = strings(args(x264, format, None, Trim::default(), edit, i, o, &[]));
             let at = a.iter().position(|s| s == flag).unwrap();
             assert_eq!(a.iter().filter(|s| *s == flag).count(), 1, "{a:?}");
             a[at + 1].clone()
@@ -1992,8 +2131,17 @@ mod tests {
                 ..Edit::default()
             };
             assert_eq!(
-                args(x264, format, None, Trim::default(), standard, i, o),
-                args(x264, format, None, Trim::default(), Edit::default(), i, o)
+                args(x264, format, None, Trim::default(), standard, i, o, &[]),
+                args(
+                    x264,
+                    format,
+                    None,
+                    Trim::default(),
+                    Edit::default(),
+                    i,
+                    o,
+                    &[]
+                )
             );
         }
         crate::i18n::set("en");
@@ -2013,13 +2161,22 @@ mod tests {
             Format::Wav,
             Format::Gif,
         ] {
-            let standard = args(true, format, None, Trim::default(), Edit::default(), i, o);
+            let standard = args(
+                true,
+                format,
+                None,
+                Trim::default(),
+                Edit::default(),
+                i,
+                o,
+                &[],
+            );
             for quality in Quality::ALL {
                 let edit = Edit {
                     quality,
                     ..Edit::default()
                 };
-                let a = args(true, format, None, Trim::default(), edit, i, o);
+                let a = args(true, format, None, Trim::default(), edit, i, o, &[]);
                 assert_eq!(a, standard, "{format:?} {quality:?}");
             }
         }
@@ -2317,6 +2474,7 @@ mod tests {
             edit,
             i,
             o,
+            &[],
         ));
         let at = |flag: &str, value: &str| a.windows(2).any(|w| w[0] == flag && w[1] == value);
         assert!(at("-map", "0") && at("-c", "copy"), "{a:?}");
@@ -2335,7 +2493,16 @@ mod tests {
             mute: true,
             ..Edit::default()
         };
-        let a = strings(args(true, Format::Mkv, None, Trim::default(), mute, i, o));
+        let a = strings(args(
+            true,
+            Format::Mkv,
+            None,
+            Trim::default(),
+            mute,
+            i,
+            o,
+            &[],
+        ));
         let all = a.windows(2).position(|w| w == ["-map", "0"]).unwrap();
         let audio = a.windows(2).position(|w| w == ["-map", "-0:a"]).unwrap();
         assert!(all < audio, "{a:?}");
@@ -2350,14 +2517,186 @@ mod tests {
             start_ms: Some(1_500),
             end_ms: Some(4_000),
         };
-        let a = strings(args(true, Format::Mkv, None, trim, Edit::default(), i, o));
-        let mp4 = strings(args(true, Format::Mp4, None, trim, Edit::default(), i, o));
+        let a = strings(args(
+            true,
+            Format::Mkv,
+            None,
+            trim,
+            Edit::default(),
+            i,
+            o,
+            &[],
+        ));
+        let mp4 = strings(args(
+            true,
+            Format::Mp4,
+            None,
+            trim,
+            Edit::default(),
+            i,
+            o,
+            &[],
+        ));
         let timing = |a: &[String]| {
             let t = a.iter().position(|s| s == "-t").unwrap();
             (a[..9].to_vec(), a[t..t + 2].to_vec())
         };
         assert_eq!(timing(&a), timing(&mp4));
         assert_eq!(timing(&a).1, ["-t", "2.500"]);
+    }
+
+    fn stream(index: usize, kind: &str, codec: &str, cover: bool) -> StreamInfo {
+        StreamInfo {
+            index,
+            kind: kind.into(),
+            codec: codec.into(),
+            cover,
+        }
+    }
+
+    #[test]
+    fn mkv_args_turn_mov_text_into_srt_and_drop_608() {
+        let (i, o) = (Path::new("in.mp4"), Path::new("out.mkv"));
+        let streams = [
+            stream(0, "video", "h264", false),
+            stream(1, "audio", "aac", false),
+            stream(2, "subtitle", "mov_text", false),
+            stream(3, "subtitle", "eia_608", false),
+            stream(4, "subtitle", "mov_text", false),
+        ];
+        for edit in [
+            Edit::default(),
+            Edit {
+                mute: true,
+                ..Edit::default()
+            },
+        ] {
+            let a = strings(args(
+                true,
+                Format::Mkv,
+                None,
+                Trim::default(),
+                edit,
+                i,
+                o,
+                &streams,
+            ));
+            let at = |flag: &str, value: &str| a.windows(2).any(|w| w[0] == flag && w[1] == value);
+            assert!(
+                at("-map", "-0:3") && at("-c:s:0", "srt") && at("-c:s:1", "srt"),
+                "{a:?}"
+            );
+            assert!(!a.iter().any(|s| s == "-c:s:2"), "{a:?}");
+            assert!(at("-c", "copy") && at("-map", "0"), "{a:?}");
+            assert_eq!(at("-map", "-0:a"), edit.mute, "{a:?}");
+        }
+        // Other formats ignore the stream list.
+        let mp4 = strings(args(
+            true,
+            Format::Mp4,
+            None,
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+            &streams,
+        ));
+        let plain = strings(args(
+            true,
+            Format::Mp4,
+            None,
+            Trim::default(),
+            Edit::default(),
+            i,
+            o,
+            &[],
+        ));
+        assert_eq!(mp4, plain);
+    }
+
+    #[test]
+    fn mkv_trim_args_drop_cover_art() {
+        let (i, o) = (Path::new("in.mp4"), Path::new("out.mkv"));
+        let streams = [
+            stream(0, "video", "h264", false),
+            stream(1, "audio", "aac", false),
+            stream(2, "video", "mjpeg", true),
+        ];
+        let trimmed = Trim {
+            start_ms: Some(3_000),
+            end_ms: None,
+        };
+        let drops = |trim: Trim| {
+            let a = strings(args(
+                true,
+                Format::Mkv,
+                None,
+                trim,
+                Edit::default(),
+                i,
+                o,
+                &streams,
+            ));
+            a.windows(2).any(|w| w == ["-map", "-0:2"])
+        };
+        assert!(drops(trimmed));
+        assert!(!drops(Trim::default()));
+    }
+
+    #[test]
+    fn mkv_args_without_a_probe_are_unchanged() {
+        let (i, o) = (Path::new("in.mp4"), Path::new("out.mkv"));
+        let trim = Trim {
+            start_ms: Some(3_000),
+            end_ms: Some(5_000),
+        };
+        let a = strings(args(
+            true,
+            Format::Mkv,
+            None,
+            trim,
+            Edit::default(),
+            i,
+            o,
+            &[],
+        ));
+        let rest = a.iter().position(|s| s == "-map").unwrap();
+        let progress = a.iter().position(|s| s == "-progress").unwrap();
+        assert_eq!(
+            a[rest..progress],
+            ["-map", "0", "-map", "-0:d?", "-c", "copy"]
+        );
+        // Copied subtitles need no option.
+        let copied = [
+            stream(0, "subtitle", "hdmv_pgs_subtitle", false),
+            stream(1, "subtitle", "subrip", false),
+            stream(2, "subtitle", "ass", false),
+            stream(3, "subtitle", "dvd_subtitle", false),
+        ];
+        let b = strings(args(
+            true,
+            Format::Mkv,
+            None,
+            trim,
+            Edit::default(),
+            i,
+            o,
+            &copied,
+        ));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn stream_infos_reads_ffprobe() {
+        let v = serde_json::json!({"streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "disposition": {"attached_pic": 0}},
+            {"index": 1, "codec_type": "video", "codec_name": "png", "disposition": {"attached_pic": 1}},
+            {"index": 2, "codec_type": "subtitle", "codec_name": "mov_text"}
+        ]});
+        let s = stream_infos(&v);
+        assert_eq!(s.len(), 3);
+        assert!(!s[0].cover && s[1].cover && s[2].kind == "subtitle" && s[2].codec == "mov_text");
+        assert!(stream_infos(&serde_json::json!({})).is_empty());
     }
 
     #[test]
@@ -2433,5 +2772,136 @@ mod tests {
             "{error:#}"
         );
         assert!(!dir.path().join("song - converted 1.mkv").exists());
+    }
+
+    /// ffmpeg and ffprobe, or None (and a skip note) when either is missing.
+    fn tools() -> Option<(PathBuf, PathBuf)> {
+        let (Some(ffmpeg), Some(ffprobe)) = (
+            keel_core::find_tool("ffmpeg"),
+            keel_core::find_tool("ffprobe"),
+        ) else {
+            eprintln!("skipped: ffmpeg or ffprobe is not installed");
+            return None;
+        };
+        Some((ffmpeg, ffprobe))
+    }
+
+    fn to_mkv(src: &Path, trim: Trim) -> Result<()> {
+        run(
+            &[src.to_path_buf()],
+            Format::Mkv,
+            None,
+            trim,
+            Edit::default(),
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn mkv_remux_keeps_mp4_soft_subtitles_as_srt() {
+        let Some((ffmpeg, ffprobe)) = tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let srt = dir.path().join("subs.srt");
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nhello\n").unwrap();
+        let subbed = dir.path().join("subbed.mp4");
+        let status = Command::new(ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(&clip)
+            .arg("-i")
+            .arg(&srt)
+            .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"])
+            .arg(&subbed)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not make the subtitled clip");
+        to_mkv(&subbed, Trim::default()).unwrap();
+        let out = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(dir.path().join("subbed.mkv"))
+            .output()
+            .unwrap();
+        let codecs = String::from_utf8(out.stdout).unwrap();
+        assert!(codecs.lines().any(|l| l.trim() == "subrip"), "{codecs}");
+    }
+
+    #[test]
+    fn a_trimmed_mkv_remux_of_a_clip_with_cover_art_keeps_the_trim() {
+        let Some((ffmpeg, _)) = tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (clip, cover, covered) = (
+            dir.path().join("clip.mp4"),
+            dir.path().join("cover.png"),
+            dir.path().join("covered.mp4"),
+        );
+        let make = |args: &[&str], out: &Path| {
+            let status = Command::new(&ffmpeg)
+                .args(["-v", "error", "-nostdin", "-y"])
+                .args(args)
+                .arg(out)
+                .status()
+                .unwrap();
+            assert!(status.success(), "ffmpeg could not make {}", out.display());
+        };
+        make(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=10:size=160x120:rate=25",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=10",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ],
+            &clip,
+        );
+        make(
+            &["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"],
+            &cover,
+        );
+        make(
+            &[
+                "-i",
+                clip.to_str().unwrap(),
+                "-i",
+                cover.to_str().unwrap(),
+                "-map",
+                "0",
+                "-map",
+                "1",
+                "-c",
+                "copy",
+                "-disposition:v:1",
+                "attached_pic",
+            ],
+            &covered,
+        );
+        let trim = Trim {
+            start_ms: Some(3_000),
+            end_ms: None,
+        };
+        to_mkv(&covered, trim).unwrap();
+        let length = probe(&dir.path().join("covered.mkv")).duration.unwrap();
+        assert!(length < 8.0, "{length}");
     }
 }
