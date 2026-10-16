@@ -49,6 +49,8 @@ pub enum FileListCmd {
     RemoveDuplicates,
     /// Read the active file list tab's rows' sizes, dates and attributes from disk again.
     Update,
+    /// Drop the active file list tab's extra column at this index from the list.
+    RemoveColumn(usize),
 }
 
 pub enum FileListMsg {
@@ -459,6 +461,17 @@ impl AppState {
                     .info(tr("menu.removed_duplicates").replace("{n}", &n.to_string())),
                 Err(key) => self.toasts.error(tr(key)),
             },
+            FileListCmd::RemoveColumn(i) => {
+                let Some(old) = self.tab(p).filelist.clone() else {
+                    return self.toasts.error(tr("menu.not_a_list"));
+                };
+                let Some(name) = old.list().columns.get(i).cloned() else {
+                    return self.toasts.error(tr("menu.no_such_column"));
+                };
+                replace_list(self.tab_mut(p), drop_column(old.list(), i));
+                self.toasts
+                    .info(tr("menu.removed_column").replace("{name}", &name));
+            }
             FileListCmd::Update => {
                 let Some(list) = self.tab(p).filelist.clone() else {
                     return self.toasts.error(tr("menu.not_a_list"));
@@ -707,12 +720,43 @@ fn set_list(tab: &mut Tab, entries: Vec<filelist::Entry>, lossy: Option<String>)
         kind: list.kind,
         lossy,
     };
+    replace_list(tab, list);
+}
+
+/// Replaces `tab`'s file list with `list`, marks it edited and searches it again.
+fn replace_list(tab: &mut Tab, list: FileList) {
+    let Some(old) = tab.filelist.clone() else {
+        return;
+    };
     tab.filelist = Some(Arc::new(
         FileListSearcher::new(old.label(), list).with_cap(LIST_HITS),
     ));
     tab.filelist_edited = true;
     if let TabKind::Search { due, .. } = &mut tab.kind {
         *due = Some(Instant::now());
+    }
+}
+
+/// `list` without its extra column `i` (and each row's value for it); kind and lossiness kept.
+fn drop_column(list: &FileList, i: usize) -> FileList {
+    let mut columns = list.columns.clone();
+    if i < columns.len() {
+        columns.remove(i);
+    }
+    let entries = (list.entries.iter())
+        .map(|e| {
+            let mut e = e.clone();
+            if i < e.extra.len() {
+                e.extra.remove(i);
+            }
+            e
+        })
+        .collect();
+    FileList {
+        columns,
+        entries,
+        kind: list.kind,
+        lossy: list.lossy.clone(),
     }
 }
 
@@ -2043,6 +2087,65 @@ mod tests {
         let tab = state.tab(0);
         assert!(!tab.filelist_edited);
         assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    const OWNERS: &str = "Filename,Comment,Owner\n/nowhere/a.txt,one,ann\n/nowhere/b.txt,two,bob\n";
+
+    #[test]
+    fn removing_a_column_drops_its_values_and_marks_the_list_edited() {
+        let d = Dir::new("rm-col");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        state.run(0, Action::FileList(FileListCmd::RemoveColumn(0)));
+        assert_eq!(last_toast(&state).0, "Removed the column Comment");
+        let tab = state.tab(0);
+        assert!(tab.filelist_edited);
+        let list = tab.filelist.as_ref().unwrap().list();
+        assert_eq!(list.columns, ["Owner"]);
+        let extra: Vec<_> = list.entries.iter().map(|e| e.extra.clone()).collect();
+        assert_eq!(extra, [["ann"], ["bob"]]);
+    }
+
+    #[test]
+    fn saving_after_removing_a_column_writes_without_it() {
+        let d = Dir::new("rm-col-save");
+        let (mut state, path) = opened_text(&d, "owners.csv", OWNERS);
+        state.run(0, Action::FileList(FileListCmd::RemoveColumn(0)));
+        saved(&mut state);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let header = text.lines().next().unwrap();
+        assert!(!header.contains("Comment"), "{header}");
+        assert!(header.contains("Owner"), "{header}");
+        let list = read_file(&path, &Limits::default()).unwrap();
+        assert_eq!(list.columns, ["Owner"]);
+        assert_eq!(list.entries[0].extra, ["ann"]);
+        assert_eq!(list.entries[1].extra, ["bob"]);
+    }
+
+    #[test]
+    fn remove_column_out_of_range_changes_nothing() {
+        let d = Dir::new("rm-col-range");
+        let (mut state, _) = opened_text(&d, "owners.csv", OWNERS);
+        let before = state.tab(0).filelist.clone().unwrap();
+        state.run(0, Action::FileList(FileListCmd::RemoveColumn(5)));
+        assert_eq!(last_toast(&state).1, crate::toast::Level::Error);
+        let tab = state.tab(0);
+        assert!(!tab.filelist_edited);
+        assert!(Arc::ptr_eq(tab.filelist.as_ref().unwrap(), &before));
+    }
+
+    #[test]
+    fn drop_column_keeps_kind_and_lossy_and_short_rows() {
+        let mut list =
+            keel_search::filelist::read(OWNERS.as_bytes(), ListKind::Csv, &Limits::default())
+                .unwrap();
+        list.lossy = Some("why".into());
+        list.entries[1].extra.truncate(1);
+        let out = drop_column(&list, 1);
+        assert_eq!(out.columns, ["Comment"]);
+        assert_eq!(out.entries[0].extra, ["one"]);
+        assert_eq!(out.entries[1].extra, ["two"]);
+        assert_eq!(out.kind, list.kind);
+        assert_eq!(out.lossy.as_deref(), Some("why"));
     }
 
     /// `files` (path, size, modified) as an EFU with a `Tag` column ("keep").
