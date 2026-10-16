@@ -1412,6 +1412,19 @@ fn pdf(cmd: PdfCmd) -> i32 {
             output,
         } => keel_preview::split_pdf(&input, pages.as_deref(), &output)
             .map(|files| files.iter().map(|f| f.display().to_string()).collect()),
+        PdfCmd::Rotate {
+            input,
+            by,
+            pages,
+            output,
+        } => keel_preview::rotate_pdf(&input, pages.as_deref(), by, &output)
+            .map(|n| vec![format!("{} ({n} pages rotated)", output.display())]),
+        PdfCmd::RemovePages {
+            input,
+            pages,
+            output,
+        } => keel_preview::remove_pages(&input, &pages, &output)
+            .map(|n| vec![format!("{} ({n} pages left)", output.display())]),
     };
     match written {
         Ok(lines) => {

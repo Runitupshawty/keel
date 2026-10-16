@@ -225,9 +225,13 @@ Merge and split also work from the command line, with the pdfium that PDF previe
 ```sh
 keel pdf merge a.pdf b.pdf c.pdf -o all.pdf
 keel pdf split report.pdf --pages 1-3,5,7- -o Parts
+keel pdf rotate scan.pdf --by 90 --pages 2,4- -o turned.pdf
+keel pdf remove-pages report.pdf --pages 1,5-6 -o shorter.pdf
 ```
 
 `merge` writes the pages of two or more PDFs, in order, to a new PDF. `split` writes one PDF per range of `--pages` (1-based; `7-` runs to the last page) into an existing folder, named `report - pages 1-3.pdf` and `report - page 5.pdf`; without `--pages` it writes one file per page. Pages are copied whole, nothing is re-rendered. Neither replaces a file: a name that is taken stops the command before anything is written. Each file is written under a `.keel-partial-` name and renamed when complete. A password-protected or unreadable PDF fails with its name. Each written file is printed on a line of its own. Exit codes: 0 ok, 1 failed, 2 usage.
+
+`rotate` writes a copy of a PDF with the pages of `--pages` (every page without it) turned clockwise by `--by` degrees: 90, 180 or 270, anything else is refused. The turn adds to a page's current rotation, so a page already at 90 turned by 90 ends at 180. `remove-pages` writes a copy without the pages of `--pages`, keeping the rest in order; removing every page is refused. Both take the same ranges as `split`, a page listed twice counts once, and both print the new file with the number of pages turned (`turned.pdf (3 pages rotated)`) or left (`shorter.pdf (4 pages left)`). Like merge and split, they never replace a file, the input included: pick a new name for the output.
 
 ## Recycle Bin and Trash
 
