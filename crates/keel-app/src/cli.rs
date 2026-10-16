@@ -602,6 +602,26 @@ pub enum PdfCmd {
         #[arg(short, long, value_name = "OUT")]
         output: PathBuf,
     },
+    /// Write a PDF to a new PDF with text stamped in Helvetica on each page: the pages of
+    /// --pages, else every page.
+    Stamp {
+        input: PathBuf,
+        /// The text to stamp: up to 200 characters the built-in font can draw (Latin-1).
+        #[arg(long)]
+        text: String,
+        /// Page ranges to stamp, 1-based: `1-3,5,7-` (7- runs to the last page).
+        #[arg(long, value_name = "SPEC")]
+        pages: Option<String>,
+        /// Where on the page, as a viewer shows it: top, center or bottom.
+        #[arg(long, default_value = "center", value_parser = ["top", "center", "bottom"])]
+        at: String,
+        /// The text size in points, 4 to 200.
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(4..=200))]
+        size: u32,
+        /// The new PDF.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
     /// Write a PDF to a new PDF without the pages of --pages (at least one page must stay).
     RemovePages {
         input: PathBuf,
@@ -2484,6 +2504,42 @@ mod tests {
                 output: "b.pdf".into()
             })
         );
+        assert_eq!(
+            cmd(&["pdf", "stamp", "a.pdf", "--text", "DRAFT", "-o", "b.pdf"]),
+            Command::Pdf(PdfCmd::Stamp {
+                input: "a.pdf".into(),
+                text: "DRAFT".into(),
+                pages: None,
+                at: "center".into(),
+                size: 24,
+                output: "b.pdf".into()
+            })
+        );
+        assert_eq!(
+            cmd(&[
+                "pdf", "stamp", "a.pdf", "--text", "Copy", "--pages", "2-", "--at", "top",
+                "--size", "12", "-o", "b.pdf"
+            ]),
+            Command::Pdf(PdfCmd::Stamp {
+                input: "a.pdf".into(),
+                text: "Copy".into(),
+                pages: Some("2-".into()),
+                at: "top".into(),
+                size: 12,
+                output: "b.pdf".into()
+            })
+        );
+        // Usage errors: no text, a place or size out of range.
+        assert!(parse(&["pdf", "stamp", "a.pdf", "-o", "b.pdf"]).is_err());
+        let stamp = |flag: &str, value: &str| {
+            parse(&[
+                "pdf", "stamp", "a.pdf", "--text", "x", flag, value, "-o", "b.pdf",
+            ])
+        };
+        assert!(stamp("--at", "left").is_err());
+        assert!(stamp("--size", "3").is_err());
+        assert!(stamp("--size", "201").is_err());
+        assert!(stamp("--size", "200").is_ok());
         assert_eq!(
             cmd(&[
                 "pdf",

@@ -4,7 +4,7 @@
 use keel_core::TEXT_CAPS;
 use keel_preview::{
     extract_pages, extract_text, init_pdfium, insert_pages, merge_pdfs, number_pages, pdf_to_text,
-    preview, remove_pages, rotate_pdf, split_pdf, Preview, Request,
+    preview, remove_pages, rotate_pdf, split_pdf, stamp_pages, Preview, Request,
 };
 use keel_vfs::{Entry, Kind, VPath};
 use std::path::{Path, PathBuf};
@@ -880,4 +880,132 @@ fn number_pages_start_checks_only_listed_pages() {
         Err(format!("numbers from {} would pass {}", u32::MAX, u32::MAX))
     );
     assert!(!past.exists());
+}
+
+#[test]
+fn stamp_pages_puts_the_text_on_each_listed_page() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.pdf"), dir.path().join("out.pdf"));
+    pdf(&input, "Lima", 3);
+    assert_eq!(
+        stamp_pages(&input, Some("1,3"), "  CONFIDENTIAL ", "center", 24, &out),
+        Ok(2)
+    );
+    assert_eq!(page_count(&out), 3);
+    let stamped = |page| page_words(&out, page).contains(&"CONFIDENTIAL".to_owned());
+    assert!(stamped(1) && stamped(3));
+    assert!(!stamped(2));
+    assert_eq!(page_words(&out, 2), page_words(&input, 2));
+    let bad = dir.path().join("bad.pdf");
+    assert_eq!(
+        stamp_pages(&input, Some("4"), "x", "center", 24, &bad),
+        Err("page 4 is past the end (the PDF has 3 pages)".into())
+    );
+    assert!(!bad.exists());
+}
+
+/// Stamps "TOP" at the top of page 1 of a [`blank_page`] with `boxes` and renders it at 72
+/// dpi, as a viewer shows it.
+fn stamped_render(dir: &Path, name: &str, boxes: &str) -> image::GrayImage {
+    let (input, out) = (
+        dir.join(format!("{name}.pdf")),
+        dir.join(format!("{name} s.pdf")),
+    );
+    blank_page(&input, boxes);
+    assert_eq!(stamp_pages(&input, None, "TOP", "top", 24, &out), Ok(1));
+    let pngs = dir.join(name);
+    std::fs::create_dir(&pngs).unwrap();
+    let png = &keel_preview::pdf_to_images(&out, Some("1"), &pngs, 72).unwrap()[0];
+    image::open(png).unwrap().to_luma8()
+}
+
+#[test]
+fn stamp_pages_reads_upright_on_rotated_pages() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let upright = stamped_render(dir.path(), "upright", "/MediaBox [0 0 300 300]");
+    let turned = stamped_render(dir.path(), "turned", "/MediaBox [0 0 300 300] /Rotate 90");
+    for (page, what) in [(&upright, "rotate 0"), (&turned, "rotate 90")] {
+        let ink: Vec<(u32, u32)> = page
+            .enumerate_pixels()
+            .filter(|(_, _, p)| p[0] < 128)
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        assert!(!ink.is_empty(), "{what}: no stamp drawn");
+        // The shown top band, centred across.
+        assert!(
+            ink.iter().all(|&(_, y)| y < 75),
+            "{what}: ink below the top band"
+        );
+        let (lo, hi) = (
+            ink.iter().map(|p| p.0).min().unwrap(),
+            ink.iter().map(|p| p.0).max().unwrap(),
+        );
+        let centre = (lo + hi) as f32 / 2.0;
+        assert!(
+            (centre - 150.0).abs() <= 30.0,
+            "{what}: centred at x {centre}"
+        );
+    }
+    // Sideways, "TOP" would ink other pixels; allow rounding at the edges.
+    let differ = upright
+        .pixels()
+        .zip(turned.pixels())
+        .filter(|(a, b)| (a[0] < 128) != (b[0] < 128))
+        .count();
+    let inked = upright.pixels().filter(|p| p[0] < 128).count();
+    assert!(differ * 5 <= inked, "{differ} of {inked} pixels differ");
+}
+
+#[test]
+fn stamp_pages_refuses_text_the_font_cannot_draw() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.pdf"), dir.path().join("out.pdf"));
+    pdf(&input, "Mike", 1);
+    for (text, bad) in [("日本", "'日'"), ("a\tb", "'\\t'")] {
+        let error = stamp_pages(&input, None, text, "center", 24, &out).unwrap_err();
+        assert!(
+            error.starts_with("--text") && error.contains(bad),
+            "{error}"
+        );
+        assert!(!out.exists());
+    }
+    assert_eq!(
+        stamp_pages(&input, None, "   ", "center", 24, &out),
+        Err("--text is empty".into())
+    );
+    let long = "x".repeat(201);
+    assert!(stamp_pages(&input, None, &long, "center", 24, &out).is_err());
+    assert!(stamp_pages(&input, None, "x", "left", 24, &out).is_err());
+    assert!(stamp_pages(&input, None, "x", "center", 3, &out).is_err());
+    assert!(!out.exists());
+    // Latin-1 and the cp1252 extras draw.
+    assert_eq!(
+        stamp_pages(&input, None, "Café “draft” – €5", "bottom", 12, &out),
+        Ok(1)
+    );
+}
+
+#[test]
+fn stamp_pages_never_replaces_an_existing_output() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf(&input, "Oscar", 2);
+    let taken = dir.path().join("taken.pdf");
+    std::fs::write(&taken, b"keep me").unwrap();
+    let error = stamp_pages(&input, None, "DRAFT", "center", 24, &taken).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }

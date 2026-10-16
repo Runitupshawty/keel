@@ -1700,6 +1700,45 @@ fn keel_pdf_insert_runs_in_the_child() {
 }
 
 #[test]
+fn keel_pdf_stamp_runs_in_the_child() {
+    let exe = Path::new(env!("CARGO_BIN_EXE_keel"));
+    let lib = ["libpdfium.dylib", "libpdfium.so", "pdfium.dll"];
+    if !lib.iter().any(|l| exe.with_file_name(l).exists()) {
+        return eprintln!("skipped: no pdfium next to keel (run scripts/fetch-deps)");
+    }
+    let env = env();
+    let sample =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../keel-preview/tests/fixtures/sample.pdf");
+    let out = env.files.path().join("stamped.pdf");
+    let args = [
+        "pdf",
+        "stamp",
+        &s(&sample),
+        "--text",
+        "Café “draft” €5",
+        "--at",
+        "top",
+    ];
+    let text = env.ok(&[&args[..], &["-o", &s(&out)]].concat());
+    assert_eq!(text.trim(), format!("{} (1 pages stamped)", out.display()));
+    assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
+    // Text the built-in font cannot draw fails and writes nothing.
+    let bad = env.files.path().join("bad.pdf");
+    let failed = env.run(&[
+        "pdf",
+        "stamp",
+        &s(&sample),
+        "--text",
+        "日本",
+        "-o",
+        &s(&bad),
+    ]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("--text"));
+    assert!(!bad.exists());
+}
+
+#[test]
 fn keel_pdf_number_runs_in_the_child() {
     let exe = Path::new(env!("CARGO_BIN_EXE_keel"));
     let lib = ["libpdfium.dylib", "libpdfium.so", "pdfium.dll"];

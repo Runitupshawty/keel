@@ -250,6 +250,7 @@ keel pdf remove-pages report.pdf --pages 1,5-6 -o shorter.pdf
 keel pdf extract report.pdf --pages 3,1-2,2 -o picked.pdf
 keel pdf insert report.pdf --from cover.pdf --at 0 -o with-cover.pdf
 keel pdf number report.pdf --pages 2- -o numbered.pdf
+keel pdf stamp report.pdf --text "DRAFT" --at top --size 18 -o draft.pdf
 keel pdf images report.pdf --pages 1-3 --dpi 300 -o Pictures
 keel pdf text report.pdf --pages 2-4 -o report.txt
 keel pdf from-images scan1.png scan2.jpg -o scans.pdf
@@ -264,6 +265,8 @@ keel pdf from-images scan1.png scan2.jpg -o scans.pdf
 `insert` writes a new PDF with every page of the input and the pages of `--from` (all of them, or those of `--pages` in the order you list them, repeats allowed, as `extract` takes them) inserted after page `--at` of the input: `--at 0` puts them first and `--at` the input's page count appends them; a position past the end is refused. Nothing is replaced, the inputs included, and it prints the new file with its page count (`with-cover.pdf (12 pages)`).
 
 `number` writes a copy of a PDF with a page number in small Helvetica centred 36 points above the bottom edge of the pages of `--pages` (same ranges as `split`), else every page; the edge is the one a viewer shows, so a cropped page gets it inside the crop, and a page under about 80 points tall gets it closer to the edge. A page's number is its place in the document, so `--pages 2-` leaves the first page bare and puts 2 on the second; `--start 10` makes the first page 10, the second 11 and so on. On a rotated page the number sits on the bottom edge as the page is shown, reading upright. It never replaces a file, the input included, and prints the new file with the number of pages numbered (`numbered.pdf (5 pages numbered)`).
+
+`stamp` writes a copy of a PDF with `--text` in Helvetica on the pages of `--pages` (same ranges as `split`), else every page, centred across the page and placed by `--at`: `center` (the default) in the middle, `top` or `bottom` 36 points in from that edge. Like `number`, it uses the page as a viewer shows it: the cropped area, and on a rotated page the text reads upright along the shown edge. `--size` is the text size in points, 4 to 200 (default 24). The text is trimmed and may hold up to 200 characters the built-in font can draw: Latin-1 letters and the Windows extras such as `€` and curly quotes. Anything else (Japanese, a tab) fails before anything is written, naming the first character it cannot draw. It never replaces a file, the input included, and prints the new file with the number of pages stamped (`draft.pdf (5 pages stamped)`).
 
 `images` saves pages of a PDF as PNG pictures in an existing folder, one per page: the pages of `--pages` (same ranges as `split`, a page listed twice is saved once), else every page, named `report - page 5.png`. `--dpi` sets the resolution, 36 to 600 (default 150; anything else is a usage error); a very large page is scaled down so no side passes 10,000 pixels and no picture passes 100 megapixels. Like `split`, a name that is taken stops it before anything is written, and each picture is printed on a line of its own; if a later page fails, the pictures already written are removed.
 
