@@ -1374,7 +1374,8 @@ impl LibraryBackend {
                 let mut params = json!({ "volume": volume });
                 match change {
                     VolumeChange::State(s) => {
-                        params["state"] = json!(crate::library::state_text(s));
+                        // The API name ("archived"), never the translated text.
+                        params["state"] = json!(format!("{s:?}").to_lowercase());
                     }
                     VolumeChange::Backup(on) => params["backup"] = json!(on),
                     VolumeChange::Domain(d) => params["failure_domain"] = json!(d),
