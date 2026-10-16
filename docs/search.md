@@ -10,9 +10,13 @@ everything Everything supports keeps working there.
 > conformance test per operator, modifier, constant and function
 > (`crates/keel-query/tests/everything.rs`). File list tabs (and the search of
 > `keel filelist export`) use it, against the list's own names, paths, sizes, dates and
-> attributes. The search box, the library search, `keel search`, the API and MCP do not use it
-> yet; they move over in a following change. Until then the pane and the library keep the
-> syntax described in [Files](files.md) and [Library](library.md).
+> attributes. The Keel index (the walk index, the fallback searcher when Everything and the
+> NTFS index are not there) reads the full language too: a query with a function (`size:`,
+> `dm:`, `ext:`, ...), `|`, `!` or `< >` is evaluated by `keel-query` against the index's names,
+> paths, sizes, modified dates and attributes, while plain words, wildcards, `folder:`, `in:` and
+> `regex:` keep the faster matcher. The library search and the other backends (the NTFS index,
+> folder indexes, Spotlight, locate, ETP) do not use it yet; they move over in a following
+> change. Until then the library keeps the syntax described in [Library](library.md).
 
 ## Terms and operators
 
