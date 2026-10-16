@@ -21,6 +21,8 @@ pub enum Format {
     Mp4,
     M4a,
     Mp3,
+    /// Opus audio in Ogg.
+    Opus,
     Flac,
     Wav,
     Webm,
@@ -37,6 +39,7 @@ impl Format {
             Self::Mp4 => "mp4",
             Self::M4a => "m4a",
             Self::Mp3 => "mp3",
+            Self::Opus => "opus",
             Self::Flac => "flac",
             Self::Wav => "wav",
             Self::Webm => "webm",
@@ -52,6 +55,7 @@ impl Format {
             Self::Mp4 => "video_convert.mp4",
             Self::M4a => "video_convert.m4a",
             Self::Mp3 => "video_convert.mp3",
+            Self::Opus => "video_convert.opus",
             Self::Flac => "video_convert.flac",
             Self::Wav => "video_convert.wav",
             Self::Webm => "video_convert.webm",
@@ -191,8 +195,8 @@ impl Turn {
     }
 }
 
-/// File size against picture and sound quality for MP4 and WebM, and against sound for M4A
-/// and MP3; FLAC, WAV, GIF, PNG and MKV ignore it.
+/// File size against picture and sound quality for MP4 and WebM, and against sound for M4A,
+/// MP3 and Opus; FLAC, WAV, GIF, PNG and MKV ignore it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Quality {
     Smaller,
@@ -215,7 +219,7 @@ impl Quality {
 }
 
 /// Edits to the picture and sound of MP4, WebM and GIF outputs (MKV takes only the mute);
-/// audio formats take only the quality (M4A and MP3) and the even volume.
+/// audio formats take only the quality (M4A, MP3 and Opus) and the even volume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
     pub turn: Turn,
@@ -257,7 +261,13 @@ fn crop_filter(crop: Crop) -> String {
 pub fn takes_even_volume(format: Format) -> bool {
     matches!(
         format,
-        Format::Mp4 | Format::M4a | Format::Mp3 | Format::Flac | Format::Wav | Format::Webm
+        Format::Mp4
+            | Format::M4a
+            | Format::Mp3
+            | Format::Opus
+            | Format::Flac
+            | Format::Wav
+            | Format::Webm
     )
 }
 
@@ -335,7 +345,7 @@ pub fn args(
         Quality::Better => ("18", "2", "24"),
     };
     // Sound levels: M4A's AAC bitrate, MP3's libmp3lame -q:a (lower is better), MP4's AAC
-    // and WebM's Opus bitrate.
+    // and WebM's and Opus's Opus bitrate.
     let (m4a, mp3, mp4_sound, opus) = match edit.quality {
         Quality::Smaller => ("128k", "5", "128k", "96k"),
         Quality::Standard => ("192k", "2", "160k", "128k"),
@@ -380,6 +390,7 @@ pub fn args(
         ],
         Format::M4a => &["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", m4a],
         Format::Mp3 => &["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", mp3],
+        Format::Opus => &["-vn", "-map", "0:a:0", "-c:a", "libopus", "-b:a", opus],
         Format::Flac => &["-vn", "-map", "0:a:0", "-c:a", "flac"],
         Format::Wav => &["-vn", "-map", "0:a:0", "-c:a", "pcm_s16le"],
         // An audio-only input maps no video and becomes Opus audio in WebM.
@@ -503,6 +514,7 @@ fn can_make(ffmpeg: &Path, format: Format) -> bool {
 fn needs(format: Format) -> &'static [&'static str] {
     match format {
         Format::Mp3 => &["libmp3lame"],
+        Format::Opus => &["libopus"],
         Format::Webm => &["libvpx-vp9", "libopus"],
         Format::Png => &["png"],
         _ => &[],
@@ -629,6 +641,8 @@ pub struct ConvertDialog {
     /// From the encoder cache when the dialog opens; true when ffmpeg is missing or not yet
     /// probed (run() reports a missing encoder).
     mp3: bool,
+    /// The same for Opus's libopus.
+    opus: bool,
     /// The same for WebM's libvpx-vp9 and libopus.
     webm: bool,
     edit: Edit,
@@ -645,6 +659,7 @@ impl ConvertDialog {
             start: String::new(),
             end: String::new(),
             mp3: known_or_unknown(Format::Mp3),
+            opus: known_or_unknown(Format::Opus),
             webm: known_or_unknown(Format::Webm),
             edit: Edit::default(),
             gif_picked: false,
@@ -702,6 +717,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         Format::Png,
         Format::M4a,
         Format::Mp3,
+        Format::Opus,
         Format::Flac,
         Format::Wav,
         Format::Webm,
@@ -709,6 +725,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
     ] {
         let ok = match f {
             Format::Mp3 => d.mp3,
+            Format::Opus => d.opus,
             Format::Webm => d.webm,
             _ => true,
         };
@@ -716,6 +733,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         // shortcut: WebM has no translated "missing encoder" hint yet; add a no_webm key.
         let radio = match f {
             Format::Mp3 => radio.on_disabled_hover_text(tr("video_convert.no_mp3")),
+            Format::Opus => radio.on_disabled_hover_text(tr("tool_jobs.no_opus_encoder")),
             Format::Mkv => radio.on_hover_text(tr("video_convert.mkv_hover")),
             _ => radio,
         };
@@ -782,7 +800,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 egui::Checkbox::new(&mut d.edit.mute, tr("video_convert.mute")),
             );
         }
-    } else if matches!(d.format, Format::M4a | Format::Mp3) {
+    } else if matches!(d.format, Format::M4a | Format::Mp3 | Format::Opus) {
         quality_combo(ui, &mut d.edit.quality, true);
     }
     if takes_even_volume(d.format) {
@@ -883,6 +901,7 @@ pub fn run(
             tr(match format {
                 Format::Webm => "tool_jobs.no_webm_encoder",
                 Format::Png => "tool_jobs.no_png_encoder",
+                Format::Opus => "tool_jobs.no_opus_encoder",
                 _ => "tool_jobs.no_mp3_encoder",
             })
         );
@@ -2130,6 +2149,7 @@ mod tests {
             Format::Mp4,
             Format::M4a,
             Format::Mp3,
+            Format::Opus,
             Format::Flac,
             Format::Wav,
             Format::Webm,
@@ -2152,7 +2172,13 @@ mod tests {
             mute: true,
             ..Edit::default()
         };
-        for format in [Format::M4a, Format::Mp3, Format::Flac, Format::Wav] {
+        for format in [
+            Format::M4a,
+            Format::Mp3,
+            Format::Opus,
+            Format::Flac,
+            Format::Wav,
+        ] {
             assert_eq!(
                 args(true, format, None, Trim::default(), edit, i, o, &[]),
                 args(
@@ -2622,6 +2648,151 @@ mod tests {
         ] {
             assert!(makes(always, only(&[])), "{always:?}");
         }
+    }
+
+    #[test]
+    fn opus_arguments_drop_video_and_use_libopus() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out.opus"));
+        for (quality, rate) in Quality::ALL.into_iter().zip(["96k", "128k", "192k"]) {
+            let edit = Edit {
+                quality,
+                ..Edit::default()
+            };
+            let a = strings(args(
+                true,
+                Format::Opus,
+                None,
+                Trim::default(),
+                edit,
+                i,
+                o,
+                &[],
+            ));
+            assert!(
+                a.contains(&"-vn".into()) && !a.contains(&"-c:v".into()),
+                "{a:?}"
+            );
+            assert!(a.windows(2).any(|w| w == ["-map", "0:a:0"]), "{a:?}");
+            assert!(a.windows(2).any(|w| w == ["-c:a", "libopus"]), "{a:?}");
+            assert!(
+                a.windows(2).any(|w| w == ["-b:a", rate]),
+                "{quality:?} {a:?}"
+            );
+            assert!(!a.contains(&"-vf".into()), "{a:?}");
+            assert_eq!(a.last().unwrap(), "out.opus");
+        }
+        assert!(!takes_crop(Format::Opus));
+        assert!(takes_even_volume(Format::Opus));
+    }
+
+    #[test]
+    fn makes_opus_only_with_libopus() {
+        let only = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
+        assert_eq!(needs(Format::Opus), ["libopus"]);
+        assert!(makes(Format::Opus, only(&["libopus"])));
+        assert!(!makes(Format::Opus, only(&[])));
+        assert!(!makes(Format::Opus, only(&["libmp3lame", "libvpx-vp9"])));
+    }
+
+    #[test]
+    fn opus_extension_and_labels() {
+        assert_eq!(Format::Opus.extension(), "opus");
+        crate::i18n::set("en");
+        assert_eq!(Format::Opus.label(), "Opus (audio)");
+        assert!(tr("tool_jobs.no_opus_encoder").contains("libopus"));
+        crate::i18n::set("es");
+        assert_eq!(Format::Opus.label(), "Opus (audio)");
+        assert!(tr("tool_jobs.no_opus_encoder").starts_with("Este ffmpeg"));
+        crate::i18n::set("en");
+    }
+
+    /// The Opus output's codec and sample rate by ffprobe, or None when ffmpeg cannot make Opus.
+    fn to_opus(edit: Edit) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = keel_core::find_tool("ffmpeg")?;
+        if !can_make(&ffmpeg, Format::Opus) {
+            eprintln!("skipped Opus: this ffmpeg has no libopus");
+            return None;
+        }
+        let Some(ffprobe) = keel_core::find_tool("ffprobe") else {
+            eprintln!("skipped: ffprobe is not installed");
+            return None;
+        };
+        let song = dir.path().join("tone.wav");
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=1")
+            .arg(&song)
+            .status()
+            .unwrap();
+        assert!(made.success(), "ffmpeg could not make the test tone");
+        run(
+            std::slice::from_ref(&song),
+            Format::Opus,
+            None,
+            Trim::default(),
+            edit,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = dir.path().join("tone.opus");
+        assert!(std::fs::metadata(&out).unwrap().len() > 0);
+        let probe = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,sample_rate",
+            ])
+            .args(["-of", "default=nw=1"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        Some(String::from_utf8_lossy(&probe.stdout).into_owned())
+    }
+
+    #[test]
+    fn converts_a_clip_to_opus() {
+        if let Some(text) = to_opus(Edit::default()) {
+            assert!(text.contains("codec_name=opus"), "{text}");
+        }
+    }
+
+    #[test]
+    fn even_volume_converts_to_opus() {
+        let edit = Edit {
+            even_volume: true,
+            ..Edit::default()
+        };
+        if let Some(text) = to_opus(edit) {
+            assert!(text.contains("codec_name=opus"), "{text}");
+            assert!(text.contains("sample_rate=48000"), "{text}");
+        }
+    }
+
+    #[test]
+    fn converts_a_video_with_sound_to_opus() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        if !can_make(&keel_core::find_tool("ffmpeg").unwrap(), Format::Opus) {
+            eprintln!("skipped Opus: this ffmpeg has no libopus");
+            return;
+        }
+        run(
+            std::slice::from_ref(&clip),
+            Format::Opus,
+            None,
+            Trim::default(),
+            Edit::default(),
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let head = std::fs::read(dir.path().join("clip.opus")).unwrap();
+        assert!(head.starts_with(b"OggS"));
     }
 
     #[test]
