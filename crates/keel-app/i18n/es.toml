@@ -2109,6 +2109,7 @@ step_skip = "omitir"
 step_copy_back = "copiar de vuelta"
 step_update_back = "actualizar de vuelta"
 step_mkdir_back = "carpeta nueva de vuelta"
+no_thread = "No se pudo iniciar la vista previa: el sistema rechazó un hilo nuevo"
 
 [jobs]
 cancel = "Cancelar"

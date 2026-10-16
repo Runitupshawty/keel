@@ -9,11 +9,32 @@ use crossbeam_channel::Sender;
 use humansize::{format_size, DECIMAL};
 use keel_vfs::folder_sync::{self, Applied, Mode, Preview, Step};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Rows the step list shows; the rest are counted on one line.
 pub const MAX_ROWS: usize = 1000;
+
+/// Preview request ids, unique for the whole app: a closed dialog's late answer never
+/// matches a newer dialog's request.
+static NEXT_REQ: AtomicU64 = AtomicU64::new(1);
+
+/// A finished preview with its totals, counted once when it arrives (not every frame).
+pub struct Ready {
+    pub plan: Arc<Preview>,
+    pub totals: Totals,
+    pub work: bool,
+}
+
+impl Ready {
+    pub fn new(plan: Preview) -> Self {
+        Self {
+            totals: totals(&plan),
+            work: has_work(&plan),
+            plan: Arc::new(plan),
+        }
+    }
+}
 
 pub struct SyncDialog {
     pub src: PathBuf,
@@ -24,7 +45,7 @@ pub struct SyncDialog {
     req: u64,
     /// The running preview's cancel flag.
     running: Option<Arc<AtomicBool>>,
-    pub preview: Option<Result<Arc<Preview>, String>>,
+    pub preview: Option<Result<Ready, String>>,
     /// Mirror: Sync was pressed once and asks about the Trash.
     pub confirm: bool,
     tx: Sender<Msg>,
@@ -44,7 +65,7 @@ impl SyncDialog {
             dst,
             mode: Mode::Copy,
             exclude: String::new(),
-            req: 0,
+            req: NEXT_REQ.fetch_add(1, Ordering::Relaxed),
             running: None,
             preview: None,
             confirm: false,
@@ -60,7 +81,7 @@ impl SyncDialog {
         }
         self.preview = None;
         self.confirm = false;
-        self.req += 1;
+        self.req = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -82,29 +103,34 @@ impl SyncDialog {
         self.running = Some(cancel.clone());
         let (req, mode, tx, ctx) = (self.req, self.mode, self.tx.clone(), self.ctx.clone());
         let (src, dst, exclude) = (self.src.clone(), self.dst.clone(), self.exclude.clone());
-        crate::worker::spawn("keel-sync-preview", move || {
+        let started = crate::worker::spawn("keel-sync-preview", move || {
             let result = preview(&src, &dst, mode, &exclude, &cancel);
             crate::worker::send(&tx, &ctx, Msg::FolderSync { req, result });
         });
+        if !started {
+            self.running = None;
+            self.preview = Some(Err(tr("folder_sync.no_thread").to_owned()));
+        }
     }
 
     /// A preview's answer; one for an older request is dropped.
     pub fn answered(&mut self, req: u64, result: Result<Preview, String>) {
         if req == self.req && self.running.is_some() {
             self.running = None;
-            self.preview = Some(result.map(Arc::new));
+            self.preview = Some(result.map(Ready::new));
         }
     }
 
-    fn ready(&self) -> Option<&Arc<Preview>> {
+    fn ready(&self) -> Option<&Ready> {
         self.preview.as_ref()?.as_ref().ok()
     }
 
     /// The Sync button: the job's action, or (mirror with deletes, first press) the Trash
     /// question.
     pub fn sync(&mut self) -> Option<Action> {
-        let p = self.ready().filter(|p| has_work(p))?.clone();
-        if self.mode == Mode::Mirror && totals(&p).delete > 0 && !self.confirm {
+        let r = self.ready().filter(|r| r.work)?;
+        let p = r.plan.clone();
+        if self.mode == Mode::Mirror && r.totals.delete > 0 && !self.confirm {
             self.confirm = true;
             return None;
         }
@@ -263,8 +289,10 @@ pub fn ui(ui: &mut egui::Ui, d: &mut SyncDialog, cancel: &mut bool) -> Option<Ac
         });
     } else if let Some(Err(e)) = &d.preview {
         ui.colored_label(ui.visuals().error_fg_color, e.as_str());
-    } else if let Some(p) = d.ready() {
-        let t = totals(p);
+    } else if let Some(Ready {
+        plan: p, totals: t, ..
+    }) = d.ready()
+    {
         let text = tr("folder_sync.totals")
             .replace("{copy}", &t.copy.to_string())
             .replace("{bytes}", &format_size(p.copy_bytes, DECIMAL))
@@ -300,7 +328,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut SyncDialog, cancel: &mut bool) -> Option<Ac
         if go.clicked() {
             d.start_preview();
         }
-        let ready = idle && d.ready().is_some_and(|p| has_work(p));
+        let ready = idle && d.ready().is_some_and(|r| r.work);
         let label = tr(if d.confirm {
             "folder_sync.move_to_trash"
         } else {
@@ -349,20 +377,67 @@ mod tests {
     #[test]
     fn changing_the_mode_clears_the_preview() {
         let mut d = dialog(Path::new("/a"), Path::new("/b"));
-        d.preview = Some(Ok(Arc::new(Preview {
+        d.preview = Some(Ok(Ready::new(Preview {
             steps: vec![copy_step("x")],
             ..Preview::default()
         })));
+        let old = d.req;
         d.set_mode(Mode::Mirror);
         assert!(d.preview.is_none());
         assert!(d.sync().is_none(), "no stale plan runs");
         // An answer for the old request is dropped.
-        let old = d.req - 1;
         d.answered(old, Ok(Preview::default()));
         assert!(d.preview.is_none());
-        d.preview = Some(Ok(Arc::new(Preview::default())));
+        d.preview = Some(Ok(Ready::new(Preview::default())));
         d.swap();
         assert!(d.preview.is_none());
+    }
+
+    /// A request as start_preview makes it, without the worker thread.
+    fn request(d: &mut SyncDialog) {
+        d.clear();
+        d.running = Some(Arc::default());
+    }
+
+    #[test]
+    fn answers_for_another_dialog_are_dropped() {
+        let mut a = dialog(Path::new("/a"), Path::new("/b"));
+        let mut b = dialog(Path::new("/c"), Path::new("/d"));
+        request(&mut a);
+        request(&mut b);
+        assert_ne!(a.req, b.req);
+        let plan = Preview {
+            steps: vec![copy_step("x")],
+            ..Preview::default()
+        };
+        b.answered(a.req, Ok(plan));
+        assert!(b.preview.is_none(), "A's plan never lands in B");
+        assert!(b.running.is_some(), "B still waits for its own answer");
+    }
+
+    #[test]
+    fn totals_are_kept_with_the_answer() {
+        let mut d = dialog(Path::new("/a"), Path::new("/b"));
+        request(&mut d);
+        let p = Preview {
+            steps: vec![
+                copy_step("x"),
+                copy_step("y"),
+                Step::Delete {
+                    rel: "old".into(),
+                    folder: false,
+                },
+            ],
+            ..Preview::default()
+        };
+        let want = totals(&p);
+        d.answered(d.req, Ok(p));
+        let r = d.ready().expect("answer kept");
+        assert_eq!(r.totals, want);
+        assert_eq!((r.totals.copy, r.totals.delete), (2, 1));
+        assert!(r.work);
+        d.clear();
+        assert!(d.preview.is_none(), "totals go with the preview");
     }
 
     #[test]
@@ -373,7 +448,7 @@ mod tests {
         let no = AtomicBool::new(false);
         let p = preview(src.path(), dst.path(), Mode::Copy, "*.tmp, x", &no).unwrap();
         let mut d = dialog(src.path(), dst.path());
-        d.preview = Some(Ok(Arc::new(p)));
+        d.preview = Some(Ok(Ready::new(p)));
         let Some(Action::SyncFoldersRun {
             src: s,
             dst: t,
@@ -425,7 +500,7 @@ mod tests {
     fn mirror_sync_asks_before_trashing() {
         let mut d = dialog(Path::new("/a"), Path::new("/b"));
         d.set_mode(Mode::Mirror);
-        d.preview = Some(Ok(Arc::new(Preview {
+        d.preview = Some(Ok(Ready::new(Preview {
             steps: vec![Step::Delete {
                 rel: "old".into(),
                 folder: false,
@@ -442,7 +517,7 @@ mod tests {
             })
         ));
         // A preview with nothing to do never syncs.
-        d.preview = Some(Ok(Arc::new(Preview {
+        d.preview = Some(Ok(Ready::new(Preview {
             steps: vec![Step::KeepNewer { rel: "x".into() }],
             ..Preview::default()
         })));
