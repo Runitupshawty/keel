@@ -1401,7 +1401,7 @@ fn command(
     Ok(doc.filter(|_| json))
 }
 
-/// `keel pdf merge` / `split` / `images` / `from-images` …: one line per file written.
+/// `keel pdf merge` / `split` / `images` / `text` / `from-images` …: one line per file written.
 fn pdf(cmd: PdfCmd) -> i32 {
     if let PdfCmd::Images { dpi, .. } = cmd {
         if !(36..=600).contains(&dpi) {
@@ -1427,6 +1427,16 @@ fn pdf(cmd: PdfCmd) -> i32 {
             output,
         } => keel_preview::pdf_to_images(&input, pages.as_deref(), &output, dpi)
             .map(|files| files.iter().map(|f| f.display().to_string()).collect()),
+        PdfCmd::Text {
+            input,
+            pages,
+            output,
+        } => keel_preview::pdf_to_text(&input, pages.as_deref(), &output).map(|n| {
+            vec![format!(
+                "Wrote the text of {n} pages to {}",
+                output.display()
+            )]
+        }),
         PdfCmd::Rotate {
             input,
             by,

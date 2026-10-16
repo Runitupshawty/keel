@@ -562,6 +562,17 @@ pub enum PdfCmd {
         #[arg(short, long, value_name = "DIR")]
         output: PathBuf,
     },
+    /// Save the text of a PDF's pages to a new UTF-8 text file: the pages of --pages, else
+    /// every page, each followed by a form feed.
+    Text {
+        input: PathBuf,
+        /// Page ranges, 1-based: `1-3,5,7-` (7- runs to the last page).
+        #[arg(long, value_name = "SPEC")]
+        pages: Option<String>,
+        /// The new text file.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
     /// Write a PDF to a new PDF with pages turned clockwise, on top of their current
     /// rotation: the pages of --pages, else every page.
     Rotate {
@@ -2391,6 +2402,28 @@ mod tests {
         // Usage errors: no output, a dpi that is not a number.
         assert!(parse(&["pdf", "images", "a.pdf"]).is_err());
         assert!(parse(&["pdf", "images", "a.pdf", "--dpi", "x", "-o", "pics"]).is_err());
+    }
+
+    #[test]
+    fn pdf_text_parses() {
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&["pdf", "text", "a.pdf", "--pages", "2,4-", "-o", "a.txt"]),
+            Command::Pdf(PdfCmd::Text {
+                input: "a.pdf".into(),
+                pages: Some("2,4-".into()),
+                output: "a.txt".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["pdf", "text", "a.pdf", "--output", "a.txt"]),
+            Command::Pdf(PdfCmd::Text {
+                input: "a.pdf".into(),
+                pages: None,
+                output: "a.txt".into()
+            })
+        );
+        assert!(parse(&["pdf", "text", "a.pdf"]).is_err());
     }
 
     #[test]
