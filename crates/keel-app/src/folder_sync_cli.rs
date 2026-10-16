@@ -2,7 +2,8 @@
 //! mirror between two local folders would do, through `keel_vfs::folder_sync`; nothing is
 //! written. `keel folder-sync run <SRC> <DST>` runs the copy (new and changed files, never
 //! a delete); with `--mirror` it also replaces newer DST files and moves what SRC lacks to
-//! the Trash, never deleting for good. `--exclude PATTERN` (repeatable) leaves out
+//! the Trash, never deleting for good. `preview --two-way` lists a two-way sync (newer side
+//! wins, nothing deleted); it cannot be run yet. `--exclude PATTERN` (repeatable) leaves out
 //! matching names on both sides. Names are shown with control characters escaped.
 
 use crate::cli::FolderSyncCmd;
@@ -15,21 +16,21 @@ use std::sync::atomic::AtomicBool;
 
 pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
     let no = AtomicBool::new(false);
-    let (src, dst, mirror, exclude, apply) = match cmd {
+    let (src, dst, mode, exclude, apply) = match cmd {
         FolderSyncCmd::Preview {
             src,
             dst,
             mirror,
+            two_way,
             exclude,
-        } => (src, dst, mirror, exclude, false),
+        } => (src, dst, mode(mirror, two_way), exclude, false),
         FolderSyncCmd::Run {
             src,
             dst,
             mirror,
             exclude,
-        } => (src, dst, mirror, exclude, true),
+        } => (src, dst, mode(mirror, false), exclude, true),
     };
-    let mode = if mirror { Mode::Mirror } else { Mode::Copy };
     let done = folder_sync::preview_excluding(&src, &dst, mode, &exclude, &no).and_then(|p| {
         let applied = match (apply, mode) {
             (false, _) => None,
@@ -37,6 +38,8 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             (true, Mode::Mirror) => Some(folder_sync::apply_with(&src, &dst, &p, &no, &|p| {
                 keel_vfs::local::trash_local(p).map(|_| ())
             })?),
+            // `run` has no --two-way; apply refuses a two-way preview anyway.
+            (true, Mode::TwoWay) => Some(folder_sync::apply(&src, &dst, &p, &no)?),
         };
         Ok((p, applied))
     });
@@ -62,7 +65,7 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
     } else if let Some(a) = &applied {
         written(&mut out, &p, a)
     } else {
-        text(&mut out, &p)
+        text(&mut out, &p, mode)
     };
     match wrote.and_then(|()| out.flush()) {
         // The reader closed the pipe early (`| head`): stop printing, end as usual.
@@ -85,10 +88,19 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
     }
 }
 
+fn mode(mirror: bool, two_way: bool) -> Mode {
+    match (mirror, two_way) {
+        (true, _) => Mode::Mirror,
+        (_, true) => Mode::TwoWay,
+        _ => Mode::Copy,
+    }
+}
+
 /// One line per step, then the totals.
-fn text(out: &mut impl Write, p: &Preview) -> io::Result<()> {
+fn text(out: &mut impl Write, p: &Preview, mode: Mode) -> io::Result<()> {
     let size = |b: u64| format_size(b, DECIMAL);
     let (mut copy, mut update, mut delete) = (0, 0, 0);
+    let (mut copy_back, mut update_back) = (0, 0);
     for step in &p.steps {
         let rel = step.rel().to_string_lossy();
         let rel = shown(&rel);
@@ -111,8 +123,26 @@ fn text(out: &mut impl Write, p: &Preview) -> io::Result<()> {
             }
             Step::KeepNewer { .. } => format!("keep newer  {rel}"),
             Step::Skip { why, .. } => format!("skip        {rel}: {}", shown(why)),
+            Step::CopyBack { bytes, .. } => {
+                copy_back += 1;
+                format!("copy back   {rel} ({})", size(*bytes))
+            }
+            Step::UpdateBack { bytes, .. } => {
+                update_back += 1;
+                format!("update back {rel} ({})", size(*bytes))
+            }
+            Step::MakeFolderBack { .. } => format!("mkdir back  {rel}"),
         };
         writeln!(out, "{line}")?;
+    }
+    if mode == Mode::TwoWay {
+        return writeln!(
+            out,
+            "{copy} to copy, {update} to update, {copy_back} to copy back, \
+             {update_back} to update back ({} to write), {} the same",
+            size(p.copy_bytes),
+            p.same
+        );
     }
     writeln!(
         out,
@@ -175,7 +205,7 @@ mod tests {
             same: 2,
         };
         let mut out = Vec::new();
-        text(&mut out, &p).unwrap();
+        text(&mut out, &p, Mode::Mirror).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "copy        a.txt (3 B)\ndelete      old (folder)\nskip        l: link\n\
@@ -201,6 +231,25 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "trashed old\nmoved to Trash: 1\n0 copied, 0 updated (0 B written), 0 failed\n"
+        );
+    }
+
+    #[test]
+    fn a_two_way_preview_lists_both_directions() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, d) = (t.path().join("s"), t.path().join("d"));
+        std::fs::create_dir_all(s.join("x")).unwrap();
+        std::fs::create_dir_all(d.join("only")).unwrap();
+        std::fs::write(s.join("a.txt"), "aa").unwrap();
+        std::fs::write(d.join("only/b.txt"), "bbb").unwrap();
+        let p = folder_sync::preview(&s, &d, Mode::TwoWay, &AtomicBool::new(false)).unwrap();
+        let mut out = Vec::new();
+        text(&mut out, &p, Mode::TwoWay).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "copy        a.txt (2 B)\nmkdir back  only\ncopy back   only/b.txt (3 B)\n\
+             mkdir       x\n\
+             1 to copy, 0 to update, 1 to copy back, 0 to update back (5 B to write), 0 the same\n"
         );
     }
 }

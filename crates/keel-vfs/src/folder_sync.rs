@@ -1,5 +1,5 @@
 //! Folder sync (Backlog 8): a read-only preview of what a one-way copy or mirror from one
-//! local folder to another would do; [`apply`], which runs a copy-mode preview (new and
+//! local folder to another, or a two-way sync between them, would do; [`apply`], which runs a copy-mode preview (new and
 //! changed files only, never a delete); and [`apply_with`], which also runs a mirror
 //! preview's deletes through a caller-given remove (the app passes the Trash). See
 //! docs/folder-sync.md.
@@ -23,6 +23,9 @@ pub enum Mode {
     /// The destination is made to match the source: newer destination files are replaced
     /// and what the source lacks is deleted.
     Mirror,
+    /// New and changed files go both ways; the newer side wins; nothing is deleted; a file
+    /// changed on both sides with the same time is a conflict. Preview only for now.
+    TwoWay,
 }
 
 /// One thing the sync would do, `rel` relative to both folders.
@@ -65,6 +68,27 @@ pub enum Step {
         rel: PathBuf,
         why: String,
     },
+    /// Two-way only ("back" is DST to SRC): a file only in DST.
+    CopyBack {
+        #[serde(serialize_with = "crate::du::lossy_path")]
+        rel: PathBuf,
+        bytes: u64,
+    },
+    /// Two-way only: the DST file is newer. `dst_*` describe the SRC file it would overwrite.
+    UpdateBack {
+        #[serde(serialize_with = "crate::du::lossy_path")]
+        rel: PathBuf,
+        bytes: u64,
+        #[serde(skip)]
+        dst_bytes: u64,
+        #[serde(skip)]
+        dst_modified: SystemTime,
+    },
+    /// Two-way only: a folder only in DST.
+    MakeFolderBack {
+        #[serde(serialize_with = "crate::du::lossy_path")]
+        rel: PathBuf,
+    },
 }
 
 impl Step {
@@ -75,7 +99,10 @@ impl Step {
             | Step::MakeFolder { rel }
             | Step::Delete { rel, .. }
             | Step::KeepNewer { rel }
-            | Step::Skip { rel, .. } => rel,
+            | Step::Skip { rel, .. }
+            | Step::CopyBack { rel, .. }
+            | Step::UpdateBack { rel, .. }
+            | Step::MakeFolderBack { rel } => rel,
         }
     }
 }
@@ -122,6 +149,11 @@ pub fn preview_excluding(
     exclude: &[String],
     cancel: &AtomicBool,
 ) -> anyhow::Result<Preview> {
+    if mode == Mode::TwoWay {
+        let a = preview_excluding(src, dst, Mode::Copy, exclude, cancel)?;
+        let b = preview_excluding(dst, src, Mode::Copy, exclude, cancel)?;
+        return Ok(two_way(a, b));
+    }
     let mut patterns = Vec::new();
     for x in exclude.iter().filter(|x| !x.is_empty()) {
         if x.contains(['/', '\\']) {
@@ -158,6 +190,71 @@ pub fn preview_excluding(
     w.both(&s, &d, Path::new(""))?;
     w.out.steps.sort_by(|a, b| a.rel().cmp(b.rel()));
     Ok(w.out)
+}
+
+const BOTH_SIDES: &str = "changed on both sides";
+
+/// Merges copy-mode previews `a` (SRC to DST) and `b` (DST to SRC) into a two-way one. A
+/// keep-newer step is dropped (it is the other side's update); an update on both sides
+/// (sizes differ, times within [`SLACK`]) becomes one [`BOTH_SIDES`] skip.
+fn two_way(a: Preview, b: Preview) -> Preview {
+    let ups = |p: &Preview| -> BTreeSet<PathBuf> {
+        p.steps
+            .iter()
+            .filter(|s| matches!(s, Step::Update { .. }))
+            .map(|s| s.rel().to_owned())
+            .collect()
+    };
+    let both: BTreeSet<PathBuf> = ups(&a).intersection(&ups(&b)).cloned().collect();
+    let mut steps = Vec::new();
+    for s in &a.steps {
+        steps.push(match s {
+            Step::KeepNewer { .. } => continue,
+            Step::Update { rel, .. } if both.contains(rel) => Step::Skip {
+                rel: rel.clone(),
+                why: BOTH_SIDES.into(),
+            },
+            s => s.clone(),
+        });
+    }
+    for s in b.steps {
+        steps.push(match s {
+            Step::Copy { rel, bytes } => Step::CopyBack { rel, bytes },
+            Step::Update { rel, .. } if both.contains(&rel) => continue,
+            Step::Update {
+                rel,
+                bytes,
+                dst_bytes,
+                dst_modified,
+            } => Step::UpdateBack {
+                rel,
+                bytes,
+                dst_bytes,
+                dst_modified,
+            },
+            Step::MakeFolder { rel } => Step::MakeFolderBack { rel },
+            Step::Skip { .. } if a.steps.contains(&s) => continue,
+            Step::Skip { .. } => s,
+            // Copy mode makes no other steps; a keep-newer is `a`'s update.
+            _ => continue,
+        });
+    }
+    steps.sort_by(|x, y| x.rel().cmp(y.rel()));
+    let copy_bytes = steps
+        .iter()
+        .map(|s| match s {
+            Step::Copy { bytes, .. }
+            | Step::Update { bytes, .. }
+            | Step::CopyBack { bytes, .. }
+            | Step::UpdateBack { bytes, .. } => *bytes,
+            _ => 0,
+        })
+        .sum();
+    Preview {
+        steps,
+        copy_bytes,
+        same: a.same,
+    }
 }
 
 /// Why `s` and `d` (both canonical) cannot be synced: the same folder, or one inside the
@@ -463,6 +560,20 @@ pub struct Failure {
     pub error: String,
 }
 
+/// shortcut: two-way previews are listed but not run; a run needs a record of the last
+/// sync first (see docs/folder-sync.md).
+fn refuse_two_way(preview: &Preview) -> anyhow::Result<()> {
+    let two_way = preview.steps.iter().any(|s| match s {
+        Step::CopyBack { .. } | Step::UpdateBack { .. } | Step::MakeFolderBack { .. } => true,
+        Step::Skip { why, .. } => why == BOTH_SIDES,
+        _ => false,
+    });
+    if two_way {
+        return Err(anyhow!("two-way previews cannot be run yet"));
+    }
+    Ok(())
+}
+
 /// Runs a copy-mode `preview` of `src` to `dst`: makes its folders and writes its copies
 /// and updates, each file through a temporary file renamed into place. Keep-newer and skip
 /// steps are left alone. A mirror preview (one with deletes) is refused, so copy mode can
@@ -474,6 +585,7 @@ pub fn apply(
     preview: &Preview,
     cancel: &AtomicBool,
 ) -> anyhow::Result<Applied> {
+    refuse_two_way(preview)?;
     if preview
         .steps
         .iter()
@@ -499,6 +611,7 @@ pub fn apply_with(
     cancel: &AtomicBool,
     remove: &dyn Fn(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<Applied> {
+    refuse_two_way(preview)?;
     let mut out = Applied::default();
     // Folders that could not be made: nothing under them is written.
     let mut bad: Vec<&Path> = Vec::new();
@@ -1395,5 +1508,125 @@ mod tests {
                 format!("--exclude matches names, not paths: {x}")
             );
         }
+    }
+
+    #[test]
+    fn two_way_copies_each_sides_new_files() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "aa", 100);
+        put(&d, "b.txt", "bbb", 100);
+        put(&d, "only/c.txt", "c", 100);
+        let got = run(&s, &d, Mode::TwoWay);
+        assert_eq!(
+            got.steps,
+            vec![
+                Step::Copy {
+                    rel: p("a.txt"),
+                    bytes: 2
+                },
+                Step::CopyBack {
+                    rel: p("b.txt"),
+                    bytes: 3
+                },
+                Step::MakeFolderBack { rel: p("only") },
+                Step::CopyBack {
+                    rel: p("only/c.txt"),
+                    bytes: 1
+                },
+            ]
+        );
+        assert_eq!((got.copy_bytes, got.same), (6, 0));
+    }
+
+    #[test]
+    fn two_way_newer_side_wins() {
+        let (_t, s, d) = pair();
+        put(&s, "s.txt", "src newer", 100);
+        put(&d, "s.txt", "old", 1000);
+        put(&s, "d.txt", "old", 1000);
+        put(&d, "d.txt", "dst newer", 100);
+        put(&s, "same.txt", "x", 500);
+        put(&d, "same.txt", "x", 500);
+        let got = run(&s, &d, Mode::TwoWay);
+        assert_eq!(
+            got.steps,
+            vec![
+                Step::UpdateBack {
+                    rel: p("d.txt"),
+                    bytes: 9,
+                    dst_bytes: 3,
+                    dst_modified: mtime(&s.join("d.txt")),
+                },
+                Step::Update {
+                    rel: p("s.txt"),
+                    bytes: 9,
+                    dst_bytes: 3,
+                    dst_modified: mtime(&d.join("s.txt")),
+                },
+            ]
+        );
+        assert_eq!((got.copy_bytes, got.same), (18, 1));
+    }
+
+    #[test]
+    fn two_way_conflict_on_both_sides_is_skipped() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "one", 100);
+        put(&d, "a.txt", "other", 100);
+        let got = run(&s, &d, Mode::TwoWay);
+        assert_eq!(
+            got.steps,
+            vec![Step::Skip {
+                rel: p("a.txt"),
+                why: BOTH_SIDES.into()
+            }]
+        );
+        assert_eq!(got.copy_bytes, 0);
+    }
+
+    #[test]
+    fn two_way_never_deletes() {
+        let (_t, s, d) = pair();
+        fixture(&s, &d);
+        let got = run(&s, &d, Mode::TwoWay);
+        assert!(!got.steps.iter().any(|s| matches!(s, Step::Delete { .. })));
+        let rels: Vec<_> = got.steps.iter().map(|s| s.rel().to_owned()).collect();
+        assert!(rels.contains(&p("extra.txt")) && rels.contains(&p("gone/old.txt")));
+        assert!(rels.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn two_way_excludes_names_on_both_sides() {
+        let (_t, s, d) = pair();
+        put(&s, "a.tmp", "a", 100);
+        put(&d, "b.tmp", "b", 100);
+        put(&d, "c.txt", "c", 100);
+        let plan = run_excluding(&s, &d, Mode::TwoWay, &["*.tmp"]).unwrap();
+        assert_eq!(
+            plan.steps,
+            vec![Step::CopyBack {
+                rel: p("c.txt"),
+                bytes: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn apply_refuses_a_two_way_preview() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "a", 100);
+        put(&d, "b.txt", "b", 100);
+        let plan = run(&s, &d, Mode::TwoWay);
+        let no = AtomicBool::new(false);
+        let e = apply(&s, &d, &plan, &no).unwrap_err();
+        assert_eq!(e.to_string(), "two-way previews cannot be run yet");
+        assert!(apply_with(&s, &d, &plan, &no, &|_| unreachable!()).is_err());
+        assert!(!d.join("a.txt").exists() && !s.join("b.txt").exists());
+        // The both-sides skip alone is refused too.
+        put(&d, "a.txt", "other", 100);
+        fs::remove_file(d.join("b.txt")).unwrap();
+        let plan = run(&s, &d, Mode::TwoWay);
+        assert_eq!(plan.steps.len(), 1);
+        assert!(apply(&s, &d, &plan, &no).is_err());
     }
 }
