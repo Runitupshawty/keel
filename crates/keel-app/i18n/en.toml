@@ -206,6 +206,7 @@ library = "Library"
 devices = "Devices"
 keyboard = "Keyboard"
 search_index = "Search index"
+disk_usage = "Disk usage"
 search = "Search"
 cleanups = "Cleanups"
 saved_to = "Saved to {path}"
@@ -1083,6 +1084,11 @@ sync_now = "Last synced just now"
 sync_min = "Last synced {n} min ago"
 sync_h = "Last synced {n} h ago"
 sync_when = "Last synced {when}"
+
+[settings.disk_usage_page]
+sizes_on_disk = "Show sizes on disk"
+reset = "Reset to defaults"
+reset_tip = "Sets every option here back to its default; the splitter positions are kept"
 
 [trash_ui]
 delete = "Delete permanently"

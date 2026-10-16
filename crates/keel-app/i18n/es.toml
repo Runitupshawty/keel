@@ -201,6 +201,7 @@ library = "Biblioteca"
 devices = "Dispositivos"
 keyboard = "Teclado"
 search_index = "Índice de búsqueda"
+disk_usage = "Uso del disco"
 search = "Búsqueda"
 cleanups = "Limpiezas"
 saved_to = "Guardado en {path}"
@@ -1187,6 +1188,11 @@ sync_now = "Sincronizado hace un momento"
 sync_min = "Sincronizado hace {n} min"
 sync_h = "Sincronizado hace {n} h"
 sync_when = "Última sincronización: {when}"
+
+[settings.disk_usage_page]
+sizes_on_disk = "Mostrar tamaños en disco"
+reset = "Restablecer valores predeterminados"
+reset_tip = "Devuelve cada opción de aquí a su valor predeterminado; las posiciones de los divisores se mantienen"
 
 [trash_ui]
 delete = "Eliminar permanentemente"
