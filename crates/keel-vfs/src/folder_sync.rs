@@ -1,6 +1,7 @@
 //! Folder sync (Backlog 8): a read-only preview of what a one-way copy or mirror from one
-//! local folder to another would do, and [`apply`], which runs a copy-mode preview (new and
-//! changed files only, never a delete). Running a mirror comes in a later slice. See
+//! local folder to another would do; [`apply`], which runs a copy-mode preview (new and
+//! changed files only, never a delete); and [`apply_with`], which also runs a mirror
+//! preview's deletes through a caller-given remove (the app passes the Trash). See
 //! docs/folder-sync.md.
 
 use anyhow::{anyhow, Context};
@@ -374,6 +375,8 @@ pub struct Applied {
     pub copied: u64,
     pub updated: u64,
     pub folders: u64,
+    /// Entries handed to the remove of [`apply_with`] (mirror deletes).
+    pub deleted: usize,
     /// Bytes written by the copies and updates.
     pub bytes: u64,
     pub failed: Vec<Failure>,
@@ -389,8 +392,9 @@ pub struct Failure {
 
 /// Runs a copy-mode `preview` of `src` to `dst`: makes its folders and writes its copies
 /// and updates, each file through a temporary file renamed into place. Keep-newer and skip
-/// steps are left alone. A mirror preview (one with deletes) is refused. A step that fails
-/// goes into [`Applied::failed`] and the run goes on; cancelling stops before the next step.
+/// steps are left alone. A mirror preview (one with deletes) is refused, so copy mode can
+/// never delete; run one with [`apply_with`]. A step that fails goes into
+/// [`Applied::failed`] and the run goes on; cancelling stops before the next step.
 pub fn apply(
     src: &Path,
     dst: &Path,
@@ -406,6 +410,22 @@ pub fn apply(
             "this preview deletes files (mirror mode); only copy mode can be run"
         ));
     }
+    apply_with(src, dst, preview, cancel, &|_| {
+        Err(anyhow!("copy mode never deletes"))
+    })
+}
+
+/// Runs any `preview` as [`apply`] does, and also its deletes, in preview order: each DST
+/// entry that is still what the preview saw (a folder, or not a folder; a link counts as
+/// itself) is handed to `remove`. An entry that changed or is gone, or a `remove` that
+/// fails, is a failure and the run goes on.
+pub fn apply_with(
+    src: &Path,
+    dst: &Path,
+    preview: &Preview,
+    cancel: &AtomicBool,
+    remove: &dyn Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<Applied> {
     let mut out = Applied::default();
     // Folders that could not be made: nothing under them is written.
     let mut bad: Vec<&Path> = Vec::new();
@@ -420,11 +440,13 @@ pub fn apply(
                 dst_modified,
                 ..
             } => Some((*dst_bytes, *dst_modified)),
-            Step::Copy { .. } | Step::MakeFolder { .. } => None,
+            Step::Copy { .. } | Step::MakeFolder { .. } | Step::Delete { .. } => None,
             _ => continue,
         };
         let done = if bad.iter().any(|b| rel.starts_with(b)) {
             Err(anyhow!("its folder could not be made"))
+        } else if let Step::Delete { folder, .. } = step {
+            delete(dst, rel, *folder, remove).map(|()| out.deleted += 1)
         } else if let Err(e) = real_dirs(src, rel).and_then(|()| real_dirs(dst, rel)) {
             Err(e)
         } else if let Step::MakeFolder { .. } = step {
@@ -450,6 +472,22 @@ pub fn apply(
         }
     }
     Ok(out)
+}
+
+/// Hands DST's `rel` to `remove` if it is still what the preview saw: a folder when
+/// `folder`, otherwise anything but a folder (a link is removed as itself, never followed).
+fn delete(
+    dst: &Path,
+    rel: &Path,
+    folder: bool,
+    remove: &dyn Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    real_dirs(dst, rel)?;
+    let p = dst.join(rel);
+    match fs::symlink_metadata(&p) {
+        Ok(m) if m.is_dir() == folder => remove(&p),
+        _ => Err(anyhow!("the destination changed since the preview")),
+    }
 }
 
 /// Every folder between `root` and `rel` (both excluded) is still a real folder, not a link.
@@ -903,6 +941,7 @@ mod tests {
                 copied: 2,
                 updated: 1,
                 folders: 1,
+                deleted: 0,
                 bytes: 14,
                 failed: vec![]
             }
@@ -1066,5 +1105,124 @@ mod tests {
         let got = apply(&s, &d, &run(&s, &d, Mode::Copy), &AtomicBool::new(false)).unwrap();
         assert_eq!(got.copied, 1, "{got:?}");
         assert_eq!(names(&d), vec![".a.txt.keel-sync-partial2", "a.txt"]);
+    }
+
+    /// A remove that records each path and moves it into `bin` (a stand-in for the Trash).
+    fn binned<'a>(
+        bin: &'a Path,
+        got: &'a std::cell::RefCell<Vec<PathBuf>>,
+    ) -> impl Fn(&Path) -> anyhow::Result<()> + 'a {
+        move |p| {
+            got.borrow_mut().push(p.to_owned());
+            fs::create_dir_all(bin)?;
+            Ok(fs::rename(p, bin.join(p.file_name().unwrap()))?)
+        }
+    }
+
+    fn mirror_run(
+        s: &Path,
+        d: &Path,
+        plan: &Preview,
+        remove: &dyn Fn(&Path) -> anyhow::Result<()>,
+    ) -> Applied {
+        apply_with(s, d, plan, &AtomicBool::new(false), remove).unwrap()
+    }
+
+    const CHANGED: &str = "the destination changed since the preview";
+
+    #[test]
+    fn a_mirror_run_removes_what_the_source_lacks() {
+        let (t, s, d) = pair();
+        fixture(&s, &d);
+        let bin = t.path().join("bin");
+        let got = Default::default();
+        let plan = run(&s, &d, Mode::Mirror);
+        let a = mirror_run(&s, &d, &plan, &binned(&bin, &got));
+        assert_eq!(
+            (a.copied, a.updated, a.folders, a.deleted, a.failed.clone()),
+            (2, 1, 1, 2, vec![]),
+            "{a:?}"
+        );
+        assert_eq!(got.into_inner(), [d.join("extra.txt"), d.join("gone")]);
+        assert_eq!(names(&bin), ["extra.txt", "gone", "old.txt"]);
+        assert_eq!(names(&d), names(&s));
+        assert!(run(&s, &d, Mode::Mirror).steps.is_empty());
+    }
+
+    #[test]
+    fn a_mirror_run_replaces_a_newer_destination_file() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "src", 1000);
+        put(&d, "a.txt", "newer dst", 100);
+        let plan = run(&s, &d, Mode::Mirror);
+        let a = mirror_run(&s, &d, &plan, &|_| unreachable!());
+        assert_eq!((a.updated, a.failed.clone()), (1, vec![]), "{a:?}");
+        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "src");
+        assert_eq!(mtime(&s.join("a.txt")), mtime(&d.join("a.txt")));
+    }
+
+    #[test]
+    fn a_delete_is_skipped_when_the_destination_changed_since_the_preview() {
+        let (t, s, d) = pair();
+        for f in ["f.txt", "g.txt", "ok.txt"] {
+            put(&d, f, "dst", 100);
+        }
+        let plan = run(&s, &d, Mode::Mirror);
+        fs::remove_file(d.join("f.txt")).unwrap();
+        fs::create_dir(d.join("f.txt")).unwrap();
+        fs::remove_file(d.join("g.txt")).unwrap();
+        let got = Default::default();
+        let a = mirror_run(&s, &d, &plan, &binned(&t.path().join("bin"), &got));
+        assert_eq!(
+            errors(&a),
+            [
+                ("f.txt".into(), CHANGED.into()),
+                ("g.txt".into(), CHANGED.into())
+            ]
+        );
+        assert_eq!((a.deleted, got.into_inner()), (1, vec![d.join("ok.txt")]));
+        assert!(d.join("f.txt").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_never_follows_a_link() {
+        let (t, s, d) = pair();
+        let other = t.path().join("other");
+        put(&other, "keep.txt", "keep", 100);
+        put(&d, "ln", "a file at the preview", 100);
+        fs::create_dir(d.join("dir")).unwrap();
+        let plan = run(&s, &d, Mode::Mirror);
+        // Both swapped for links to a folder outside DST since the preview.
+        fs::remove_file(d.join("ln")).unwrap();
+        fs::remove_dir(d.join("dir")).unwrap();
+        std::os::unix::fs::symlink(&other, d.join("ln")).unwrap();
+        std::os::unix::fs::symlink(&other, d.join("dir")).unwrap();
+        let bin = t.path().join("bin");
+        let got = Default::default();
+        let a = mirror_run(&s, &d, &plan, &binned(&bin, &got));
+        assert_eq!(errors(&a), [("dir".into(), CHANGED.into())]);
+        assert_eq!(got.into_inner(), [d.join("ln")]);
+        assert!(fs::symlink_metadata(bin.join("ln")).unwrap().is_symlink());
+        assert_eq!(names(&other), ["keep.txt"]);
+    }
+
+    #[test]
+    fn a_failed_remove_is_a_failure_and_the_run_goes_on() {
+        let (_t, s, d) = pair();
+        put(&d, "a.txt", "a", 100);
+        put(&d, "b.txt", "b", 100);
+        put(&s, "z.txt", "z", 100);
+        let plan = run(&s, &d, Mode::Mirror);
+        let a = mirror_run(&s, &d, &plan, &|p| {
+            if p.ends_with("a.txt") {
+                Err(anyhow!("no Trash here"))
+            } else {
+                Ok(fs::remove_file(p)?)
+            }
+        });
+        assert_eq!(errors(&a), [("a.txt".into(), "no Trash here".into())]);
+        assert_eq!((a.deleted, a.copied), (1, 1));
+        assert_eq!(names(&d), ["a.txt", "z.txt"]);
     }
 }
