@@ -4,6 +4,7 @@ use crate::a11y::Named as _;
 use crate::i18n::tr;
 use crate::keys::Action;
 use anyhow::{Context, Result};
+use image::codecs::avif::AvifEncoder;
 use image::codecs::ico::{IcoEncoder, IcoFrame};
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
@@ -22,6 +23,8 @@ pub enum Format {
     Tiff,
     Bmp,
     Ico,
+    Avif,
+    Gif,
 }
 
 impl Format {
@@ -33,6 +36,8 @@ impl Format {
             Self::Tiff => image::ImageFormat::Tiff,
             Self::Bmp => image::ImageFormat::Bmp,
             Self::Ico => image::ImageFormat::Ico,
+            Self::Avif => image::ImageFormat::Avif,
+            Self::Gif => image::ImageFormat::Gif,
         }
     }
 
@@ -44,11 +49,13 @@ impl Format {
             Self::Tiff => "tiff",
             Self::Bmp => "bmp",
             Self::Ico => "ico",
+            Self::Avif => "avif",
+            Self::Gif => "gif",
         }
     }
 }
 
-/// JPEG compression: a smaller file or a better picture. Other formats ignore it.
+/// JPEG and AVIF compression: a smaller file or a better picture. Other formats ignore it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum JpegQuality {
     Smaller,
@@ -63,6 +70,14 @@ impl JpegQuality {
         match self {
             Self::Smaller => 55,
             Self::Standard => 75,
+            Self::Better => 90,
+        }
+    }
+
+    fn avif_value(self) -> u8 {
+        match self {
+            Self::Smaller => 60,
+            Self::Standard => 80,
             Self::Better => 90,
         }
     }
@@ -233,11 +248,13 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             (tr("image_convert.format_tiff"), Format::Tiff),
             (tr("image_convert.format_bmp"), Format::Bmp),
             (tr("image_convert.format_ico"), Format::Ico),
+            (tr("image_convert.format_avif"), Format::Avif),
+            (tr("image_convert.format_gif"), Format::Gif),
         ] {
             ui.radio_value(&mut d.format, f, label);
         }
     });
-    if d.format == Format::Jpeg {
+    if matches!(d.format, Format::Jpeg | Format::Avif) {
         ui.label(tr("image_convert.quality"))
             .on_hover_text(tr("image_convert.quality_hover"));
         ui.horizontal(|ui| {
@@ -390,6 +407,12 @@ pub fn run(
             (Format::Bmp, color) if color.has_alpha() => decoded = decoded.to_rgba8().into(),
             (Format::Bmp, _) => decoded = decoded.to_rgb8().into(),
             (Format::Ico, _) => decoded = decoded.to_rgba8().into(),
+            // The AVIF encoder is fed 8-bit colour; 16-bit and float pixels become 8-bit.
+            (Format::Avif, image::ColorType::Rgb8 | image::ColorType::Rgba8) => {}
+            (Format::Avif, color) if color.has_alpha() => decoded = decoded.to_rgba8().into(),
+            (Format::Avif, _) => decoded = decoded.to_rgb8().into(),
+            // One frame through the GIF encoder's quantizer; fully transparent pixels stay so.
+            (Format::Gif, _) => decoded = decoded.to_rgba8().into(),
             _ => {}
         }
         check()?;
@@ -448,6 +471,11 @@ pub fn run(
             let mut writer = BufWriter::new(file);
             if format == Format::Jpeg {
                 let encoder = JpegEncoder::new_with_quality(&mut writer, quality.value());
+                decoded.write_with_encoder(encoder)?;
+            } else if format == Format::Avif {
+                // shortcut: speed 8 trades some size for a quick job; offer slower speeds if asked.
+                let encoder =
+                    AvifEncoder::new_with_speed_quality(&mut writer, 8, quality.avif_value());
                 decoded.write_with_encoder(encoder)?;
             } else if format == Format::Ico {
                 // The common icon sizes below the picture's, plus the picture fitted within
@@ -634,7 +662,7 @@ mod tests {
             .unwrap();
         let original = std::fs::read(&src).unwrap();
         std::fs::write(dir.path().join("photo.jpg"), b"keep").unwrap();
-        for format in [Format::Png, Format::Jpeg, Format::WebP] {
+        for format in [Format::Png, Format::Jpeg, Format::WebP, Format::Gif] {
             let reports = std::cell::RefCell::new(Vec::new());
             run(
                 std::slice::from_ref(&src),
@@ -650,14 +678,15 @@ mod tests {
             )
             .unwrap();
             assert_eq!(reports.borrow().last().unwrap().done_items, 1);
-            let name = if format == Format::WebP {
-                "photo.webp".to_owned()
+            let name = if matches!(format, Format::WebP | Format::Gif) {
+                format!("photo.{}", format.extension())
             } else {
                 format!("photo - converted 1.{}", format.extension())
             };
             let output = image::open(dir.path().join(name)).unwrap();
             assert_eq!((output.width(), output.height()), (8, 4));
-            if format != Format::Jpeg {
+            // GIF transparency is all or nothing.
+            if !matches!(format, Format::Jpeg | Format::Gif) {
                 assert_eq!(output.to_rgba8().get_pixel(0, 0)[3], 128);
             }
         }
@@ -1287,9 +1316,134 @@ mod tests {
             tr("image_convert.format_tiff"),
             tr("image_convert.format_bmp"),
             tr("image_convert.format_ico"),
+            tr("image_convert.format_avif"),
+            tr("image_convert.format_gif"),
         ];
         crate::i18n::set("en");
-        assert_eq!(got, ["TIFF", "BMP", "ICO (icono, hasta 256 píxeles)"]);
+        assert_eq!(
+            got,
+            [
+                "TIFF",
+                "BMP",
+                "ICO (icono, hasta 256 píxeles)",
+                "AVIF",
+                "GIF"
+            ]
+        );
+    }
+
+    /// Converts `src` with no other change and returns the output's bytes, removing it.
+    fn converted_bytes(src: &std::path::Path, format: Format, quality: JpegQuality) -> Vec<u8> {
+        run(
+            &[src.to_path_buf()],
+            format,
+            quality,
+            Turn::None,
+            Flip::None,
+            None,
+            Crop::None,
+            false,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_or_else(|e| panic!("{} to {format:?}: {e:#}", src.display()));
+        let out = src.with_extension(format.extension());
+        let bytes = std::fs::read(&out).unwrap();
+        std::fs::remove_file(out).unwrap();
+        bytes
+    }
+
+    /// Checks the AVIF `ftyp` box and returns the size from its `ispe` box; the image
+    /// crate cannot decode AVIF without dav1d.
+    fn avif_size(bytes: &[u8]) -> (u32, u32) {
+        assert_eq!(&bytes[4..12], b"ftypavif");
+        let at = bytes
+            .windows(4)
+            .position(|w| w == b"ispe")
+            .expect("ispe box")
+            + 8;
+        let be = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+        (be(at), be(at + 4))
+    }
+
+    #[test]
+    fn converts_png_to_avif_and_gif() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("photo.png");
+        image::RgbaImage::from_fn(48, 32, |x, y| {
+            image::Rgba([(x * 5) as u8, (y * 7) as u8, 90, 255])
+        })
+        .save(&src)
+        .unwrap();
+        let avif = converted_bytes(&src, Format::Avif, JpegQuality::Standard);
+        assert_eq!(avif_size(&avif), (48, 32));
+        let gif = image::load_from_memory_with_format(
+            &converted_bytes(&src, Format::Gif, JpegQuality::Standard),
+            image::ImageFormat::Gif,
+        )
+        .unwrap();
+        assert_eq!((gif.width(), gif.height()), (48, 32));
+    }
+
+    #[test]
+    fn avif_quality_changes_the_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let noise = image::open(noisy_png(dir.path()))
+            .unwrap()
+            .crop_imm(0, 0, 64, 64);
+        let src = dir.path().join("small noise.png");
+        noise.save(&src).unwrap();
+        let smaller = converted_bytes(&src, Format::Avif, JpegQuality::Smaller);
+        let better = converted_bytes(&src, Format::Avif, JpegQuality::Better);
+        assert!(
+            smaller.len() < better.len(),
+            "{} vs {}",
+            smaller.len(),
+            better.len()
+        );
+    }
+
+    #[test]
+    fn gif_keeps_transparent_pixels_transparent() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("half.png");
+        image::RgbaImage::from_fn(8, 4, |x, _| {
+            if x < 4 {
+                image::Rgba([200, 30, 30, 0])
+            } else {
+                image::Rgba([20, 40, 200, 255])
+            }
+        })
+        .save(&src)
+        .unwrap();
+        let gif = convert_to(&src, Format::Gif).to_rgba8();
+        assert_eq!(gif.get_pixel(0, 0)[3], 0);
+        assert_eq!(gif.get_pixel(3, 3)[3], 0);
+        assert_eq!(gif.get_pixel(4, 0)[3], 255);
+        assert_eq!(gif.get_pixel(7, 3)[3], 255);
+    }
+
+    #[test]
+    fn sixteen_bit_and_float_images_convert_to_avif_and_gif() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("deep.png");
+        image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(16, 8, |x, y| {
+            image::Rgba([60000, (x * 3000) as u16, (y * 7000) as u16, 40000])
+        })
+        .save(&deep)
+        .unwrap();
+        let float = dir.path().join("float.exr");
+        image::DynamicImage::from(image::Rgba32FImage::from_fn(16, 8, |x, y| {
+            image::Rgba([x as f32 / 16.0, y as f32 / 8.0, 0.5, 1.0])
+        }))
+        .save(&float)
+        .unwrap();
+        for src in [&deep, &float] {
+            let avif = converted_bytes(src, Format::Avif, JpegQuality::Standard);
+            assert_eq!(avif_size(&avif), (16, 8), "{}", src.display());
+            let gif = convert_to(src, Format::Gif);
+            assert_eq!((gif.width(), gif.height()), (16, 8), "{}", src.display());
+        }
     }
 
     #[test]
