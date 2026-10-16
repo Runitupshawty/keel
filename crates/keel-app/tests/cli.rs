@@ -1461,3 +1461,33 @@ fn folder_sync_preview_prints_the_plan_and_writes_nothing() {
     let out = env.run(&["folder-sync", "preview", &src, &docs]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn folder_sync_run_copies_and_reports() {
+    let env = env();
+    let dst = tempfile::tempdir().unwrap();
+    std::fs::write(dst.path().join("stale.txt"), b"old").unwrap();
+    let (src, d) = (s(env.files.path()), s(dst.path()));
+    let text = env.ok(&["folder-sync", "run", &src, &d]);
+    for want in [
+        "mkdir   docs",
+        "copied  notes.txt",
+        "2 copied, 0 updated (14 B written), 0 failed",
+    ] {
+        assert!(text.lines().any(|l| l.starts_with(want)), "{text}");
+    }
+    assert_eq!(
+        std::fs::read(dst.path().join("docs/invoice-2026.pdf")).unwrap(),
+        b"pdf bytes"
+    );
+    // Copy mode never deletes.
+    assert!(dst.path().join("stale.txt").exists());
+    let again = env.ok(&["folder-sync", "preview", &src, &d]);
+    assert!(again.starts_with("0 to copy, 0 to update"), "{again}");
+    let doc: Value =
+        serde_json::from_str(&env.ok(&["folder-sync", "run", &src, &d, "--json"])).unwrap();
+    assert_eq!(doc["copied"], 0, "{doc}");
+    // Nested folders are a usage error.
+    let out = env.run(&["folder-sync", "run", &src, &env.file("docs")]);
+    assert_eq!(out.status.code(), Some(2));
+}

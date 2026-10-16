@@ -96,7 +96,7 @@ Keel column: **Has** (where it is documented), **Part** (what is missing), **Lac
 | Set attributes, create links | described | [SD-OPS] | **Has**: hidden, read-only, Unix mode; symbolic links, junctions, hard links ([files.md](files.md#folder-operations)) |
 | Trash list and empty | described | [SD-OPS] | **Has** ([files.md](files.md#recycle-bin-and-trash)) |
 | Durable jobs: progress, cancel, restart recovery, logs | described; ETA in v1 (0.4.0), live copy speed in alpha.2 | [SD-README], [SD-REL] | **Has**: resume after restart ([library.md](library.md#library)); time left is not documented |
-| File sync relationships: copy, mirror, two-way, archive, on-demand cache | described (no status) | [SD-SYNC] | **Part**: `keel folder-sync preview` lists what a one-way copy or mirror would do between two local folders ([folder-sync.md](folder-sync.md)); nothing runs yet, no two-way, archive or on-demand cache |
+| File sync relationships: copy, mirror, two-way, archive, on-demand cache | described (no status) | [SD-SYNC] | **Part**: `keel folder-sync preview` lists what a one-way copy or mirror would do between two local folders, and `keel folder-sync run` carries out a one-way copy (new and changed files, no deletes) ([folder-sync.md](folder-sync.md)); no mirror run, two-way, archive or on-demand cache |
 
 ### Devices and sharing
 
