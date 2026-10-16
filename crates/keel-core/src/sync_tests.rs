@@ -1022,3 +1022,162 @@ fn an_epoch_change_resets_the_seq_before_saving_the_epoch() {
     b.pull(&a);
     assert!(b.tag("Fresh").is_some());
 }
+
+impl Device {
+    /// The collection named `name` here, with its items' names in order.
+    fn collection(&self, name: &str) -> Option<Vec<String>> {
+        let c = (self.lib.collections().unwrap().into_iter()).find(|c| c.name == name)?;
+        let items = self.lib.collection_items(c.id).unwrap();
+        Some(items.into_iter().map(|h| h.name).collect())
+    }
+
+    fn collection_names(&self) -> Vec<String> {
+        (self.lib.collections().unwrap().into_iter())
+            .map(|c| c.name)
+            .collect()
+    }
+}
+
+#[test]
+fn collections_and_their_items_reach_a_paired_device() {
+    let files = [("photo.jpg", "beach"), ("ticket.pdf", "boarding pass")];
+    let a = device("deva", &files);
+    let b = device(
+        "devb",
+        &[("copy.jpg", "beach"), ("ticket.pdf", "boarding pass")],
+    );
+    a.hash();
+    b.hash();
+    let trip = a.lib.create_collection("Trip").unwrap();
+    (a.lib)
+        .add_to_collection(trip, &[a.rec("ticket.pdf"), a.rec("photo.jpg")])
+        .unwrap();
+    let done = b.pull(&a);
+    assert_eq!((done.applied, done.rejected), (3, 0), "{done:?}");
+    assert_eq!(b.collection("Trip").unwrap(), ["ticket.pdf", "copy.jpg"]);
+    // Received changes are not logged again (sync is pairwise).
+    assert!(b.lib.sync_page(0, SYNC_PAGE).unwrap().entries.is_empty());
+    let uid = a.lib.collection_uid(trip).unwrap();
+    let on_b = b.lib.collection_by_uid(&uid).unwrap();
+    assert!(on_b.is_some(), "same stable id");
+
+    // Items that arrive before their collection wait for it.
+    let c = device("devc", &[("photo.jpg", "beach")]);
+    c.hash();
+    let mut page = a.lib.sync_page(0, SYNC_PAGE).unwrap();
+    page.entries.reverse();
+    c.lib.sync_apply("deva", &page).unwrap();
+    assert_eq!(c.collection("Trip").unwrap(), ["photo.jpg"]);
+}
+
+#[test]
+fn a_renamed_or_deleted_collection_follows_on_the_other_device() {
+    let a = device("deva", &[("f.txt", "x")]);
+    let b = device("devb", &[("g.txt", "x")]);
+    a.hash();
+    b.hash();
+    let trip = a.lib.create_collection("Trip").unwrap();
+    a.lib.add_to_collection(trip, &[a.rec("f.txt")]).unwrap();
+    b.pull(&a);
+    a.lib.rename_collection(trip, "Paris 2026").unwrap();
+    assert_eq!(b.pull(&a).applied, 1);
+    assert_eq!(b.collection_names(), ["Paris 2026"]);
+    assert_eq!(b.collection("Paris 2026").unwrap(), ["g.txt"]);
+    let uid = a.lib.collection_uid(trip).unwrap();
+    a.lib.delete_collection(trip).unwrap();
+    assert_eq!(b.pull(&a).applied, 1);
+    assert!(b.collection_names().is_empty());
+    // Its items' entries went with it: the tombstone stands for them.
+    let page = a.lib.sync_page(0, SYNC_PAGE).unwrap();
+    assert!(
+        !(page.entries.iter()).any(|e| matches!(e.op, SyncOp::Member { .. })),
+        "{page:?}"
+    );
+    // An item of the deleted collection does not bring it back.
+    let late = page_of(vec![entry(
+        1,
+        100,
+        SyncOp::Member {
+            collection: uid,
+            target: SyncTarget::Content("0".repeat(64)),
+            on: true,
+        },
+    )]);
+    assert_eq!(b.lib.sync_apply("devc", &late).unwrap().stale, 1);
+}
+
+#[test]
+fn an_item_taken_out_leaves_the_other_devices_collection() {
+    let a = device("deva", &[("a.txt", "one"), ("b.txt", "two")]);
+    let b = device("devb", &[("a.txt", "one"), ("b.txt", "two")]);
+    a.hash();
+    b.hash();
+    let trip = a.lib.create_collection("Trip").unwrap();
+    (a.lib)
+        .add_to_collection(trip, &[a.rec("a.txt"), a.rec("b.txt")])
+        .unwrap();
+    b.pull(&a);
+    assert_eq!(b.collection("Trip").unwrap(), ["a.txt", "b.txt"]);
+    a.lib
+        .remove_from_collection(trip, &[a.rec("a.txt")])
+        .unwrap();
+    assert_eq!(b.pull(&a).applied, 1);
+    assert_eq!(b.collection("Trip").unwrap(), ["b.txt"]);
+    // Taken out on b, it is taken out on a too.
+    let on_b = b.lib.collections().unwrap()[0].id;
+    b.lib
+        .remove_from_collection(on_b, &[b.rec("b.txt")])
+        .unwrap();
+    a.pull(&b);
+    assert!(a.collection("Trip").unwrap().is_empty());
+}
+
+#[test]
+fn a_received_collection_with_a_taken_name_gets_a_free_name() {
+    let a = device("deva", &[]);
+    let b = device("devb", &[]);
+    b.lib.create_collection("Trip").unwrap();
+    let theirs = a.lib.create_collection("trip").unwrap();
+    b.pull(&a);
+    assert_eq!(b.collection_names(), ["Trip", "trip (2)"]);
+    // A rename to a free name takes it as it is.
+    a.lib.rename_collection(theirs, "Work").unwrap();
+    b.pull(&a);
+    assert_eq!(b.collection_names(), ["Trip", "Work"]);
+    // A received name follows the tag name rules.
+    let bad = page_of(vec![entry(
+        1,
+        100,
+        SyncOp::Collection {
+            uid: "abc".into(),
+            name: " padded".into(),
+        },
+    )]);
+    assert_eq!(b.lib.sync_apply("devc", &bad).unwrap().rejected, 1);
+}
+
+#[test]
+fn collections_made_before_sync_are_seeded_once() {
+    let a = device("deva", &[("f.txt", "x")]);
+    a.hash();
+    let trip = a.lib.create_collection("Before").unwrap();
+    a.lib.add_to_collection(trip, &[a.rec("f.txt")]).unwrap();
+    // As a library from before collections synced: nothing logged, not seeded.
+    {
+        let c = a.lib.shared.db.get().unwrap();
+        c.execute_batch(
+            "DELETE FROM sync_log; DELETE FROM sync_key;
+             DELETE FROM meta WHERE key = 'sync_collections_seeded';",
+        )
+        .unwrap();
+    }
+    a.lib.sync_seed_collections().unwrap();
+    a.lib.sync_seed_collections().unwrap();
+    let page = a.lib.sync_page(0, SYNC_PAGE).unwrap();
+    assert_eq!(page.entries.len(), 2, "{page:?}");
+    assert!(matches!(page.entries[0].op, SyncOp::Collection { .. }));
+    let b = device("devb", &[("g.txt", "x")]);
+    b.hash();
+    b.pull(&a);
+    assert_eq!(b.collection("Before").unwrap(), ["g.txt"]);
+}

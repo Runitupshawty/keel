@@ -470,3 +470,13 @@ CREATE TABLE collection_item(
     record INTEGER NOT NULL,
     pos INTEGER NOT NULL,
     PRIMARY KEY(collection, source, record)) WITHOUT ROWID;
+
+-- @library 11
+-- Library sync of collections: every collection gets a stable id (`uid`, random) that
+-- devices agree on, like a tag's.
+ALTER TABLE collection ADD COLUMN uid TEXT;
+UPDATE collection SET uid = lower(hex(randomblob(16)));
+CREATE UNIQUE INDEX collection_uid ON collection(uid);
+CREATE TRIGGER collection_uid_ai AFTER INSERT ON collection WHEN new.uid IS NULL BEGIN
+    UPDATE collection SET uid = lower(hex(randomblob(16))) WHERE id = new.id;
+END;

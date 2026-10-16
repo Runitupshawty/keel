@@ -18,8 +18,12 @@
 //! device's own sources: a peer's path targets only ever land in this library's sources
 //! of that peer (`node://<peer>/<source>/...`), never in a local folder. Folder styles
 //! (`SyncOp::Style`) are path targets only. A device from before folder styles cannot
-//! read them: keel-net serves them only to a puller that says it can.
+//! read them: keel-net serves them only to a puller that says it can. Collections
+//! (`SyncOp::Collection`, by stable id) and their items (`SyncOp::Member`, targets like an
+//! assignment's) travel the same way, to pullers that say they read them; item order
+//! does not (a received item goes at the end).
 
+use crate::collections::CollectionId;
 use crate::library::Source;
 use crate::styles::FolderStyle;
 use crate::tags::{TagId, FAVORITES};
@@ -100,9 +104,24 @@ pub enum SyncOp {
         color: Option<String>,
         icon: Option<String>,
     },
+    /// A collection as it is now (created or renamed), by its stable id.
+    Collection {
+        uid: String,
+        name: String,
+    },
+    CollectionDeleted {
+        uid: String,
+    },
+    /// A file or folder put in (`on`) or taken out of the collection `collection` (its
+    /// stable id).
+    Member {
+        collection: String,
+        target: SyncTarget,
+        on: bool,
+    },
 }
 
-/// What an assignment is about.
+/// What an assignment (or a collection item) is about.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncTarget {
     /// Every file with this content id (64 hex digits).
@@ -223,10 +242,32 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+impl SyncTarget {
+    fn valid(&self) -> bool {
+        match self {
+            SyncTarget::Content(h) => valid_hex(h),
+            SyncTarget::Path { source, path } => valid_device(source) && valid_path(path),
+        }
+    }
+
+    /// The end of its key: `c:<hash>` or `p:<device>:<source>:<path>`.
+    fn key(&self, device: &str) -> String {
+        match self {
+            SyncTarget::Content(h) => format!("c:{h}"),
+            SyncTarget::Path { source, path } => format!("p:{device}:{source}:{path}"),
+        }
+    }
+}
+
 impl SyncOp {
     fn check(&self) -> Result<()> {
         use SyncOp::*;
         let ok = match self {
+            Collection { uid, name } => valid_uid(uid) && valid_tag_name(name),
+            CollectionDeleted { uid } => valid_uid(uid),
+            Member {
+                collection, target, ..
+            } => valid_uid(collection) && target.valid(),
             Tag {
                 uid,
                 name,
@@ -242,15 +283,7 @@ impl SyncOp {
                         .is_none_or(|p| valid_uid(p) && p != FAVORITES_UID && p != uid)
             }
             TagDeleted { uid } => valid_uid(uid) && uid != FAVORITES_UID,
-            Assign { tag, target, .. } => {
-                valid_uid(tag)
-                    && match target {
-                        SyncTarget::Content(h) => valid_hex(h),
-                        SyncTarget::Path { source, path } => {
-                            valid_device(source) && valid_path(path)
-                        }
-                    }
-            }
+            Assign { tag, target, .. } => valid_uid(tag) && target.valid(),
             Content { source, path, cas } => {
                 valid_device(source) && valid_path(path) && valid_hex(cas)
             }
@@ -282,7 +315,11 @@ impl SyncOp {
         match self {
             SyncOp::Tag { uid, .. } | SyncOp::TagDeleted { uid } => Some(uid),
             SyncOp::Assign { tag, .. } => Some(tag),
-            SyncOp::Content { .. } | SyncOp::Style { .. } => None,
+            SyncOp::Content { .. }
+            | SyncOp::Style { .. }
+            | SyncOp::Collection { .. }
+            | SyncOp::CollectionDeleted { .. }
+            | SyncOp::Member { .. } => None,
         }
     }
 
@@ -294,14 +331,14 @@ impl SyncOp {
                 format!("tag:{}", tag.unwrap_or(uid))
             }
             SyncOp::Assign { tag: t, target, .. } => {
-                let tag = tag.unwrap_or(t);
-                match target {
-                    SyncTarget::Content(h) => format!("as:{tag}:c:{h}"),
-                    SyncTarget::Path { source, path } => {
-                        format!("as:{tag}:p:{device}:{source}:{path}")
-                    }
-                }
+                format!("as:{}:{}", tag.unwrap_or(t), target.key(device))
             }
+            SyncOp::Collection { uid, .. } | SyncOp::CollectionDeleted { uid } => {
+                format!("co:{uid}")
+            }
+            SyncOp::Member {
+                collection, target, ..
+            } => format!("cm:{collection}:{}", target.key(device)),
             SyncOp::Content { source, path, .. } => format!("ct:{device}:{source}:{path}"),
             SyncOp::Style { source, path, .. } => format!("st:{device}:{source}:{path}"),
         }
@@ -310,9 +347,9 @@ impl SyncOp {
     /// False for tombstones (a deleted tag, an assignment taken off).
     fn live(&self) -> bool {
         match self {
-            SyncOp::TagDeleted { .. } => false,
-            SyncOp::Assign { on, .. } => *on,
-            SyncOp::Tag { .. } | SyncOp::Content { .. } => true,
+            SyncOp::TagDeleted { .. } | SyncOp::CollectionDeleted { .. } => false,
+            SyncOp::Assign { on, .. } | SyncOp::Member { on, .. } => *on,
+            SyncOp::Tag { .. } | SyncOp::Content { .. } | SyncOp::Collection { .. } => true,
             SyncOp::Style { color, icon, .. } => color.is_some() || icon.is_some(),
         }
     }
@@ -343,6 +380,8 @@ struct Touched {
     tags: HashSet<String>,
     /// Files whose content id arrived: the end of their path keys.
     paths: HashSet<String>,
+    /// Collections (stable ids) that arrived or changed.
+    collections: HashSet<String>,
 }
 
 /// A `node://<device>/<source>/<sub>` root: (device, source, sub).
@@ -439,6 +478,22 @@ impl Library {
         records: &[i64],
         on: bool,
     ) -> Result<Vec<Change>> {
+        self.target_changes(src, records, on, |target| SyncOp::Assign {
+            tag: uid.to_owned(),
+            target,
+            on,
+        })
+    }
+
+    /// `assign_changes` for any change about a target (`op` makes it): the targets of
+    /// records of `src`, put on (`on`) or taken off.
+    pub(crate) fn target_changes(
+        &self,
+        src: &Source,
+        records: &[i64],
+        on: bool,
+        op: impl Fn(SyncTarget) -> SyncOp,
+    ) -> Result<Vec<Change>> {
         let node = if src.is_device() {
             node_root(src)
         } else {
@@ -481,11 +536,7 @@ impl Library {
                 )),
             };
             let mut push = |target, device: &str, serve| {
-                let op = SyncOp::Assign {
-                    tag: uid.to_owned(),
-                    target,
-                    on,
-                };
+                let op = op(target);
                 out.push(Change {
                     key: op.key(device),
                     op,
@@ -496,12 +547,7 @@ impl Library {
                 (Some(h), by_path) if h.len() == 32 => {
                     push(SyncTarget::Content(hex(&h)), "", true);
                     if let Some((target, device, serve)) = by_path.filter(|_| !on) {
-                        let key = SyncOp::Assign {
-                            tag: uid.to_owned(),
-                            target: target.clone(),
-                            on,
-                        }
-                        .key(&device);
+                        let key = op(target.clone()).key(&device);
                         if path_on.query_row([key], |r| r.get::<_, bool>(0))? {
                             push(target, &device, serve);
                         }
@@ -558,7 +604,14 @@ impl Library {
     /// them). Received ones stay: they apply again if a later change of another device
     /// brings the tag back.
     pub(crate) fn forget_assignments(&self, uid: &str) -> Result<()> {
-        let (from, to) = (format!("as:{uid}:"), format!("as:{uid};"));
+        self.forget_under(&format!("as:{uid}"))
+    }
+
+    /// Forgets this device's entries whose key is under `prefix` (`as:<tag>`,
+    /// `cm:<collection>`).
+    fn forget_under(&self, prefix: &str) -> Result<()> {
+        // ';' sorts right after ':'.
+        let (from, to) = (format!("{prefix}:"), format!("{prefix};"));
         let c = self.shared.db.get()?;
         c.execute(
             "DELETE FROM sync_key WHERE key >= ?1 AND key < ?2 AND device = ''",
@@ -713,11 +766,85 @@ impl Library {
     /// serving device leaves them out for a puller that cannot read them) and its position
     /// moved past them; applying an entry twice changes nothing.
     pub(crate) fn sync_reread_for_styles(&self) -> Result<()> {
-        if self.shared.db.meta("sync_styles_read")?.is_some() {
+        self.sync_reread_once("sync_styles_read")
+    }
+
+    /// `sync_reread_for_styles` for collections (an older Keel pulled without them).
+    pub(crate) fn sync_reread_for_collections(&self) -> Result<()> {
+        self.sync_reread_once("sync_collections_read")
+    }
+
+    fn sync_reread_once(&self, flag: &str) -> Result<()> {
+        if self.shared.db.meta(flag)?.is_some() {
             return Ok(());
         }
         (self.shared.db.get()?).execute("UPDATE sync_peer SET seq = 0", [])?;
-        self.shared.db.set_meta("sync_styles_read", "1")
+        self.shared.db.set_meta(flag, "1")
+    }
+
+    /// The collection `id` as it is now, as a change to log.
+    pub(crate) fn collection_change(&self, id: CollectionId) -> Result<Change> {
+        let (uid, name) = self
+            .shared
+            .db
+            .get()?
+            .query_row(
+                "SELECT uid, name FROM collection WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .with_context(|| format!("no collection {id}"))?;
+        Ok(Change::local(SyncOp::Collection { uid, name }))
+    }
+
+    /// The item changes for `records` put in (`on`) or taken out of the collection `uid`,
+    /// with targets as `assign_changes` makes them.
+    pub(crate) fn member_changes(
+        &self,
+        uid: &str,
+        records: &[RecordRef],
+        on: bool,
+    ) -> Result<Vec<Change>> {
+        let mut out = Vec::new();
+        for group in records.chunk_by(|a, b| a.source == b.source) {
+            let Some(src) = self.source(&group[0].source) else {
+                continue;
+            };
+            let ids: Vec<i64> = group.iter().map(|r| r.id).collect();
+            out.extend(
+                self.target_changes(&src, &ids, on, |target| SyncOp::Member {
+                    collection: uid.to_owned(),
+                    target,
+                    on,
+                })?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Logs the collection `uid` deleted here: its items' entries go (the tombstone
+    /// stands for them).
+    pub(crate) fn log_collection_deleted(&self, uid: &str) -> Result<()> {
+        let uid = uid.to_owned();
+        self.log_sync(vec![Change::local(SyncOp::CollectionDeleted {
+            uid: uid.clone(),
+        })])?;
+        self.forget_under(&format!("cm:{uid}"))
+    }
+
+    /// Once per library: logs the collections and items that existed before collections
+    /// synced.
+    pub(crate) fn sync_seed_collections(&self) -> Result<()> {
+        if self.shared.db.meta("sync_collections_seeded")?.is_some() {
+            return Ok(());
+        }
+        for c in self.collections()? {
+            let uid = self.collection_uid(c.id)?;
+            let mut changes = vec![self.collection_change(c.id)?];
+            changes.extend(self.member_changes(&uid, &self.item_refs(c.id)?, true)?);
+            self.log_sync(changes)?;
+        }
+        self.shared.db.set_meta("sync_collections_seeded", "1")
     }
 
     /// Once per library: logs the tags and assignments that existed before sync, so a
@@ -983,20 +1110,23 @@ impl Library {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            // An assignment of a deleted tag stays deleted.
-            let dead_tag = match (&e.op, &canon) {
-                (SyncOp::Assign { .. }, Some(tag)) => {
-                    c.query_row(
-                        "SELECT live FROM sync_key WHERE key = ?1",
-                        [format!("tag:{tag}")],
-                        |r| r.get::<_, bool>(0),
-                    )
+            // An assignment of a deleted tag (an item of a deleted collection) stays deleted.
+            let owner = match (&e.op, &canon) {
+                (SyncOp::Assign { .. }, Some(tag)) => Some(format!("tag:{tag}")),
+                (SyncOp::Member { collection, .. }, _) => Some(format!("co:{collection}")),
+                _ => None,
+            };
+            let dead_owner = match owner {
+                Some(owner) => {
+                    c.query_row("SELECT live FROM sync_key WHERE key = ?1", [owner], |r| {
+                        r.get::<_, bool>(0)
+                    })
                     .optional()?
                         == Some(false)
                 }
-                _ => false,
+                None => false,
             };
-            let wins = !dead_tag
+            let wins = !dead_owner
                 && winner.clone().is_none_or(|(lamport, d)| {
                     let d = if d.is_empty() {
                         me.as_str()
@@ -1039,6 +1169,9 @@ impl Library {
                 }
                 SyncOp::Content { source, path, .. } => {
                     touched.paths.insert(format!(":p:{device}:{source}:{path}"));
+                }
+                SyncOp::Collection { uid, .. } => {
+                    touched.collections.insert(uid.clone());
                 }
                 _ => {}
             }
@@ -1095,33 +1228,112 @@ impl Library {
         except: Option<TagId>,
     ) -> Result<String> {
         let c = self.shared.db.get()?;
-        let taken = |n: &str| -> Result<bool> {
+        free_name_by(name, |n| {
             Ok(c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM tag WHERE coalesce(parent, 0) = coalesce(?1, 0)
                      AND name = ?2 COLLATE NOCASE AND id <> coalesce(?3, 0))",
                 params![parent, n, except],
                 |r| r.get(0),
             )?)
-        };
-        let mut candidate = name.to_owned();
-        let mut n = 2;
-        while taken(&candidate)? {
-            // The name is cut (on a character) so it stays within the name limit.
-            let suffix = format!(" ({n})");
-            let mut end = name.len().min(MAX_NAME.saturating_sub(suffix.len()));
-            while !name.is_char_boundary(end) {
-                end -= 1;
-            }
-            candidate = format!("{}{suffix}", &name[..end]);
-            n += 1;
-        }
-        Ok(candidate)
+        })
     }
 
+    /// The collection `uid` names here.
+    pub(crate) fn collection_by_uid(&self, uid: &str) -> Result<Option<CollectionId>> {
+        Ok(self
+            .shared
+            .db
+            .get()?
+            .query_row("SELECT id FROM collection WHERE uid = ?1", [uid], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+}
+
+/// `name`, or `name (2)`, `name (3)`… while `taken` says it is, cut (on a character) to
+/// stay within the name limit.
+fn free_name_by(name: &str, taken: impl Fn(&str) -> Result<bool>) -> Result<String> {
+    let mut candidate = name.to_owned();
+    let mut n = 2;
+    while taken(&candidate)? {
+        // The name is cut (on a character) so it stays within the name limit.
+        let suffix = format!(" ({n})");
+        let mut end = name.len().min(MAX_NAME.saturating_sub(suffix.len()));
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        candidate = format!("{}{suffix}", &name[..end]);
+        n += 1;
+    }
+    Ok(candidate)
+}
+
+impl Library {
     /// One winning remote change (at Lamport time `lamport`). True when the tag
     /// definitions changed.
     fn apply_op(&self, device: &str, op: &SyncOp, lamport: u64) -> Result<bool> {
         match op {
+            SyncOp::Collection { uid, name } => {
+                // shortcut: a collection made on two devices under one name stays two (the
+                // received one gets a free name), when people want them merged, merge by
+                // name as tags do (`merge_received`).
+                let c = self.shared.db.get()?;
+                let name = free_name_by(name, |n| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM collection
+                             WHERE name = ?1 COLLATE NOCASE AND uid IS NOT ?2)",
+                        params![n, uid],
+                        |r| r.get(0),
+                    )?)
+                })?;
+                c.execute(
+                    "INSERT INTO collection(name, uid) VALUES (?1, ?2)
+                     ON CONFLICT(uid) DO UPDATE SET name = excluded.name",
+                    params![name, uid],
+                )?;
+                Ok(false)
+            }
+            SyncOp::CollectionDeleted { uid } => {
+                if let Some(id) = self.collection_by_uid(uid)? {
+                    self.delete_collection_rows(id)?;
+                }
+                // Its items go with it, received ones too.
+                let c = self.shared.db.get()?;
+                c.execute(
+                    "DELETE FROM sync_key WHERE key >= ?1 AND key < ?2",
+                    [format!("cm:{uid}:"), format!("cm:{uid};")],
+                )?;
+                // What this device served of it goes too, with a tombstone of its own (as
+                // a deleted tag's), so a device pairing later does not get it back.
+                let served: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_log WHERE key = ?1)",
+                    [format!("co:{uid}")],
+                    |r| r.get(0),
+                )?;
+                drop(c);
+                self.forget_under(&format!("cm:{uid}"))?;
+                if served {
+                    self.log_sync(vec![Change::local(op.clone())])?;
+                }
+                Ok(false)
+            }
+            SyncOp::Member {
+                collection,
+                target,
+                on,
+            } => {
+                // A collection not known yet: applied once it arrives (`sync_reapply`).
+                if let Some(id) = self.collection_by_uid(collection)? {
+                    let key = format!("cm:{collection}");
+                    let records = self.records_for(device, target, &key, lamport)?;
+                    match on {
+                        true => self.add_items(id, &records)?,
+                        false => self.remove_items(id, &records)?,
+                    };
+                }
+                Ok(false)
+            }
             SyncOp::Tag {
                 uid,
                 name,
@@ -1237,7 +1449,8 @@ impl Library {
                 // A tag not known yet: applied once it arrives (`sync_reapply`).
                 if let Some(id) = self.resolve_uid(tag)? {
                     let canon = self.canon_uid(tag)?;
-                    let records = self.records_for(device, target, &canon, lamport)?;
+                    let key = format!("as:{canon}");
+                    let records = self.records_for(device, target, &key, lamport)?;
                     self.set_tag_rows(id, &records, *on)?;
                 }
                 Ok(false)
@@ -1302,14 +1515,15 @@ impl Library {
 
     /// The records here that a target of `device` names: copies of the content, or the
     /// file in this library's sources of that device (and copies of its content when the
-    /// device said what it is). A record reached through a path whose content has an
-    /// assignment of `tag` (local stable id) later than this one (`lamport`) is left to
-    /// that one: the tag was put on or taken off that content since.
+    /// device said what it is). A record reached through a path whose content has a
+    /// change under `key` (`as:<tag>`, the tag's local stable id, or `cm:<collection>`)
+    /// later than this one (`lamport`) is left to that one: the tag was put on or taken
+    /// off that content since (or it went into or out of the collection).
     fn records_for(
         &self,
         device: &str,
         target: &SyncTarget,
-        tag: &str,
+        key: &str,
         lamport: u64,
     ) -> Result<Vec<RecordRef>> {
         let sources: Vec<Arc<Source>> = self.shared.sources.read().clone();
@@ -1321,7 +1535,7 @@ impl Library {
                 .get()?
                 .query_row(
                     "SELECT lamport, device FROM sync_key WHERE key = ?1",
-                    [format!("as:{tag}:c:{}", hex(cas))],
+                    [format!("{key}:c:{}", hex(cas))],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -1441,9 +1655,9 @@ impl Library {
         Ok(())
     }
 
-    /// Puts every received assignment that is on onto the records it names now (a tag or
-    /// a copy that arrived, was indexed or was hashed after it). Returns how many tags
-    /// were put on records. ponytail: goes over every received assignment; runs only
+    /// Puts every received assignment (and collection item) that is on onto the records
+    /// it names now (a tag, a collection or a copy that arrived, was indexed or was hashed
+    /// after it). Returns how many tags were put on records (items added). ponytail: goes over every received assignment; runs only
     /// after the library recounted (a walk or hashing ended); a page reapplies only what
     /// it touched (`reapply_touched`).
     pub fn sync_reapply(&self) -> Result<usize> {
@@ -1451,7 +1665,7 @@ impl Library {
             let c = self.shared.db.get()?;
             let mut stmt = c.prepare(
                 "SELECT device, lamport, op FROM sync_key
-                 WHERE key LIKE 'as:%' AND live = 1 AND device <> ''",
+                 WHERE (key LIKE 'as:%' OR key LIKE 'cm:%') AND live = 1 AND device <> ''",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -1475,7 +1689,7 @@ impl Library {
     }
 
     /// `sync_reapply` for the received assignments a page may have made reachable: those
-    /// of the tags it brought or changed, and the path ones of `device`'s files whose
+    /// of the tags (the items of the collections) it brought or changed, and the path ones of `device`'s files whose
     /// content id it brought.
     fn reapply_touched(&self, device: &str, touched: &Touched) -> Result<usize> {
         let mut rows: Vec<(String, i64, String)> = Vec::new();
@@ -1485,8 +1699,10 @@ impl Library {
             "SELECT device, lamport, op FROM sync_key
              WHERE key >= ?1 AND key < ?2 AND live = 1 AND device <> ''",
         )?;
-        for uid in &touched.tags {
-            let found = by_tag.query_map([format!("as:{uid}:"), format!("as:{uid};")], row)?;
+        let prefixes = (touched.tags.iter().map(|uid| format!("as:{uid}")))
+            .chain(touched.collections.iter().map(|uid| format!("cm:{uid}")));
+        for p in prefixes {
+            let found = by_tag.query_map([format!("{p}:"), format!("{p};")], row)?;
             rows.extend(found.collect::<rusqlite::Result<Vec<_>>>()?);
         }
         let mut by_path = c.prepare_cached(
@@ -1506,14 +1722,27 @@ impl Library {
     fn reapply_rows(&self, rows: Vec<(String, i64, String)>) -> Result<usize> {
         let mut added = 0;
         for (device, lamport, op) in rows {
-            let Ok(SyncOp::Assign { tag, target, .. }) = serde_json::from_str(&op) else {
-                continue;
+            let (tag, target) = match serde_json::from_str(&op) {
+                Ok(SyncOp::Assign { tag, target, .. }) => (tag, target),
+                Ok(SyncOp::Member {
+                    collection, target, ..
+                }) => {
+                    let Some(id) = self.collection_by_uid(&collection)? else {
+                        continue;
+                    };
+                    let key = format!("cm:{collection}");
+                    let records = self.records_for(&device, &target, &key, lamport as u64)?;
+                    added += self.add_items(id, &records)?.len();
+                    continue;
+                }
+                _ => continue,
             };
             let Some(id) = self.resolve_uid(&tag)? else {
                 continue;
             };
             let canon = self.canon_uid(&tag)?;
-            let records = self.records_for(&device, &target, &canon, lamport as u64)?;
+            let key = format!("as:{canon}");
+            let records = self.records_for(&device, &target, &key, lamport as u64)?;
             added += self
                 .set_tag_rows(id, &records, true)?
                 .iter()

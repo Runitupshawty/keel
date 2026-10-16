@@ -225,7 +225,11 @@ impl Node {
                     self.drop_cancel(&ctx, &id).await;
                     Response::Ok
                 }
-                Request::SyncPull { since, styles } => self.serve_sync(peer, since, styles).await?,
+                Request::SyncPull {
+                    since,
+                    styles,
+                    collections,
+                } => self.serve_sync(peer, since, styles, collections).await?,
                 Request::Write {
                     source,
                     path,

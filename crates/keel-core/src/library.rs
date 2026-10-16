@@ -798,7 +798,9 @@ impl Library {
         lib.reconcile_tags()?;
         // Library sync: what existed before it, once; old tombstones go.
         lib.sync_seed()?;
+        lib.sync_seed_collections()?;
         lib.sync_reread_for_styles()?;
+        lib.sync_reread_for_collections()?;
         lib.sync_prune()?;
         Ok(lib)
     }
