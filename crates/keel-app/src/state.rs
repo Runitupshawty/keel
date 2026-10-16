@@ -2887,7 +2887,8 @@ impl AppState {
             a @ (Action::SplitPdf
             | Action::PdfToImages
             | Action::RotatePdfPages
-            | Action::RemovePdfPages) => {
+            | Action::RemovePdfPages
+            | Action::ExtractPdfPages) => {
                 let paths = self.target_paths(p);
                 let [path] = &paths[..] else {
                     return self.toasts.error(tr("state.select_pdf"));
@@ -2906,6 +2907,9 @@ impl AppState {
                     }
                     Action::RotatePdfPages => {
                         Dialog::PdfPages(PagesDialog::new(src, PageOp::Rotate(90)))
+                    }
+                    Action::ExtractPdfPages => {
+                        Dialog::PdfPages(PagesDialog::new(src, PageOp::Extract))
                     }
                     _ => Dialog::PdfPages(PagesDialog::new(src, PageOp::Remove)),
                 });

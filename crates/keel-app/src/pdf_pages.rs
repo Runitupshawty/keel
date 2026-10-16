@@ -1,4 +1,4 @@
-//! Rotate or remove a PDF's pages from the file list: the result is a new PDF beside the
+//! Rotate, remove or extract a PDF's pages from the file list: the result is a new PDF beside the
 //! source, so no existing file is ever replaced.
 
 use crate::i18n::tr;
@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the dialog does to the listed pages: turn them clockwise by 90, 180 or 270 degrees,
-/// or leave them out.
+/// leave them out, or keep only them, in the order typed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PageOp {
     Rotate(u32),
     Remove,
+    Extract,
 }
 
 pub struct PagesDialog {
@@ -34,14 +35,15 @@ impl PagesDialog {
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<Action> {
-    let remove = d.op == PageOp::Remove;
-    ui.strong(tr(if remove {
-        "pdf_dialogs.remove_title"
-    } else {
-        "pdf_dialogs.rotate_title"
+    // Remove and Extract need the pages listed; Rotate may take every page.
+    let needs_pages = !matches!(d.op, PageOp::Rotate(_));
+    ui.strong(tr(match d.op {
+        PageOp::Rotate(_) => "pdf_dialogs.rotate_title",
+        PageOp::Remove => "pdf_dialogs.remove_title",
+        PageOp::Extract => "pdf_dialogs.extract_title",
     }));
     ui.label(d.src.file_name().unwrap_or_default().to_string_lossy());
-    if !remove {
+    if !needs_pages {
         ui.horizontal(|ui| {
             ui.label(tr("pdf_dialogs.turn"));
             for degrees in [90, 180, 270] {
@@ -51,10 +53,10 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
     }
     ui.horizontal(|ui| {
         ui.label(tr("pdf_dialogs.pages"));
-        let hint = if remove {
-            "1-3,5,7-"
-        } else {
-            tr("pdf_dialogs.rotate_hint")
+        let hint = match d.op {
+            PageOp::Rotate(_) => tr("pdf_dialogs.rotate_hint"),
+            PageOp::Remove => "1-3,5,7-",
+            PageOp::Extract => tr("pdf_dialogs.extract_hint"),
         };
         ui.add(egui::TextEdit::singleline(&mut d.pages).hint_text(hint));
     });
@@ -62,13 +64,13 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
     let pages = d.pages.trim();
     let mut out = None;
     ui.horizontal(|ui| {
-        let label = tr(if remove {
-            "pdf_dialogs.remove"
-        } else {
-            "pdf_dialogs.rotate"
+        let label = tr(match d.op {
+            PageOp::Rotate(_) => "pdf_dialogs.rotate",
+            PageOp::Remove => "pdf_dialogs.remove",
+            PageOp::Extract => "pdf_dialogs.extract",
         });
         // The page list itself is checked by the child (parse_ranges).
-        let go = ui.add_enabled(!remove || !pages.is_empty(), egui::Button::new(label));
+        let go = ui.add_enabled(!needs_pages || !pages.is_empty(), egui::Button::new(label));
         crate::a11y::first_focus(&go);
         if go.clicked() {
             out = Some(Action::PdfPagesInto {
@@ -82,10 +84,10 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
     out
 }
 
-/// `stem` cut on a char boundary so the longest temp name, `.keel-partial-.<stem> - pages
-/// removed NN.pdf.keel-partial` (51 bytes besides the stem), fits a 255-byte file name.
+/// `stem` cut on a char boundary so the longest temp name, `.keel-partial-.<stem> - extracted
+/// pages NN.pdf.keel-partial` (53 bytes besides the stem), fits a 255-byte file name.
 fn cut_stem(stem: &str) -> String {
-    let mut end = stem.len().min(255 - 51);
+    let mut end = stem.len().min(255 - 53);
     while !stem.is_char_boundary(end) {
         end -= 1;
     }
@@ -109,8 +111,9 @@ fn reserve(dir: &Path, stem: &str, tag: &str) -> std::io::Result<PathBuf> {
     unreachable!("unbounded names")
 }
 
-/// Rotates or removes the `pages` (`"1-3,5,7-"`; `None`: every page, rotate only) of `src`
-/// into a new PDF beside it; the new file and the count (pages turned, or pages left).
+/// Rotates, removes or extracts the `pages` (`"1-3,5,7-"`; `None`: every page, rotate only)
+/// of `src` into a new PDF beside it; the new file and the count (pages turned, pages left, or
+/// pages extracted).
 pub fn run(
     src: &Path,
     op: PageOp,
@@ -128,6 +131,10 @@ pub fn run(
         op != PageOp::Remove || pages.is_some(),
         "List the pages to remove"
     );
+    anyhow::ensure!(
+        op != PageOp::Extract || pages.is_some(),
+        "List the pages to extract"
+    );
     let dir = src.parent().context("The PDF has no folder")?;
     let stem = cut_stem(
         &src.file_stem()
@@ -136,6 +143,7 @@ pub fn run(
     let tag = match op {
         PageOp::Rotate(_) => "rotated",
         PageOp::Remove => "pages removed",
+        PageOp::Extract => "extracted pages",
     };
     let out = reserve(dir, &stem, tag)
         .with_context(|| format!("Could not create a PDF in {}", dir.display()))?;
@@ -153,6 +161,12 @@ pub fn run(
         PageOp::Remove => {
             keel_preview::remove_pages_cancellable(src, pages.unwrap_or_default(), &partial, cancel)
         }
+        PageOp::Extract => keel_preview::extract_pages_cancellable(
+            src,
+            pages.unwrap_or_default(),
+            &partial,
+            cancel,
+        ),
     }
     .map_err(anyhow::Error::msg)
     .and_then(|count| {
@@ -186,7 +200,7 @@ mod tests {
     #[test]
     fn pdf_dialogs_speak_spanish() {
         use egui_kittest::kittest::Queryable;
-        fn found<S>(h: &egui_kittest::Harness<'_, S>) -> [bool; 9] {
+        fn found<S>(h: &egui_kittest::Harness<'_, S>) -> [bool; 11] {
             [
                 "Dividir PDF",
                 "Girar páginas",
@@ -197,6 +211,8 @@ mod tests {
                 "Rotate pages",
                 "Remove pages",
                 "Cancel",
+                "Extraer páginas",
+                "Extract pages",
             ]
             .map(|label| h.query_by_label(label).is_some())
         }
@@ -219,19 +235,27 @@ mod tests {
             }
         };
         let (t, f) = (true, false);
-        assert_eq!(shows("es", None), [t, f, f, t, t, f, f, f, f]);
+        assert_eq!(shows("es", None), [t, f, f, t, t, f, f, f, f, f, f]);
         assert_eq!(
             shows("es", Some(PageOp::Rotate(90))),
-            [f, t, f, t, t, f, f, f, f]
+            [f, t, f, t, t, f, f, f, f, f, f]
         );
         assert_eq!(
             shows("es", Some(PageOp::Remove)),
-            [f, f, t, t, t, f, f, f, f]
+            [f, f, t, t, t, f, f, f, f, f, f]
         );
-        assert_eq!(shows("en", None), [f, f, f, f, f, t, f, f, t]);
+        assert_eq!(
+            shows("es", Some(PageOp::Extract)),
+            [f, f, f, t, t, f, f, f, f, t, f]
+        );
+        assert_eq!(shows("en", None), [f, f, f, f, f, t, f, f, t, f, f]);
         assert_eq!(
             shows("en", Some(PageOp::Rotate(90))),
-            [f, f, f, f, f, f, t, f, t]
+            [f, f, f, f, f, f, t, f, t, f, f]
+        );
+        assert_eq!(
+            shows("en", Some(PageOp::Extract)),
+            [f, f, f, f, f, f, f, f, t, f, t]
         );
     }
 
@@ -326,6 +350,46 @@ mod tests {
     }
 
     #[test]
+    fn extract_pages_keeps_the_typed_order() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, n) = copy();
+        assert!(n >= 2, "a multi-page fixture");
+        let cancel = AtomicBool::new(false);
+        let (first, count) = run(&pdf, PageOp::Extract, Some("2,1"), &quiet, &cancel).unwrap();
+        assert_eq!(
+            (first.clone(), count),
+            (dir.path().join("x - extracted pages.pdf"), 2)
+        );
+        assert_eq!(pages(&first), Ok(2));
+        let before = std::fs::read(&first).unwrap();
+        let (second, _) = run(&pdf, PageOp::Extract, Some("1"), &quiet, &cancel).unwrap();
+        assert_eq!(second, dir.path().join("x - extracted pages 2.pdf"));
+        assert_eq!(pages(&second), Ok(1));
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            before,
+            "first result not overwritten"
+        );
+        assert_eq!(pages(&pdf), Ok(n), "source unchanged");
+    }
+
+    #[test]
+    fn extract_needs_pages() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, _) = copy();
+        let error = run(&pdf, PageOp::Extract, None, &quiet, &AtomicBool::new(false)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("pages to extract"),
+            "{error:#}"
+        );
+        assert_eq!(names(dir.path()), ["x.pdf"]);
+    }
+
+    #[test]
     fn removing_every_page_fails_and_leaves_nothing() {
         if !pdfium() {
             return;
@@ -350,11 +414,12 @@ mod tests {
         }
         let (dir, pdf, _) = copy();
         let cancel = AtomicBool::new(false);
-        for op in [PageOp::Rotate(90), PageOp::Remove] {
+        for op in [PageOp::Rotate(90), PageOp::Remove, PageOp::Extract] {
             assert!(run(&pdf, op, Some("0"), &quiet, &cancel).is_err());
             assert!(run(&pdf, op, Some("99999"), &quiet, &cancel).is_err());
         }
         assert!(run(&pdf, PageOp::Remove, None, &quiet, &cancel).is_err());
+        assert!(run(&pdf, PageOp::Extract, None, &quiet, &cancel).is_err());
         assert_eq!(names(dir.path()), ["x.pdf"]);
     }
 
@@ -381,7 +446,7 @@ mod tests {
         let stem = "é".repeat(200);
         let cut = cut_stem(&stem);
         assert!(cut.len() <= 204 && stem.starts_with(&cut));
-        let longest = format!(".keel-partial-.{cut} - pages removed 99.pdf.keel-partial");
+        let longest = format!(".keel-partial-.{cut} - extracted pages 99.pdf.keel-partial");
         assert!(longest.len() <= 255, "{}", longest.len());
     }
 }
