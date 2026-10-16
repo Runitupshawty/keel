@@ -607,6 +607,22 @@ pub enum PdfCmd {
         #[arg(short, long, value_name = "OUT")]
         output: PathBuf,
     },
+    /// Write a new PDF: INPUT's pages with another PDF's pages inserted after page --at.
+    Insert {
+        input: PathBuf,
+        /// The PDF whose pages are inserted.
+        #[arg(long)]
+        from: PathBuf,
+        /// Insert after this page of INPUT (0: before the first page).
+        #[arg(long, value_name = "N")]
+        at: u32,
+        /// Pages of --from to insert, 1-based, in order: `3,1-2,5` (default: every page).
+        #[arg(long, value_name = "SPEC")]
+        pages: Option<String>,
+        /// The new PDF.
+        #[arg(short, long, value_name = "OUT")]
+        output: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -2451,6 +2467,37 @@ mod tests {
         );
         assert!(parse(&["pdf", "extract", "a.pdf", "-o", "b.pdf"]).is_err());
         assert!(parse(&["pdf", "extract", "a.pdf", "--pages", "1"]).is_err());
+    }
+
+    #[test]
+    fn pdf_insert_parses() {
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&["pdf", "insert", "a.pdf", "--from", "c.pdf", "--at", "0", "-o", "b.pdf"]),
+            Command::Pdf(PdfCmd::Insert {
+                input: "a.pdf".into(),
+                from: "c.pdf".into(),
+                at: 0,
+                pages: None,
+                output: "b.pdf".into()
+            })
+        );
+        assert_eq!(
+            cmd(&[
+                "pdf", "insert", "a.pdf", "--from", "c.pdf", "--at", "2", "--pages", "3,1", "-o",
+                "b.pdf"
+            ]),
+            Command::Pdf(PdfCmd::Insert {
+                input: "a.pdf".into(),
+                from: "c.pdf".into(),
+                at: 2,
+                pages: Some("3,1".into()),
+                output: "b.pdf".into()
+            })
+        );
+        assert!(parse(&["pdf", "insert", "a.pdf", "--from", "c.pdf", "-o", "b.pdf"]).is_err());
+        assert!(parse(&["pdf", "insert", "a.pdf", "--at", "1", "-o", "b.pdf"]).is_err());
+        assert!(parse(&["pdf", "insert", "a.pdf", "--from", "c.pdf", "--at", "1"]).is_err());
     }
 
     #[test]

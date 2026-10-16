@@ -29,6 +29,8 @@ pub(crate) const ROTATE_ARG: &str = "--pdf-rotate-child";
 pub(crate) const REMOVE_ARG: &str = "--pdf-remove-pages-child";
 /// The extract-pages child's argument: `--pdf-extract-child <input> <out> <pages>`.
 pub(crate) const EXTRACT_ARG: &str = "--pdf-extract-child";
+/// The insert-pages child's argument: `--pdf-insert-child <base> <out> <from> <at> [pages]`.
+pub(crate) const INSERT_ARG: &str = "--pdf-insert-child";
 /// The PDF-to-text-file child's argument: `--pdf-text-file-child <input> <out> [pages]`.
 pub(crate) const TEXT_FILE_ARG: &str = "--pdf-text-file-child";
 /// How long past the text cap a child may run before it is killed. Must stay below keel_core's
@@ -201,6 +203,9 @@ pub fn pdf_text_child() {
     if first.as_deref() == Some(EXTRACT_ARG.as_ref()) {
         pages_child(PagesOp::Extract, args.collect());
     }
+    if first.as_deref() == Some(INSERT_ARG.as_ref()) {
+        pages_child(PagesOp::Insert, args.collect());
+    }
     if first.as_deref() == Some(TEXT_FILE_ARG.as_ref()) {
         pages_child(PagesOp::Text, args.collect());
     }
@@ -363,23 +368,32 @@ enum PagesOp {
     Rotate,
     Remove,
     Extract,
+    Insert,
     Text,
 }
 
 /// The rotate child (`Rotate`: `<input> <out> <degrees> [pages]`) or the remove- or
 /// extract-pages child (`<input> <out> <pages>`), or the text-file child (`Text`: `<input>
-/// <out> [pages]`). Exit codes: 0 done (the count `rotate_pdf`, `remove_pages`,
-/// `extract_pages` or `pdf_to_text` returns, on stdout), 2 failed (the reason), 6 the parent
+/// <out> [pages]`), or the insert-pages child (`Insert`: `<base> <out> <from> <at> [pages]`).
+/// Exit codes: 0 done (the count `rotate_pdf`, `remove_pages`, `extract_pages`,
+/// `insert_pages` or `pdf_to_text` returns, on stdout), 2 failed (the reason), 6 the parent
 /// is gone, 64 bad arguments.
 fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
     use std::io::Write;
     let [input, out, rest @ ..] = &args[..] else {
         std::process::exit(64);
     };
+    let (from, rest) = match (op, rest) {
+        (PagesOp::Insert, [from, rest @ ..]) => (Some(Path::new(from)), rest),
+        _ => (None, rest),
+    };
     let rest: Vec<Option<&str>> = rest.iter().map(|a| a.to_str()).collect();
+    // `degrees` is the insert position for `Insert`.
     let job = match (op, &rest[..]) {
-        (PagesOp::Rotate, [Some(degrees)]) => degrees.parse().ok().map(|d| (d, None)),
-        (PagesOp::Rotate, [Some(degrees), Some(pages)]) => {
+        (PagesOp::Rotate | PagesOp::Insert, [Some(degrees)]) => {
+            degrees.parse().ok().map(|d| (d, None))
+        }
+        (PagesOp::Rotate | PagesOp::Insert, [Some(degrees), Some(pages)]) => {
             degrees.parse().ok().map(|d| (d, Some(*pages)))
         }
         (PagesOp::Text, []) => Some((0, None)),
@@ -404,6 +418,12 @@ fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
         PagesOp::Rotate => crate::pdf_edit::rotate_pdf(input, pages, degrees, out),
         PagesOp::Remove => crate::pdf_edit::remove_pages(input, pages.unwrap_or_default(), out),
         PagesOp::Extract => crate::pdf_edit::extract_pages(input, pages.unwrap_or_default(), out),
+        PagesOp::Insert => {
+            let Some(from) = from else {
+                std::process::exit(64);
+            };
+            crate::pdf_edit::insert_pages(input, from, degrees, pages, out)
+        }
         PagesOp::Text => crate::pdf_edit::pdf_to_text(input, pages, out),
     };
     let (code, text) = match done {

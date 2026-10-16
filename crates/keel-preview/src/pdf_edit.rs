@@ -377,6 +377,38 @@ pub fn extract_pages_cancellable(
     }
 }
 
+/// `insert_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (tests).
+pub fn insert_pages_cancellable(
+    base: &Path,
+    from: &Path,
+    at: u32,
+    pages: Option<&str>,
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => {
+            let at = at.to_string();
+            let mut args = vec![
+                crate::pdf::INSERT_ARG.as_ref(),
+                base.as_os_str(),
+                out.as_os_str(),
+                from.as_os_str(),
+                at.as_ref(),
+            ];
+            args.extend(pages.map(std::ffi::OsStr::new));
+            count_in_child(&program, &args, None, out, "the PDF page inserter", cancel)
+        }
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => insert_pages(base, from, at, pages, out),
+    }
+}
+
 /// `split_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
 /// pdfium's lock stays free for previews; in this process otherwise (tests). A
 /// cancelled child may leave written parts and a `.keel-partial-` file in `out_dir`.
@@ -952,12 +984,26 @@ pub fn extract_pages(input: &Path, pages: &str, out: &Path) -> Result<u32, Strin
         // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
         indexes.extend(range.map(|page| (page - 1) as std::ffi::c_int));
     }
+    import_batched(&extracted, &doc, count, indexes, 0, input)?;
+    save(&extracted, out)?;
+    Ok(total)
+}
+
+/// Copies `src`'s pages at `indexes` (0-based, in that order, repeats kept; each below
+/// `src_count`) into `dest` before its page `at`.
+fn import_batched(
+    dest: &PdfDocument,
+    src: &PdfDocument,
+    src_count: u32,
+    indexes: Vec<std::ffi::c_int>,
+    mut at: std::ffi::c_int,
+    input: &Path,
+) -> Result<(), String> {
     // One pdfium import per batch copies the fonts and images its pages share once; a page
     // repeated within one import would share its annotations, so a repeat starts a new batch.
-    let bindings = extracted.bindings();
-    let mut in_batch = vec![false; count as usize];
+    let bindings = dest.bindings();
+    let mut in_batch = vec![false; src_count as usize];
     let mut batch: Vec<std::ffi::c_int> = Vec::new();
-    let mut at = 0;
     for index in indexes.into_iter().map(Some).chain([None]) {
         if let Some(i) = index.filter(|&i| !in_batch[i as usize]) {
             in_batch[i as usize] = true;
@@ -969,8 +1015,8 @@ pub fn extract_pages(input: &Path, pages: &str, out: &Path) -> Result<u32, Strin
         }
         let len = batch.len() as std::ffi::c_int;
         let imported = bindings.FPDF_ImportPagesByIndex_vec(
-            bindings.get_handle_from_document(&extracted),
-            bindings.get_handle_from_document(&doc),
+            bindings.get_handle_from_document(dest),
+            bindings.get_handle_from_document(src),
             std::mem::replace(&mut batch, index.into_iter().collect()),
             at,
         );
@@ -982,7 +1028,45 @@ pub fn extract_pages(input: &Path, pages: &str, out: &Path) -> Result<u32, Strin
             in_batch[i as usize] = true;
         }
     }
-    save(&extracted, out)?;
+    Ok(())
+}
+
+/// Writes the new file `out`: `base`'s pages with the pages of `from` that `pages` lists
+/// (`"3,1-2,5"`, 1-based, in the order given, repeats kept; `None`: every page) inserted
+/// after `base`'s page `at` (0: before the first). The number of pages written.
+pub fn insert_pages(
+    base: &Path,
+    from: &Path,
+    at: u32,
+    pages: Option<&str>,
+    out: &Path,
+) -> Result<u32, String> {
+    free(out)?;
+    let pdfium = pdfium()?;
+    let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (doc, count) = open_for_edit(pdfium, base)?;
+    let (other, other_count) = open_for_edit(pdfium, from)?;
+    if at > count {
+        return Err(format!(
+            "page {at} is past the end (the PDF has {count} pages)"
+        ));
+    }
+    let mut total = count;
+    let mut indexes = Vec::new();
+    for range in parse_ranges(pages.unwrap_or("1-"), other_count)? {
+        total = check_total(total, range.end() - range.start() + 1)?;
+        // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
+        indexes.extend(range.map(|page| (page - 1) as std::ffi::c_int));
+    }
+    import_batched(
+        &doc,
+        &other,
+        other_count,
+        indexes,
+        at as std::ffi::c_int,
+        from,
+    )?;
+    save(&doc, out)?;
     Ok(total)
 }
 

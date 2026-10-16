@@ -1467,6 +1467,21 @@ fn pdf(cmd: PdfCmd) -> i32 {
             output,
         } => keel_preview::extract_pages_cancellable(&input, &pages, &output, &never)
             .map(|n| vec![format!("{} ({n} pages)", output.display())]),
+        PdfCmd::Insert {
+            input,
+            from,
+            at,
+            pages,
+            output,
+        } => keel_preview::insert_pages_cancellable(
+            &input,
+            &from,
+            at,
+            pages.as_deref(),
+            &output,
+            &never,
+        )
+        .map(|n| vec![format!("{} ({n} pages)", output.display())]),
     };
     match written {
         Ok(lines) => {

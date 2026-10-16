@@ -3,8 +3,8 @@
 
 use keel_core::TEXT_CAPS;
 use keel_preview::{
-    extract_pages, extract_text, init_pdfium, merge_pdfs, preview, remove_pages, rotate_pdf,
-    split_pdf, Preview, Request,
+    extract_pages, extract_text, init_pdfium, insert_pages, merge_pdfs, preview, remove_pages,
+    rotate_pdf, split_pdf, Preview, Request,
 };
 use keel_vfs::{Entry, Kind, VPath};
 use std::path::{Path, PathBuf};
@@ -495,4 +495,123 @@ fn rotate_and_remove_cancellable_run_in_process_without_a_child() {
     assert_eq!(rotations(&turned), [0, 90, 90]);
     assert_eq!(remove_pages_cancellable(&input, "1", &cut, &go), Ok(2));
     assert_eq!(page_count(&cut), 2);
+}
+
+/// Asserts `wanted` appear in `path`'s text in that order.
+fn assert_order(path: &Path, wanted: &[&str]) {
+    let text = text(path);
+    let mut from = 0;
+    for want in wanted {
+        let at = text[from..]
+            .find(want)
+            .unwrap_or_else(|| panic!("{want} after {from} in {text}"));
+        from += at + want.len();
+    }
+}
+
+#[test]
+fn insert_pages_puts_the_other_pdfs_pages_after_the_given_page() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (base, other) = (dir.path().join("base.pdf"), dir.path().join("other.pdf"));
+    pdf(&base, "Papa", 3);
+    pdf(&other, "Quebec", 2);
+    let out = dir.path().join("out.pdf");
+    assert_eq!(insert_pages(&base, &other, 1, None, &out), Ok(5));
+    assert_eq!(page_count(&out), 5);
+    assert_order(
+        &out,
+        &[
+            "Papa page 1",
+            "Quebec page 1",
+            "Quebec page 2",
+            "Papa page 2",
+            "Papa page 3",
+        ],
+    );
+    assert_eq!((page_count(&base), page_count(&other)), (3, 2));
+}
+
+#[test]
+fn insert_pages_at_zero_goes_first_and_at_the_end_appends() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (base, other) = (dir.path().join("base.pdf"), dir.path().join("other.pdf"));
+    pdf(&base, "Romeo", 2);
+    pdf(&other, "Sierra", 1);
+    let (first, last) = (dir.path().join("first.pdf"), dir.path().join("last.pdf"));
+    assert_eq!(insert_pages(&base, &other, 0, None, &first), Ok(3));
+    assert_order(&first, &["Sierra page 1", "Romeo page 1", "Romeo page 2"]);
+    assert_eq!(insert_pages(&base, &other, 2, None, &last), Ok(3));
+    assert_order(&last, &["Romeo page 1", "Romeo page 2", "Sierra page 1"]);
+}
+
+#[test]
+fn insert_pages_takes_listed_pages_in_typed_order() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (base, other) = (dir.path().join("base.pdf"), dir.path().join("other.pdf"));
+    pdf(&base, "Tango", 2);
+    pdf(&other, "Uniform", 3);
+    let out = dir.path().join("out.pdf");
+    assert_eq!(insert_pages(&base, &other, 1, Some("3,1,3"), &out), Ok(5));
+    assert_eq!(page_count(&out), 5);
+    assert_order(
+        &out,
+        &[
+            "Tango page 1",
+            "Uniform page 3",
+            "Uniform page 1",
+            "Uniform page 3",
+            "Tango page 2",
+        ],
+    );
+}
+
+#[test]
+fn insert_pages_refuses_a_position_past_the_end_and_writes_nothing() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (base, other) = (dir.path().join("base.pdf"), dir.path().join("other.pdf"));
+    pdf(&base, "Victor", 2);
+    pdf(&other, "Whiskey", 2);
+    let out = dir.path().join("out.pdf");
+    assert_eq!(
+        insert_pages(&base, &other, 3, None, &out),
+        Err("page 3 is past the end (the PDF has 2 pages)".into())
+    );
+    assert_eq!(
+        insert_pages(&base, &other, 1, Some("1,9"), &out),
+        Err("page 9 is past the end (the PDF has 2 pages)".into())
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn insert_pages_never_replaces_an_existing_output() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (base, other) = (dir.path().join("base.pdf"), dir.path().join("other.pdf"));
+    pdf(&base, "Xray", 2);
+    pdf(&other, "Yankee", 1);
+    let before = std::fs::read(&base).unwrap();
+    let taken = dir.path().join("taken.pdf");
+    std::fs::write(&taken, b"keep me").unwrap();
+    for out in [&taken, &base] {
+        let error = insert_pages(&base, &other, 1, None, out).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+    }
+    assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+    assert_eq!(std::fs::read(&base).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
 }
