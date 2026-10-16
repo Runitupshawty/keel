@@ -1,4 +1,4 @@
-//! Rotate, remove, extract or number a PDF's pages from the file list: the result is a new PDF beside the
+//! Rotate, remove, extract, number or stamp text on a PDF's pages from the file list: the result is a new PDF beside the
 //! source, so no existing file is ever replaced.
 
 use crate::i18n::tr;
@@ -10,14 +10,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the dialog does to the listed pages: turn them clockwise by 90, 180 or 270 degrees,
-/// leave them out, keep only them, in the order typed, or number them starting at the given
-/// number.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// leave them out, keep only them, in the order typed, number them starting at the given
+/// number, or stamp `text` on them at `at` (`top`, `center` or `bottom`) in `size` points.
+#[derive(Clone, Debug, PartialEq)]
 pub enum PageOp {
     Rotate(u32),
     Remove,
     Extract,
     Number(u32),
+    Stamp {
+        text: String,
+        at: &'static str,
+        size: u32,
+    },
 }
 
 pub struct PagesDialog {
@@ -26,6 +31,10 @@ pub struct PagesDialog {
     pages: String,
     /// Number's first number, as typed.
     start: String,
+    /// Stamp's text, position and size, as typed.
+    text: String,
+    at: &'static str,
+    size: String,
 }
 
 impl PagesDialog {
@@ -35,18 +44,22 @@ impl PagesDialog {
             op,
             pages: String::new(),
             start: "1".into(),
+            text: String::new(),
+            at: "bottom",
+            size: "12".into(),
         }
     }
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<Action> {
-    // Remove and Extract need the pages listed; Rotate and Number may take every page.
+    // Remove and Extract need the pages listed; Rotate, Number and Stamp may take every page.
     let needs_pages = matches!(d.op, PageOp::Remove | PageOp::Extract);
     ui.strong(tr(match d.op {
         PageOp::Rotate(_) => "pdf_dialogs.rotate_title",
         PageOp::Remove => "pdf_dialogs.remove_title",
         PageOp::Extract => "pdf_dialogs.extract_title",
         PageOp::Number(_) => "pdf_dialogs.number_title",
+        PageOp::Stamp { .. } => "pdf_dialogs.stamp_title",
     }));
     ui.label(d.src.file_name().unwrap_or_default().to_string_lossy());
     if matches!(d.op, PageOp::Rotate(_)) {
@@ -70,6 +83,46 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
             }
             n
         }
+        PageOp::Stamp { .. } => {
+            ui.horizontal(|ui| {
+                ui.label(tr("pdf_dialogs.stamp_text"));
+                ui.text_edit_singleline(&mut d.text);
+            });
+            let problem = keel_preview::stamp_text_problem(&d.text);
+            match problem {
+                None => {}
+                Some(keel_preview::StampTextProblem::Empty) => {
+                    ui.weak(tr("pdf_dialogs.stamp_text_empty"));
+                }
+                Some(keel_preview::StampTextProblem::TooLong) => {
+                    ui.weak(tr("pdf_dialogs.stamp_text_long"));
+                }
+                Some(keel_preview::StampTextProblem::Undrawable(c)) => {
+                    let note = tr("pdf_dialogs.stamp_text_undrawable");
+                    ui.weak(note.replace("{char}", &c.to_string()));
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label(tr("pdf_dialogs.stamp_at"));
+                for (at, key) in [
+                    ("top", "pdf_dialogs.stamp_top"),
+                    ("center", "pdf_dialogs.stamp_center"),
+                    ("bottom", "pdf_dialogs.stamp_bottom"),
+                ] {
+                    ui.radio_value(&mut d.at, at, tr(key));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr("pdf_dialogs.stamp_size"));
+                ui.add(egui::TextEdit::singleline(&mut d.size).desired_width(60.0));
+            });
+            let size = d.size.trim().parse::<u32>().ok();
+            let size = size.filter(|n| (4..=200).contains(n));
+            if size.is_none() {
+                ui.weak(tr("pdf_dialogs.stamp_size_note"));
+            }
+            size.filter(|_| problem.is_none())
+        }
         _ => Some(0),
     };
     ui.horizontal(|ui| {
@@ -78,7 +131,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
             PageOp::Rotate(_) => tr("pdf_dialogs.rotate_hint"),
             PageOp::Remove => "1-3,5,7-",
             PageOp::Extract => tr("pdf_dialogs.extract_hint"),
-            PageOp::Number(_) => tr("pdf_dialogs.number_hint"),
+            PageOp::Number(_) | PageOp::Stamp { .. } => tr("pdf_dialogs.number_hint"),
         };
         ui.add(egui::TextEdit::singleline(&mut d.pages).hint_text(hint));
     });
@@ -91,6 +144,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
             PageOp::Remove => "pdf_dialogs.remove",
             PageOp::Extract => "pdf_dialogs.extract",
             PageOp::Number(_) => "pdf_dialogs.number",
+            PageOp::Stamp { .. } => "pdf_dialogs.stamp",
         });
         // The page list itself is checked by the child (parse_ranges).
         let ready = (!needs_pages || !pages.is_empty()) && start.is_some();
@@ -99,9 +153,14 @@ pub fn ui(ui: &mut egui::Ui, d: &mut PagesDialog, cancel: &mut bool) -> Option<A
         if go.clicked() {
             out = Some(Action::PdfPagesInto {
                 src: d.src.clone(),
-                op: match (d.op, start) {
+                op: match (&d.op, start) {
                     (PageOp::Number(_), Some(n)) => PageOp::Number(n),
-                    (op, _) => op,
+                    (PageOp::Stamp { .. }, Some(size)) => PageOp::Stamp {
+                        text: d.text.trim().to_owned(),
+                        at: d.at,
+                        size,
+                    },
+                    (op, _) => op.clone(),
                 },
                 pages: (!pages.is_empty()).then(|| pages.to_owned()),
             });
@@ -138,9 +197,9 @@ pub(crate) fn reserve(dir: &Path, stem: &str, tag: &str) -> std::io::Result<Path
     unreachable!("unbounded names")
 }
 
-/// Rotates, removes, extracts or numbers the `pages` (`"1-3,5,7-"`; `None`: every page, rotate
-/// and number only) of `src` into a new PDF beside it; the new file and the count (pages turned,
-/// pages left, pages extracted or pages numbered).
+/// Rotates, removes, extracts, numbers or stamps the `pages` (`"1-3,5,7-"`; `None`: every page,
+/// rotate, number and stamp only) of `src` into a new PDF beside it; the new file and the count
+/// (pages turned, pages left, pages extracted, pages numbered or pages stamped).
 pub fn run(
     src: &Path,
     op: PageOp,
@@ -172,6 +231,7 @@ pub fn run(
         PageOp::Remove => "pages removed",
         PageOp::Extract => "extracted pages",
         PageOp::Number(_) => "numbered",
+        PageOp::Stamp { .. } => "stamped",
     };
     let out = reserve(dir, &stem, tag)
         .with_context(|| format!("Could not create a PDF in {}", dir.display()))?;
@@ -197,6 +257,9 @@ pub fn run(
         ),
         PageOp::Number(start) => {
             keel_preview::number_pages_cancellable(src, pages, start, &partial, cancel)
+        }
+        PageOp::Stamp { text, at, size } => {
+            keel_preview::stamp_pages_cancellable(src, pages, &text, at, size, &partial, cancel)
         }
     }
     .map_err(anyhow::Error::msg)
@@ -231,7 +294,7 @@ mod tests {
     #[test]
     fn pdf_dialogs_speak_spanish() {
         use egui_kittest::kittest::Queryable;
-        fn found<S>(h: &egui_kittest::Harness<'_, S>) -> [bool; 13] {
+        fn found<S>(h: &egui_kittest::Harness<'_, S>) -> [bool; 15] {
             [
                 "Dividir PDF",
                 "Girar páginas",
@@ -246,6 +309,8 @@ mod tests {
                 "Extract pages",
                 "Numerar páginas",
                 "Number pages",
+                "Estampar texto",
+                "Stamp text",
             ]
             .map(|label| h.query_by_label(label).is_some())
         }
@@ -268,35 +333,54 @@ mod tests {
             }
         };
         let (t, f) = (true, false);
-        assert_eq!(shows("es", None), [t, f, f, t, t, f, f, f, f, f, f, f, f]);
+        assert_eq!(
+            shows("es", None),
+            [t, f, f, t, t, f, f, f, f, f, f, f, f, f, f]
+        );
         assert_eq!(
             shows("es", Some(PageOp::Rotate(90))),
-            [f, t, f, t, t, f, f, f, f, f, f, f, f]
+            [f, t, f, t, t, f, f, f, f, f, f, f, f, f, f]
         );
         assert_eq!(
             shows("es", Some(PageOp::Remove)),
-            [f, f, t, t, t, f, f, f, f, f, f, f, f]
+            [f, f, t, t, t, f, f, f, f, f, f, f, f, f, f]
         );
         assert_eq!(
             shows("es", Some(PageOp::Extract)),
-            [f, f, f, t, t, f, f, f, f, t, f, f, f]
+            [f, f, f, t, t, f, f, f, f, t, f, f, f, f, f]
         );
-        assert_eq!(shows("en", None), [f, f, f, f, f, t, f, f, t, f, f, f, f]);
+        assert_eq!(
+            shows("en", None),
+            [f, f, f, f, f, t, f, f, t, f, f, f, f, f, f]
+        );
         assert_eq!(
             shows("en", Some(PageOp::Rotate(90))),
-            [f, f, f, f, f, f, t, f, t, f, f, f, f]
+            [f, f, f, f, f, f, t, f, t, f, f, f, f, f, f]
         );
         assert_eq!(
             shows("en", Some(PageOp::Extract)),
-            [f, f, f, f, f, f, f, f, t, f, t, f, f]
+            [f, f, f, f, f, f, f, f, t, f, t, f, f, f, f]
         );
         assert_eq!(
             shows("es", Some(PageOp::Number(1))),
-            [f, f, f, t, t, f, f, f, f, f, f, t, f]
+            [f, f, f, t, t, f, f, f, f, f, f, t, f, f, f]
         );
         assert_eq!(
             shows("en", Some(PageOp::Number(1))),
-            [f, f, f, f, f, f, f, f, t, f, f, f, t]
+            [f, f, f, f, f, f, f, f, t, f, f, f, t, f, f]
+        );
+        let stamp = || PageOp::Stamp {
+            text: String::new(),
+            at: "bottom",
+            size: 12,
+        };
+        assert_eq!(
+            shows("es", Some(stamp())),
+            [f, f, f, t, t, f, f, f, f, f, f, f, f, t, f]
+        );
+        assert_eq!(
+            shows("en", Some(stamp())),
+            [f, f, f, f, f, f, f, f, t, f, f, f, f, f, t]
         );
     }
 
@@ -319,6 +403,37 @@ mod tests {
         assert!(!disabled(" 12 "));
         for bad in ["", "0", "-3", "x", "4294967296"] {
             assert!(disabled(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn stamp_needs_drawable_text_and_a_size_of_4_to_200() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("en");
+        let disabled = |text: &str, size: &str| {
+            let op = PageOp::Stamp {
+                text: String::new(),
+                at: "bottom",
+                size: 12,
+            };
+            let mut d = PagesDialog::new(PathBuf::from("x.pdf"), op);
+            (d.text, d.size) = (text.into(), size.into());
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, d: &mut PagesDialog| {
+                    super::ui(ui, d, &mut false);
+                },
+                d,
+            );
+            h.get_by_label("Stamp").is_disabled()
+        };
+        assert!(!disabled("DRAFT", "12"));
+        assert!(!disabled("Coût 5 €", " 200 "));
+        assert!(disabled("", "12"));
+        assert!(disabled("   ", "12"));
+        assert!(disabled("中", "12"));
+        assert!(disabled(&"x".repeat(201), "12"));
+        for bad in ["300", "3", "", "x"] {
+            assert!(disabled("DRAFT", bad), "{bad:?}");
         }
     }
 
@@ -478,7 +593,7 @@ mod tests {
         let (dir, pdf, _) = copy();
         let cancel = AtomicBool::new(false);
         for op in [PageOp::Rotate(90), PageOp::Remove, PageOp::Extract] {
-            assert!(run(&pdf, op, Some("0"), &quiet, &cancel).is_err());
+            assert!(run(&pdf, op.clone(), Some("0"), &quiet, &cancel).is_err());
             assert!(run(&pdf, op, Some("99999"), &quiet, &cancel).is_err());
         }
         assert!(run(&pdf, PageOp::Remove, None, &quiet, &cancel).is_err());
@@ -538,6 +653,48 @@ mod tests {
             &AtomicBool::new(true),
         )
         .unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        assert_eq!(names(dir.path()), ["x.pdf"]);
+    }
+
+    fn stamp(text: &str) -> PageOp {
+        PageOp::Stamp {
+            text: text.into(),
+            at: "bottom",
+            size: 12,
+        }
+    }
+
+    #[test]
+    fn stamp_pages_writes_a_new_stamped_pdf_beside_the_source() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, n) = copy();
+        let before = std::fs::read(&pdf).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (out, count) = run(&pdf, stamp("CONFIDENTIAL"), None, &quiet, &cancel).unwrap();
+        assert_eq!(
+            (out.clone(), count),
+            (dir.path().join("x - stamped.pdf"), n)
+        );
+        assert_eq!(pages(&out), Ok(n));
+        let txt = dir.path().join("page1.txt");
+        keel_preview::pdf_to_text(&out, Some("1"), &txt).unwrap();
+        let text = std::fs::read_to_string(&txt).unwrap();
+        assert!(text.contains("CONFIDENTIAL"), "{text}");
+        let (second, count) = run(&pdf, stamp("DRAFT"), Some("1"), &quiet, &cancel).unwrap();
+        assert_eq!((second, count), (dir.path().join("x - stamped 2.pdf"), 1));
+        assert_eq!(std::fs::read(&pdf).unwrap(), before, "source unchanged");
+    }
+
+    #[test]
+    fn stamp_pages_cancelled_leaves_nothing() {
+        if !pdfium() {
+            return;
+        }
+        let (dir, pdf, _) = copy();
+        let error = run(&pdf, stamp("DRAFT"), None, &quiet, &AtomicBool::new(true)).unwrap_err();
         assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
         assert_eq!(names(dir.path()), ["x.pdf"]);
     }

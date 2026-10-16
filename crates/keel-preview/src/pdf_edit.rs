@@ -1171,23 +1171,39 @@ fn place<'a>(
     Ok(())
 }
 
-/// The trimmed `text` when the built-in font can draw it: 1 to 200 characters, each
+/// Why `text` cannot be stamped with the built-in font (see `stamp_text_problem`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StampTextProblem {
+    Empty,
+    TooLong,
+    Undrawable(char),
+}
+
+/// `None` when the built-in font can stamp the trimmed `text`: 1 to 200 characters, each
 /// printable in WinAnsi (Latin-1 and the cp1252 extras such as the euro and smart quotes).
-fn stamp_text(text: &str) -> Result<&str, String> {
+pub fn stamp_text_problem(text: &str) -> Option<StampTextProblem> {
     const CP1252: &str = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
     let text = text.trim();
     if text.is_empty() {
-        return Err("--text is empty".into());
+        return Some(StampTextProblem::Empty);
     }
     if text.chars().count() > 200 {
-        return Err("--text is longer than 200 characters".into());
+        return Some(StampTextProblem::TooLong);
     }
-    match text
-        .chars()
+    text.chars()
         .find(|&c| !matches!(c, ' '..='~' | '\u{a0}'..='\u{ff}') && !CP1252.contains(c))
-    {
-        Some(c) => Err(format!("--text: the built-in font cannot draw {c:?}")),
-        None => Ok(text),
+        .map(StampTextProblem::Undrawable)
+}
+
+/// The trimmed `text` when the built-in font can draw it (`stamp_text_problem`).
+fn stamp_text(text: &str) -> Result<&str, String> {
+    match stamp_text_problem(text) {
+        None => Ok(text.trim()),
+        Some(StampTextProblem::Empty) => Err("--text is empty".into()),
+        Some(StampTextProblem::TooLong) => Err("--text is longer than 200 characters".into()),
+        Some(StampTextProblem::Undrawable(c)) => {
+            Err(format!("--text: the built-in font cannot draw {c:?}"))
+        }
     }
 }
 
