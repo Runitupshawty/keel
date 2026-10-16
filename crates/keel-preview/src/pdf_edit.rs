@@ -150,13 +150,72 @@ fn merge_in_child(
     out: &Path,
     cancel: &AtomicBool,
 ) -> Result<u32, String> {
+    let mut args = vec![crate::pdf::MERGE_ARG.as_ref(), out.as_os_str()];
+    args.extend(inputs.iter().map(|p| p.as_os_str()));
+    let on_cancel = || {
+        // The killed child may have left its half-written `.keel-partial-` file.
+        if let Ok(partial) = partial_of(out) {
+            let _ = std::fs::remove_file(partial);
+        }
+    };
+    run_child(program, &args, "the PDF merger", cancel, on_cancel)?
+        .trim()
+        .parse()
+        .map_err(|_| "the PDF merger crashed".into())
+}
+
+/// `split_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests). A
+/// cancelled child may leave written parts and a `.keel-partial-` file in `out_dir`.
+pub fn split_pdf_cancellable(
+    input: &Path,
+    ranges: Option<&str>,
+    out_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => split_in_child(&program, input, ranges, out_dir, cancel),
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => split_pdf(input, ranges, out_dir),
+    }
+}
+
+/// Runs `program --pdf-split-child input out_dir [ranges]` until it exits or `cancel` is set.
+fn split_in_child(
+    program: &Path,
+    input: &Path,
+    ranges: Option<&str>,
+    out_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>, String> {
+    let mut args = vec![
+        crate::pdf::SPLIT_ARG.as_ref(),
+        input.as_os_str(),
+        out_dir.as_os_str(),
+    ];
+    args.extend(ranges.map(std::ffi::OsStr::new));
+    let text = run_child(program, &args, "the PDF splitter", cancel, || {})?;
+    Ok(text.lines().map(PathBuf::from).collect())
+}
+
+/// Runs `program args` until it exits or `cancel` is set (then kills it and calls
+/// `on_cancel`); stdout on exit 0, the error stdout names on exit 2.
+fn run_child(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    what: &str,
+    cancel: &AtomicBool,
+    on_cancel: impl FnOnce(),
+) -> Result<String, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut command = Command::new(program);
     command
-        .arg(crate::pdf::MERGE_ARG)
-        .arg(out)
-        .args(inputs)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -168,7 +227,7 @@ fn merge_in_child(
     }
     let mut child = command
         .spawn()
-        .map_err(|e| format!("the PDF merger did not start: {e}"))?;
+        .map_err(|e| format!("{what} did not start: {e}"))?;
     // Drain both pipes on threads so a full pipe never stalls the child.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -195,10 +254,7 @@ fn merge_in_child(
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            // The killed child may have left its half-written `.keel-partial-` file.
-            if let Ok(partial) = partial_of(out) {
-                let _ = std::fs::remove_file(partial);
-            }
+            on_cancel();
             return Err("operation cancelled".into());
         }
         match child.try_wait() {
@@ -207,19 +263,16 @@ fn merge_in_child(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("the PDF merger: {e}"));
+                return Err(format!("{what}: {e}"));
             }
         }
     };
     let text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
     match status.code() {
-        Some(0) => text
-            .trim()
-            .parse()
-            .map_err(|_| "the PDF merger crashed".into()),
+        Some(0) => Ok(text),
         Some(2) => Err(text.trim_end().to_owned()),
         // A signal, or anything the child never says.
-        _ => Err("the PDF merger crashed".into()),
+        _ => Err(format!("{what} crashed")),
     }
 }
 
@@ -428,6 +481,38 @@ mod tests {
     fn merge_child_crash_is_reported() {
         let result = merge_with("kill -9 $$", &Default::default());
         assert_eq!(result, Err("the PDF merger crashed".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_child_args_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        // The child echoes its arguments, one per line, as the paths it wrote.
+        let child = fake_child(dir.path(), r#"printf '%s\n' "$@""#);
+        let (input, out) = (dir.path().join("in.pdf"), dir.path().join("parts"));
+        let cancel = Default::default();
+        let lines = super::split_in_child(&child, &input, Some("1-2,4"), &out, &cancel).unwrap();
+        let expect: Vec<PathBuf> = vec![
+            crate::pdf::SPLIT_ARG.into(),
+            input.clone(),
+            out.clone(),
+            "1-2,4".into(),
+        ];
+        assert_eq!(lines, expect);
+        let lines = super::split_in_child(&child, &input, None, &out, &cancel).unwrap();
+        assert_eq!(lines.len(), 3);
+        let fails = fake_child(dir.path(), "echo 'in.pdf: bad page range'; exit 2");
+        let result = super::split_in_child(&fails, &input, None, &out, &cancel);
+        assert_eq!(result, Err("in.pdf: bad page range".into()));
+    }
+
+    #[test]
+    fn split_cancelled_before_it_starts_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let result = super::split_pdf_cancellable(&sample(), None, dir.path(), &cancel);
+        assert_eq!(result, Err("operation cancelled".into()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -168,7 +168,7 @@ Every row is a claim from [AT] unless marked [AT-W11]. Nothing could be run.
 | Cloud drives: OneDrive | yes | [AT] | **No (decision)** |
 | Cloud drives "without syncing everything" | yes | [AT] | **Has** inside Keel; as an OS drive only in the Linux release |
 | Document preview: PDF, CSV, Word, PowerPoint | yes | [AT] | **Has**, plus xlsx, OpenDocument and code |
-| File tools: convert, compress and edit PDFs, videos and images | yes | [AT] | **Part** (unreleased): image conversion to PNG/JPEG/WebP and resizing; video and audio conversion to MP4/M4A/MP3/FLAC via ffmpeg, with an optional smaller size for MP4; archive compression; PDF merge from the context menu (Merge PDFs…) and the command line, PDF split from the command line (`keel pdf`, [files.md](files.md#pdf-merge-and-split)), no other PDF editing |
+| File tools: convert, compress and edit PDFs, videos and images | yes | [AT] | **Part** (unreleased): image conversion to PNG/JPEG/WebP and resizing; video and audio conversion to MP4/M4A/MP3/FLAC via ffmpeg, with an optional smaller size for MP4; archive compression; PDF merge from the context menu (Merge PDFs…) and the command line, PDF split from the context menu (Split PDF…) and the command line (`keel pdf`, [files.md](files.md#pdf-merge-and-split)), no other PDF editing |
 | Icon theme manager (VS Code themes) | yes | [AT] | **Has** ([files.md](files.md#icon-themes)) |
 | Media playback and galleries | yes | [AT] | **Has**: media view and viewer with playback |
 | A 5,000-file folder opens in 100 ms | benchmark claim | [AT] | **Has**: 100,000 files in 0.24 s warm ([performance.md](performance.md)) |

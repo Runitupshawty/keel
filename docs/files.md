@@ -214,7 +214,9 @@ Everything else is read-only: 7z, tar and RAR archives, an archive inside an arc
 
 **Merge PDFs…** (right-click with two or more PDFs in a local folder selected) joins their pages into a new PDF beside the first one. The dialog lists the files in selection order; **Up** and **Down** change the order, and the name defaults to `Merged.pdf` (`.pdf` is added when missing). A taken name becomes `Merged 2.pdf`, `Merged 3.pdf` and so on, so no existing file is replaced. The merge runs as a job and a note names the new file when it is done; a failed merge leaves nothing behind. The merge runs in a separate process, so **Cancel** stops it and PDF previews keep working meanwhile.
 
-Merge and split also work from the command line, with the pdfium that PDF previews use (split has no window yet):
+**Split PDF…** (right-click one PDF in a local folder) writes its pages to new PDFs in a new folder beside it, named after the PDF: `report pages`, or `report pages 2`, `report pages 3` and so on when that name is taken, so nothing existing is touched. **Pages** takes ranges like `1-3,5,7-` (1-based; `7-` runs to the last page) and writes one file per range; left empty, it writes one file per page. The parts are named `report - pages 1-3.pdf` and `report - page 5.pdf`. The split runs as a job in a separate process and a note names the folder when it is done; **Cancel** or a failed split removes the parts written so far and the new folder.
+
+Merge and split also work from the command line, with the pdfium that PDF previews use:
 
 ```sh
 keel pdf merge a.pdf b.pdf c.pdf -o all.pdf

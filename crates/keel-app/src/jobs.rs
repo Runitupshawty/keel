@@ -560,6 +560,24 @@ impl Jobs {
         )
     }
 
+    /// Split a PDF: a toast names the new folder and the PDF's folder is refreshed.
+    pub fn split_pdf(&mut self, src: PathBuf, ranges: Option<String>, tx: Sender<Msg>) -> u64 {
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let name = src.file_name().unwrap_or_default().to_string_lossy();
+        self.spawn(format!("Splitting {name}"), tx, move |report, cancel| {
+            let (folder, count) = crate::pdf_split::run(&src, ranges.as_deref(), report, cancel)?;
+            let name = src.file_name().unwrap_or_default().to_string_lossy();
+            let into = folder.file_name().unwrap_or_default().to_string_lossy();
+            let note = format!("Split {name} into {count} files in {into}");
+            send(&ntx, &ctx, Msg::Note(note));
+            if let Some(dir) = folder.parent() {
+                let dir = VPath::local(dir);
+                send(&ntx, &ctx, Msg::Changed { dir });
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn spawn(
         &mut self,
         title: String,
