@@ -26,6 +26,11 @@ pub struct Job {
     pub done: Option<anyhow::Result<()>>,
     finished: Option<Instant>,
     remote: bool,
+    /// Cancelled when the app quits (PDF edits: nothing resumes them, and a killed child's
+    /// partial and reserved output are only removed by its job).
+    stop_on_exit: bool,
+    /// True until the job's thread has returned from its work.
+    running: Arc<AtomicBool>,
 }
 
 /// The error a job returns when its Cancel flag stopped it.
@@ -413,6 +418,32 @@ impl Jobs {
         id
     }
 
+    /// Marks job `id` to be cancelled when the app quits; `id` back.
+    fn mark_stop_on_exit(&mut self, id: u64) -> u64 {
+        if let Some(job) = self.list.iter_mut().find(|j| j.id == id) {
+            job.stop_on_exit = true;
+        }
+        id
+    }
+
+    /// Cancels every running stop-on-exit job and waits up to `wait` for them to stop.
+    /// Other jobs (copies) are left alone: they checkpoint and resume (Task 29).
+    pub fn stop_for_exit(&mut self, wait: Duration) {
+        let running: Vec<Arc<AtomicBool>> = self
+            .list
+            .iter()
+            .filter(|j| j.stop_on_exit && j.running.load(Ordering::Acquire))
+            .map(|j| {
+                j.cancel.store(true, Ordering::Relaxed);
+                j.running.clone()
+            })
+            .collect();
+        let until = Instant::now() + wait;
+        while running.iter().any(|r| r.load(Ordering::Acquire)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn mark_remote(&mut self, id: u64, remote: bool) {
         if let Some(job) = self.list.iter_mut().find(|j| j.id == id) {
             job.remote = remote;
@@ -544,7 +575,7 @@ impl Jobs {
     /// Merge PDFs: a toast names the new file and its folder is refreshed.
     pub fn merge_pdfs(&mut self, src: Vec<PathBuf>, name: String, tx: Sender<Msg>) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
-        self.spawn(
+        let id = self.spawn(
             format!("Merging {} PDFs", src.len()),
             tx,
             move |report, cancel| {
@@ -558,14 +589,15 @@ impl Jobs {
                 }
                 Ok(())
             },
-        )
+        );
+        self.mark_stop_on_exit(id)
     }
 
     /// Split a PDF: a toast names the new folder and the PDF's folder is refreshed.
     pub fn split_pdf(&mut self, src: PathBuf, ranges: Option<String>, tx: Sender<Msg>) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         let name = src.file_name().unwrap_or_default().to_string_lossy();
-        self.spawn(format!("Splitting {name}"), tx, move |report, cancel| {
+        let id = self.spawn(format!("Splitting {name}"), tx, move |report, cancel| {
             let (folder, count) = crate::pdf_split::run(&src, ranges.as_deref(), report, cancel)?;
             let name = src.file_name().unwrap_or_default().to_string_lossy();
             let into = folder.file_name().unwrap_or_default().to_string_lossy();
@@ -576,7 +608,8 @@ impl Jobs {
                 send(&ntx, &ctx, Msg::Changed { dir });
             }
             Ok(())
-        })
+        });
+        self.mark_stop_on_exit(id)
     }
 
     /// Rotate or remove a PDF's pages: a toast names the new file and its folder is refreshed.
@@ -594,7 +627,7 @@ impl Jobs {
             PageOp::Rotate(_) => format!("Rotating pages of {name}"),
             PageOp::Remove => format!("Removing pages from {name}"),
         };
-        self.spawn(title, tx, move |report, cancel| {
+        let id = self.spawn(title, tx, move |report, cancel| {
             let (out, count) = crate::pdf_pages::run(&src, op, pages.as_deref(), report, cancel)?;
             let name = out.file_name().unwrap_or_default().to_string_lossy();
             let note = match op {
@@ -607,7 +640,8 @@ impl Jobs {
                 send(&ntx, &ctx, Msg::Changed { dir });
             }
             Ok(())
-        })
+        });
+        self.mark_stop_on_exit(id)
     }
 
     pub(crate) fn spawn(
@@ -619,6 +653,7 @@ impl Jobs {
         let id = self.next_id;
         self.next_id += 1;
         let cancel = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
         self.list.push(Job {
             id,
             title,
@@ -634,8 +669,11 @@ impl Jobs {
             done: None,
             finished: None,
             remote: false,
+            stop_on_exit: false,
+            running: running.clone(),
         });
         let ctx = self.ctx.clone();
+        let ran = running.clone();
         let started = spawn("keel-job", move || {
             let last = Cell::new(None::<Instant>);
             // The newest report held back by the throttle; sent before JobDone so the
@@ -660,9 +698,11 @@ impl Jobs {
             if let Some(p) = held.take() {
                 send(&tx, &ctx, Msg::JobProgress { id, p });
             }
+            ran.store(false, Ordering::Release);
             send(&tx, &ctx, Msg::JobDone { id, result });
         });
         if !started {
+            running.store(false, Ordering::Release);
             self.finish(id, Err(anyhow::anyhow!("could not start a worker thread")));
         }
         id
@@ -1530,5 +1570,30 @@ mod tests {
             }
             _ => panic!("unexpected message"),
         }
+    }
+
+    #[test]
+    fn stop_for_exit_cancels_pdf_jobs_and_waits() {
+        let mut jobs = Jobs::new(egui::Context::default());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let pdf = jobs.spawn("merge".into(), tx.clone(), |_, cancel| {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(anyhow::anyhow!("operation cancelled"))
+        });
+        jobs.mark_stop_on_exit(pdf);
+        let (go, wait) = crossbeam_channel::bounded::<()>(1);
+        let copy = jobs.spawn("copy".into(), tx, move |_, _| {
+            let _ = wait.recv();
+            Ok(())
+        });
+        jobs.stop_for_exit(Duration::from_secs(2));
+        let job = |id| jobs.list.iter().find(|j| j.id == id).unwrap();
+        assert!(job(pdf).cancelled());
+        assert!(!job(pdf).running.load(Ordering::Acquire));
+        assert!(!job(copy).cancelled());
+        assert!(job(copy).running.load(Ordering::Acquire));
+        go.send(()).unwrap();
     }
 }

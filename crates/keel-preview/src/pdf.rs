@@ -219,14 +219,36 @@ pub fn pdf_text_child() {
     std::process::exit(if written.is_ok() { code } else { 1 });
 }
 
+/// Calls `on_gone` on a thread once `r` hits EOF or an error. The edit children pass their
+/// stdin, a pipe the parent holds and never writes to, so a child ends when its parent is gone
+/// instead of renaming into a hidden partial nobody removes.
+fn exit_when_parent_gone(
+    r: impl std::io::Read + Send + 'static,
+    on_gone: impl FnOnce() + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let mut r = r;
+        let mut buffer = [0; 64];
+        loop {
+            match r.read(&mut buffer) {
+                Ok(0) => break,
+                Err(e) if e.kind() != std::io::ErrorKind::Interrupted => break,
+                _ => {}
+            }
+        }
+        on_gone();
+    });
+}
+
 /// The merge child: `args` is `<out> <inputs>...`. Exit codes: 0 merged (the page count on
-/// stdout), 2 failed (the reason), 64 bad arguments. No watchdog: a merge may run long, and the
-/// parent kills it on cancel.
+/// stdout), 2 failed (the reason), 6 the parent is gone, 64 bad arguments. No watchdog: a
+/// merge may run long, and the parent kills it on cancel.
 fn merge_child(args: Vec<PathBuf>) -> ! {
     use std::io::Write;
     let Some((out, inputs)) = args.split_first().filter(|(_, inputs)| !inputs.is_empty()) else {
         std::process::exit(64);
     };
+    exit_when_parent_gone(std::io::stdin(), || std::process::exit(6));
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
@@ -246,7 +268,8 @@ fn merge_child(args: Vec<PathBuf>) -> ! {
 }
 
 /// The split child: `args` is `<input> <out_dir> [ranges]`. Exit codes: 0 split (each
-/// written path on its own line), 2 failed (the reason), 64 bad arguments.
+/// written path on its own line), 2 failed (the reason), 6 the parent is gone, 64 bad
+/// arguments.
 fn split_child(args: Vec<std::ffi::OsString>) -> ! {
     use std::io::Write;
     let (input, out_dir, ranges) = match &args[..] {
@@ -257,6 +280,7 @@ fn split_child(args: Vec<std::ffi::OsString>) -> ! {
         },
         _ => std::process::exit(64),
     };
+    exit_when_parent_gone(std::io::stdin(), || std::process::exit(6));
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
@@ -283,7 +307,7 @@ fn split_child(args: Vec<std::ffi::OsString>) -> ! {
 
 /// The rotate child (`rotate`: `<input> <out> <degrees> [pages]`) or the remove-pages child
 /// (`<input> <out> <pages>`). Exit codes: 0 done (the count `rotate_pdf` or `remove_pages`
-/// returns, on stdout), 2 failed (the reason), 64 bad arguments.
+/// returns, on stdout), 2 failed (the reason), 6 the parent is gone, 64 bad arguments.
 fn pages_child(rotate: bool, args: Vec<std::ffi::OsString>) -> ! {
     use std::io::Write;
     let [input, out, rest @ ..] = &args[..] else {
@@ -299,6 +323,7 @@ fn pages_child(rotate: bool, args: Vec<std::ffi::OsString>) -> ! {
     let Some((degrees, pages)) = job else {
         std::process::exit(64);
     };
+    exit_when_parent_gone(std::io::stdin(), || std::process::exit(6));
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
@@ -365,6 +390,15 @@ mod tests {
     fn child_is_killed_before_the_job_abandons_it() {
         // keel_core's text_job ABANDON_AFTER: a child outliving it counts as an abandoned reader.
         assert!(super::CHILD_GRACE < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn exit_when_parent_gone_fires_on_eof() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::exit_when_parent_gone(std::io::Cursor::new(Vec::new()), move || {
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     #[test]

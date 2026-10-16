@@ -172,8 +172,8 @@ fn merge_in_child(
     count_in_child(program, &args, out, "the PDF merger", cancel)
 }
 
-/// Runs a child that writes `out` and prints a count; a cancelled child's half-written
-/// `.keel-partial-` file is removed.
+/// Runs a child that writes `out` and prints a count; a cancelled or crashed child's
+/// half-written `.keel-partial-` file is removed.
 fn count_in_child(
     program: &Path,
     args: &[&std::ffi::OsStr],
@@ -181,16 +181,19 @@ fn count_in_child(
     what: &str,
     cancel: &AtomicBool,
 ) -> Result<u32, String> {
-    let on_cancel = || {
-        // The killed child may have left its half-written `.keel-partial-` file.
+    let cleanup = || {
+        // The killed or crashed child may have left its half-written `.keel-partial-` file.
         if let Ok(partial) = partial_of(out) {
             let _ = std::fs::remove_file(partial);
         }
     };
-    run_child(program, args, what, cancel, on_cancel)?
+    run_child(program, args, what, cancel, cleanup)?
         .trim()
         .parse()
-        .map_err(|_| format!("{what} crashed"))
+        .map_err(|_| {
+            cleanup();
+            format!("{what} crashed")
+        })
 }
 
 /// `rotate_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
@@ -288,21 +291,23 @@ fn split_in_child(
     Ok(text.lines().map(PathBuf::from).collect())
 }
 
-/// Runs `program args` until it exits or `cancel` is set (then kills it and calls
-/// `on_cancel`); stdout on exit 0, the error stdout names on exit 2.
+/// Runs `program args` until it exits or `cancel` is set (then kills it); stdout on exit 0,
+/// the error stdout names on exit 2. `cleanup` runs on every other end (cancel, a signal, an
+/// unknown exit code, a wait error): the child cleans up after itself only on 0 and 2.
 fn run_child(
     program: &Path,
     args: &[&std::ffi::OsStr],
     what: &str,
     cancel: &AtomicBool,
-    on_cancel: impl FnOnce(),
+    cleanup: impl FnOnce(),
 ) -> Result<String, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut command = Command::new(program);
     command
         .args(args)
-        .stdin(Stdio::null())
+        // A pipe nobody writes to: the child sees EOF when this process is gone.
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -314,6 +319,7 @@ fn run_child(
     let mut child = command
         .spawn()
         .map_err(|e| format!("{what} did not start: {e}"))?;
+    let _stdin = child.stdin.take();
     // Drain both pipes on threads so a full pipe never stalls the child.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -340,7 +346,7 @@ fn run_child(
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            on_cancel();
+            cleanup();
             return Err("operation cancelled".into());
         }
         match child.try_wait() {
@@ -349,6 +355,7 @@ fn run_child(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                cleanup();
                 return Err(format!("{what}: {e}"));
             }
         }
@@ -358,7 +365,10 @@ fn run_child(
         Some(0) => Ok(text),
         Some(2) => Err(text.trim_end().to_owned()),
         // A signal, or anything the child never says.
-        _ => Err(format!("{what} crashed")),
+        _ => {
+            cleanup();
+            Err(format!("{what} crashed"))
+        }
     }
 }
 
@@ -748,6 +758,22 @@ mod tests {
     fn merge_child_crash_is_reported() {
         let result = merge_with("kill -9 $$", &Default::default());
         assert_eq!(result, Err("the PDF merger crashed".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crashed_child_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pdf");
+        let partial = super::partial_of(&out).unwrap();
+        let cancel = Default::default();
+        for body in ["kill -9 $$", "exit 7", "echo not-a-count"] {
+            std::fs::write(&partial, b"half").unwrap();
+            let child = fake_child(dir.path(), body);
+            let result = super::merge_in_child(&child, &[sample()], &out, &cancel);
+            assert_eq!(result, Err("the PDF merger crashed".into()), "{body}");
+            assert!(!partial.exists(), "{body}");
+        }
     }
 
     #[cfg(unix)]

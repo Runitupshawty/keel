@@ -794,6 +794,8 @@ impl eframe::App for App {
         }
         // Task 36: the node first (it serves the library).
         self.state.devices.close_now();
+        // PDF edits do not resume: cancel them so their children remove partial outputs.
+        self.state.jobs.stop_for_exit(Duration::from_secs(3));
         // Task 29: jobs checkpoint and resume next time.
         self.state.library.close_now();
     }
