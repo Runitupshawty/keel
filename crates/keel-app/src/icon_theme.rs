@@ -3,6 +3,7 @@
 //! listed and selected in Settings → Icons, and switched at runtime (`icons::set_theme`).
 //! Downloads, unzips and theme loads run on workers.
 
+use crate::i18n::tr;
 use crate::settings::{config_dir, Settings};
 use crate::toast::Toasts;
 use anyhow::{ensure, Context, Result};
@@ -567,11 +568,8 @@ pub fn license_dialog(
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::new(salt)).show(ctx, |ui| {
         ui.set_width(560.0);
-        ui.heading(format!("License: {label}"));
-        ui.label(format!(
-            "{id} from the VS Code Marketplace. It is installed for you only; Keel does not \
-             redistribute it."
-        ));
+        ui.heading(tr("icon_theme.license_title").replace("{label}", label));
+        ui.label(tr("icon_theme.license_from").replace("{id}", id));
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .max_height(360.0)
@@ -580,10 +578,10 @@ pub fn license_dialog(
             });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("I accept").clicked() {
+            if ui.button(tr("icon_theme.accept")).clicked() {
                 answer = Some(true);
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(tr("icon_theme.cancel")).clicked() {
                 answer = Some(false);
             }
         });
@@ -935,12 +933,9 @@ impl IconThemes {
     }
 
     pub fn settings_page(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
-        ui.label("Icon theme");
+        ui.label(tr("icon_theme.heading"));
         let builtin = [
-            (
-                BUILTIN.to_owned(),
-                "Built-in (Material Icon Theme subset)".to_owned(),
-            ),
+            (BUILTIN.to_owned(), tr("icon_theme.builtin").to_owned()),
             (
                 crate::finder_icons::ID.to_owned(),
                 crate::finder_icons::LABEL.to_owned(),
@@ -953,7 +948,10 @@ impl IconThemes {
                     .on_hover_text(id);
                 if split_id(id).is_some()
                     && ui
-                        .add_enabled(!self.busy, egui::Button::new("Remove").small())
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(tr("icon_theme.remove")).small(),
+                        )
                         .clicked()
                 {
                     remove_id = Some(id.clone());
@@ -972,14 +970,14 @@ impl IconThemes {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.weak("Preview");
+            ui.weak(tr("icon_theme.preview"));
             if self.applied.as_deref() != Some(s.icon_theme.as_str()) {
                 crate::anim::spinner(ui);
             }
             let size = egui::vec2(20.0, 20.0);
             let folders = [
-                ("folder", crate::icons::folder()),
-                ("open folder", crate::icons::folder_open()),
+                (tr("icon_theme.folder"), crate::icons::folder()),
+                (tr("icon_theme.open_folder"), crate::icons::folder_open()),
             ];
             let files = [
                 "main.rs",
@@ -1011,8 +1009,8 @@ impl IconThemes {
                 && self.license.is_none()
                 && !self.busy;
             if ui
-                .add_enabled(ok, egui::Button::new("Install from VS Code Marketplace…"))
-                .on_hover_text("Extension id: publisher.name")
+                .add_enabled(ok, egui::Button::new(tr("icon_theme.install")))
+                .on_hover_text(tr("icon_theme.install_tip"))
                 .clicked()
             {
                 self.start_download(id);
@@ -1021,8 +1019,11 @@ impl IconThemes {
         if let Some((id, n, total)) = &self.download {
             let mb = |b: u64| b as f32 / (1 << 20) as f32;
             let text = match total {
-                Some(t) => format!("{id}: {:.1} of {:.1} MB", mb(*n), mb(*t)),
-                None => format!("{id}: {:.1} MB", mb(*n)),
+                Some(t) => (tr("icon_theme.progress_of").replace("{id}", id))
+                    .replace("{n}", &format!("{:.1}", mb(*n)))
+                    .replace("{total}", &format!("{:.1}", mb(*t))),
+                None => (tr("icon_theme.progress").replace("{id}", id))
+                    .replace("{n}", &format!("{:.1}", mb(*n))),
             };
             let fraction = total.map_or(0.0, |t| *n as f32 / t.max(1) as f32);
             ui.add(
@@ -1034,10 +1035,10 @@ impl IconThemes {
         if self.busy {
             ui.horizontal(|ui| {
                 crate::anim::spinner(ui);
-                ui.weak("Working…");
+                ui.weak(tr("icon_theme.working"));
             });
         }
-        ui.weak("Themes are downloaded from the VS Code Marketplace under their own licenses.");
+        ui.weak(tr("icon_theme.licenses_note"));
     }
 
     /// The license dialog of a downloaded package (shown whatever page is open).
@@ -1076,6 +1077,31 @@ mod tests {
     use std::io::Write;
 
     const FIXTURE: &str = include_str!("../tests/fixtures/icon-theme.json");
+
+    #[test]
+    fn icons_page_speaks_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let mut themes = IconThemes::new(egui::Context::default());
+            let page = egui_kittest::Harness::new_ui_state(
+                move |ui, s: &mut Settings| themes.settings_page(ui, s),
+                Settings::default(),
+            );
+            let dialog = egui_kittest::Harness::new(|ctx| {
+                license_dialog(ctx, "t", "Test Icons", "a.b", "MIT");
+            });
+            (
+                page.query_by_label("Tema de iconos").is_some(),
+                page.query_by_label("Icon theme").is_some(),
+                (page.query_by_label("Instalar desde VS Code Marketplace…")).is_some(),
+                dialog.query_by_label("Acepto").is_some(),
+                dialog.query_by_label("I accept").is_some(),
+            )
+        };
+        assert_eq!(shows("es"), (true, false, true, true, false));
+        assert_eq!(shows("en"), (false, true, false, false, true));
+    }
 
     #[test]
     fn parses_the_fixture() {

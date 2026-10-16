@@ -184,6 +184,7 @@ mod tests {
         let re = regex::Regex::new(r#""([a-z_]+)\.([a-z_.]+)""#).unwrap();
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut used = 0;
+        let commands = crate::keymap::commands();
         for f in std::fs::read_dir(src).unwrap() {
             let path = f.unwrap().path();
             if path.extension().is_none_or(|e| e != "rs") {
@@ -195,7 +196,10 @@ mod tests {
             }
             for c in re.captures_iter(&text) {
                 let key = c[0].trim_matches('"');
-                if tables.contains(&c[1]) && &c[1] != "language" {
+                // keymap.rs: command ids ("tab.new") look like keys.
+                let command = commands.iter().any(|c| c.id == key)
+                    || crate::keymap::PLATFORM_ONLY_COMMANDS.contains(&key);
+                if tables.contains(&c[1]) && &c[1] != "language" && !command {
                     used += 1;
                     assert!(
                         langs()[0].strings.contains_key(key),
