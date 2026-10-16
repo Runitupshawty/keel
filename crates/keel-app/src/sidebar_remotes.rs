@@ -4,6 +4,7 @@
 //! (reconnect, edit, remove).
 
 use crate::clouds::{has_quota, needs_sign_in, quota_text, root_of, CloudCmd, QuotaSlot};
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::remotes::{home_of, remote_path, RemoteCmd};
 use crate::sidebar;
@@ -88,7 +89,7 @@ pub fn ui(ui: &mut egui::Ui, rows: &[RemoteRow], current: &VPath, out: &mut Vec<
             |ui| status_dot(ui, dot),
         );
         let mut tip = match row.status {
-            ConnStatus::Disconnected => "Not connected".to_owned(),
+            ConnStatus::Disconnected => tr("sidebar_remotes.not_connected").to_owned(),
             _ => row.detail.clone(),
         };
         if let Some(warning) = row.warning {
@@ -102,16 +103,16 @@ pub fn ui(ui: &mut egui::Ui, rows: &[RemoteRow], current: &VPath, out: &mut Vec<
         }
         r.context_menu(|ui| {
             for (text, cmd) in [
-                ("Connect", RemoteCmd::Connect),
-                ("Disconnect", RemoteCmd::Disconnect),
-                ("Edit…", RemoteCmd::Edit),
-                ("Open terminal here", RemoteCmd::Terminal),
-                ("Copy address", RemoteCmd::CopyAddress),
+                ("sidebar_remotes.connect", RemoteCmd::Connect),
+                ("sidebar_remotes.disconnect", RemoteCmd::Disconnect),
+                ("sidebar_remotes.edit", RemoteCmd::Edit),
+                ("menu.open_terminal", RemoteCmd::Terminal),
+                ("sidebar_remotes.copy_address", RemoteCmd::CopyAddress),
             ] {
                 if cmd == RemoteCmd::Terminal && !row.ssh {
                     continue;
                 }
-                if ui.button(text).clicked() {
+                if ui.button(tr(text)).clicked() {
                     out.push(Action::Remote {
                         host: row.id.clone(),
                         cmd,
@@ -188,7 +189,7 @@ pub fn cloud_ui(ui: &mut egui::Ui, rows: &[CloudRow], current: &VPath, out: &mut
             status_dot(ui, dot)
         });
         let mut tip = match row.status {
-            ConnStatus::Disconnected => "Not connected yet".to_owned(),
+            ConnStatus::Disconnected => tr("sidebar_remotes.not_connected_yet").to_owned(),
             _ => row.detail.clone(),
         };
         if let Some(quota) = &row.quota {
@@ -205,13 +206,13 @@ pub fn cloud_ui(ui: &mut egui::Ui, rows: &[CloudRow], current: &VPath, out: &mut
         }
         let reauth = row.status == ConnStatus::Failed && needs_sign_in(&row.detail);
         r.context_menu(|ui| {
-            let sign_in = reauth.then_some(("Sign in again…", CloudCmd::SignIn));
+            let sign_in = reauth.then_some(("clouds.sign_in_again", CloudCmd::SignIn));
             for (text, c) in sign_in.into_iter().chain([
-                ("Reconnect", CloudCmd::Reconnect),
-                ("Edit…", CloudCmd::Edit),
-                ("Remove…", CloudCmd::Remove),
+                ("sidebar_remotes.reconnect", CloudCmd::Reconnect),
+                ("sidebar_remotes.edit", CloudCmd::Edit),
+                ("sidebar_remotes.remove", CloudCmd::Remove),
             ]) {
-                if ui.button(text).clicked() {
+                if ui.button(tr(text)).clicked() {
                     out.push(cmd(&row.id, c));
                     ui.close_menu();
                 }

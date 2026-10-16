@@ -2,6 +2,7 @@
 //! Rows dragged onto it, or Ctrl+Shift+S, stash them; Paste here / Move here send them
 //! to the active pane's folder through the usual transfer plan.
 
+use crate::i18n::{self, tr};
 use crate::jobs::{self, Source};
 use crate::keys::Action;
 use crate::pane::DragPayload;
@@ -286,20 +287,20 @@ fn groups(paths: Vec<VPath>) -> Vec<Vec<VPath>> {
 /// The drop zone actions, on pane `p`.
 pub fn run(s: &mut AppState, p: usize, action: Action) {
     let full = |s: &mut AppState| {
-        s.toasts.error(format!(
-            "The drop zone holds at most {MAX_STASH} items; the rest were not stashed"
-        ))
+        s.toasts
+            .error(tr("dropzone.full").replace("{max}", &MAX_STASH.to_string()))
     };
     match action {
         Action::ToggleDropZone => s.dropzone.open = !s.dropzone.open,
         Action::StashSelection => {
             let paths: Vec<VPath> = s.tab(p).targets().iter().map(|e| e.path.clone()).collect();
             if paths.is_empty() {
-                return s.toasts.info("Select something to stash");
+                return s.toasts.info(tr("dropzone.select_to_stash"));
             }
             let (added, capped) = s.dropzone.add(paths);
             s.dropzone.open = true;
-            s.toasts.info(format!("Stashed {}", jobs::items(added)));
+            s.toasts
+                .info(tr("dropzone.stashed").replace("{items}", &i18n::items(added)));
             if capped {
                 full(s);
             }
@@ -315,9 +316,7 @@ pub fn run(s: &mut AppState, p: usize, action: Action) {
         Action::StashPaste { mv } => {
             let tab = s.tab(p);
             if tab.is_search() {
-                return s
-                    .toasts
-                    .error("Open a folder first (search results have no folder)");
+                return s.toasts.error(tr("state.search_no_folder"));
             }
             let dst = tab.dir.clone();
             if let Some(why) = crate::state::archive_refusal(&dst) {
@@ -326,15 +325,11 @@ pub fn run(s: &mut AppState, p: usize, action: Action) {
             let paths = s.dropzone.paste_paths();
             let skipped = s.dropzone.items.len() - paths.len();
             if paths.is_empty() {
-                return s
-                    .toasts
-                    .error("Nothing to paste: the stashed items are gone");
+                return s.toasts.error(tr("dropzone.gone"));
             }
             if skipped > 0 {
-                s.toasts.info(format!(
-                    "Skipped {} that no longer exist",
-                    jobs::items(skipped)
-                ));
+                s.toasts
+                    .info(tr("dropzone.skipped").replace("{items}", &i18n::items(skipped)));
             }
             if mv {
                 // They leave the stash once their job is over (`claim`), not before.
@@ -349,7 +344,7 @@ pub fn run(s: &mut AppState, p: usize, action: Action) {
                     s.ctx.clone(),
                 );
                 if !started {
-                    s.toasts.error("Could not start the transfer");
+                    s.toasts.error(tr("state.transfer_failed"));
                 }
             }
         }
@@ -370,9 +365,9 @@ pub fn panel(ctx: &egui::Context, s: &mut AppState) -> Option<Action> {
         let (_, dropped) = ui.dnd_drop_zone::<DragPayload, _>(frame, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Drop zone");
+                ui.strong(tr("dropzone.title"));
                 if zone.items.is_empty() {
-                    ui.weak("Drag files here or press Ctrl+Shift+S to stash the selection");
+                    ui.weak(tr("dropzone.hint"));
                 }
                 for path in zone.items.iter().take(MAX_CHIPS) {
                     if let Some(a) = chip(ui, path, zone.missing.contains(path)) {
@@ -380,27 +375,28 @@ pub fn panel(ctx: &egui::Context, s: &mut AppState) -> Option<Action> {
                     }
                 }
                 if zone.items.len() > MAX_CHIPS {
-                    ui.weak(format!("+{} more", zone.items.len() - MAX_CHIPS));
+                    let more = (zone.items.len() - MAX_CHIPS).to_string();
+                    ui.weak(tr("dropzone.more").replace("{n}", &more));
                 }
                 ui.separator();
                 let any = !zone.items.is_empty();
                 let buttons = [
                     (
-                        "Paste here",
-                        "Copy into the active folder",
+                        "dropzone.paste",
+                        "dropzone.paste_tip",
                         Action::StashPaste { mv: false },
                     ),
                     (
-                        "Move here",
-                        "Move into the active folder",
+                        "dropzone.move",
+                        "dropzone.move_tip",
                         Action::StashPaste { mv: true },
                     ),
-                    ("Clear", "Empty the drop zone", Action::ClearStash),
+                    ("dropzone.clear", "dropzone.clear_tip", Action::ClearStash),
                 ];
                 for (text, tip, a) in buttons {
                     if ui
-                        .add_enabled(any, egui::Button::new(text))
-                        .on_hover_text(tip)
+                        .add_enabled(any, egui::Button::new(tr(text)))
+                        .on_hover_text(tr(tip))
                         .clicked()
                     {
                         action = Some(a);
@@ -408,7 +404,7 @@ pub fn panel(ctx: &egui::Context, s: &mut AppState) -> Option<Action> {
                 }
                 if ui
                     .add(egui::Button::new("⏷").frame(false))
-                    .on_hover_text("Hide (Ctrl+Shift+Z)")
+                    .on_hover_text(tr("dropzone.hide_tip"))
                     .clicked()
                 {
                     action = Some(Action::ToggleDropZone);
@@ -437,14 +433,14 @@ fn chip(ui: &mut egui::Ui, path: &VPath, missing: bool) -> Option<Action> {
             };
             let folder = path.parent().map(|d| d.display()).unwrap_or_default();
             let tip = if missing {
-                format!("{folder}\n(no longer exists: skipped on paste)")
+                format!("{folder}\n{}", tr("dropzone.missing_tip"))
             } else {
                 folder
             };
             ui.label(name).on_hover_text(tip);
             if ui
                 .add(egui::Button::new("×").frame(false).small())
-                .on_hover_text("Remove from the drop zone")
+                .on_hover_text(tr("dropzone.remove_tip"))
                 .clicked()
             {
                 action = Some(Action::Unstash(path.clone()));
@@ -459,6 +455,33 @@ mod tests {
 
     fn p(s: &str) -> VPath {
         VPath::parse(&format!("mem://t/{s}")).unwrap()
+    }
+
+    #[test]
+    fn drop_zone_and_quick_look_read_spanish() {
+        let keys = [
+            "dropzone.title",
+            "dropzone.paste",
+            "dropzone.move",
+            "dropzone.clear",
+            "dropzone.remove_tip",
+            "dropzone.select_to_stash",
+            "quicklook.full",
+            "quicklook.exit_full",
+            "quicklook.open_with",
+            "quicklook.index_sheet",
+            "quicklook.nothing_selected",
+        ];
+        let english: Vec<String> = keys.iter().map(|k| tr(k).to_owned()).collect();
+        assert_eq!(english[0], "Drop zone");
+        crate::i18n::set("es");
+        let spanish: Vec<String> = keys.iter().map(|k| tr(k).to_owned()).collect();
+        crate::i18n::set("en");
+        for ((k, en), es) in keys.iter().zip(&english).zip(&spanish) {
+            assert_ne!(en, es, "{k} is not translated");
+        }
+        assert_eq!(spanish[0], "Zona de arrastre");
+        assert_eq!(spanish[6], "Pantalla completa");
     }
 
     #[test]
