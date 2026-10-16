@@ -22,6 +22,7 @@ fuzzing = ["dep:tempfile"]
 anyhow.workspace = true
 keel-vfs = { path = "../keel-vfs", default-features = false }
 keel-search = { path = "../keel-search" }
+keel-query = { path = "../keel-query" }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
