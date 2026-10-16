@@ -24,6 +24,8 @@ pub enum Format {
     Wav,
     Webm,
     Gif,
+    /// One frame, at the trim's start, as a PNG image.
+    Png,
 }
 
 impl Format {
@@ -36,6 +38,7 @@ impl Format {
             Self::Wav => "wav",
             Self::Webm => "webm",
             Self::Gif => "gif",
+            Self::Png => "png",
         }
     }
 
@@ -49,6 +52,7 @@ impl Format {
             Self::Wav => "video_convert.wav",
             Self::Webm => "video_convert.webm",
             Self::Gif => "video_convert.gif",
+            Self::Png => "video_convert.png",
         })
     }
 }
@@ -58,7 +62,7 @@ const EXTENSIONS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff",
 ];
 
-/// Audio-only extensions: nothing to make a GIF from.
+/// Audio-only extensions: nothing to make a GIF or PNG from.
 const AUDIO_ONLY: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff",
 ];
@@ -238,11 +242,20 @@ pub fn args(
         a.extend(["-ss".into(), secs(start).into()]);
     }
     a.extend(["-i".into(), input.into()]);
-    if let Some(end) = trim.end_ms {
+    // A PNG is one frame: the end does not apply.
+    if let Some(end) = trim.end_ms.filter(|_| format != Format::Png) {
         let length = end.saturating_sub(trim.start_ms.unwrap_or(0));
         a.extend(["-t".into(), secs(length).into()]);
     }
-    if matches!(format, Format::Mp4 | Format::Webm | Format::Gif) {
+    if format == Format::Png {
+        // PNG takes any size: no even rounding, and no filter at all when nothing changes.
+        let scale = max_height.map(|h| format!("scale=-1:'min({h},ih)'"));
+        let vf = format!("{}{}", edit.turn.filter(), scale.unwrap_or_default());
+        let vf = vf.trim_end_matches(',');
+        if !vf.is_empty() {
+            a.extend(["-vf".into(), vf.into()]);
+        }
+    } else if matches!(format, Format::Mp4 | Format::Webm | Format::Gif) {
         // Even sizes for yuv420p; -2 keeps the aspect with an even width, min() never upscales.
         let scale = match max_height {
             None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
@@ -325,6 +338,17 @@ pub fn args(
             "128k",
         ],
         Format::Gif => &["-an", "-map", "0:v:0", "-loop", "0"],
+        Format::Png => &[
+            "-an",
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            "-c:v",
+            "png",
+        ],
     };
     if edit.mute && matches!(format, Format::Mp4 | Format::Webm) {
         // MP4's and WebM's flags all come in pairs: drop the sound's map and codec settings.
@@ -397,6 +421,7 @@ fn needs(format: Format) -> &'static [&'static str] {
     match format {
         Format::Mp3 => &["libmp3lame"],
         Format::Webm => &["libvpx-vp9", "libopus"],
+        Format::Png => &["png"],
         _ => &[],
     }
 }
@@ -500,6 +525,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
     for f in [
         Format::Mp4,
         Format::Gif,
+        Format::Png,
         Format::M4a,
         Format::Mp3,
         Format::Flac,
@@ -526,7 +552,10 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             }
         }
     }
-    if matches!(d.format, Format::Mp4 | Format::Webm | Format::Gif) {
+    if matches!(
+        d.format,
+        Format::Mp4 | Format::Webm | Format::Gif | Format::Png
+    ) {
         let size = |h: Option<u32>| {
             h.map_or(tr("video_convert.original_size").into(), |h| {
                 format!("{h}p")
@@ -548,7 +577,8 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                     ui.selectable_value(&mut d.edit.turn, t, t.label());
                 }
             });
-        ui.add_enabled_ui(d.format != Format::Gif, |ui| {
+        let encodes = !matches!(d.format, Format::Gif | Format::Png);
+        ui.add_enabled_ui(encodes, |ui| {
             egui::ComboBox::from_label(tr("video_convert.quality"))
                 .selected_text(d.edit.quality.label())
                 .show_ui(ui, |ui| {
@@ -560,23 +590,29 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 .on_hover_text(tr("video_convert.quality_hover"));
         });
         if d.format != Format::Gif {
-            ui.checkbox(&mut d.edit.mute, tr("video_convert.mute"));
+            ui.add_enabled(
+                encodes,
+                egui::Checkbox::new(&mut d.edit.mute, tr("video_convert.mute")),
+            );
         }
     }
     let hover = tr("video_convert.trim_hover");
+    let png = d.format == Format::Png;
     egui::Grid::new("convert_media_trim")
         .num_columns(2)
         .show(ui, |ui| {
-            for (label, text, hint) in [
-                (tr("video_convert.start"), &mut d.start, "0:00"),
+            for (label, text, hint, on) in [
+                (tr("video_convert.start"), &mut d.start, "0:00", true),
                 (
                     tr("video_convert.end"),
                     &mut d.end,
                     tr("video_convert.end_hint"),
+                    !png,
                 ),
             ] {
                 let label = ui.label(label);
-                ui.add(
+                ui.add_enabled(
+                    on,
                     egui::TextEdit::singleline(text)
                         .hint_text(hint)
                         .desired_width(100.0),
@@ -586,7 +622,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 ui.end_row();
             }
         });
-    let trim = Trim::parse(&d.start, &d.end);
+    let trim = Trim::parse(&d.start, if png { "" } else { &d.end });
     if let Err(e) = &trim {
         ui.colored_label(ui.visuals().error_fg_color, e);
     }
@@ -620,14 +656,22 @@ pub fn run(
 ) -> Result<()> {
     let cancelled = || cancel.load(Ordering::Relaxed);
     anyhow::ensure!(!cancelled(), "operation cancelled");
+    // A PNG is the one frame at the start; the end does not apply.
+    let trim = match format {
+        Format::Png => Trim {
+            end_ms: None,
+            ..trim
+        },
+        _ => trim,
+    };
     anyhow::ensure!(trim.valid(), "The end must be after the start");
     let ffmpeg = keel_core::find_tool("ffmpeg")
         .ok_or_else(|| anyhow::anyhow!("ffmpeg was not found; install it to convert media"))?;
     if !can_make(&ffmpeg, format) {
-        anyhow::bail!(if format == Format::Webm {
-            "This ffmpeg has no VP9 or Opus encoder (libvpx-vp9, libopus); install a full ffmpeg build to convert to WebM"
-        } else {
-            "This ffmpeg has no MP3 encoder (libmp3lame); install a full ffmpeg build to convert to MP3"
+        anyhow::bail!(match format {
+            Format::Webm => "This ffmpeg has no VP9 or Opus encoder (libvpx-vp9, libopus); install a full ffmpeg build to convert to WebM",
+            Format::Png => "This ffmpeg has no PNG encoder; install a full ffmpeg build to save a frame as PNG",
+            _ => "This ffmpeg has no MP3 encoder (libmp3lame); install a full ffmpeg build to convert to MP3",
         });
     }
     let x264 = has_encoder(&ffmpeg, "libx264");
@@ -662,8 +706,9 @@ pub fn run(
                 None => audio_only(path),
             };
             anyhow::ensure!(
-                format != Format::Gif || !no_picture,
-                "{name} has no picture to make a GIF from"
+                !(matches!(format, Format::Gif | Format::Png) && no_picture),
+                "{name} has no picture to make a {} from",
+                format.extension().to_uppercase()
             );
             anyhow::ensure!(
                 !(edit.mute && matches!(format, Format::Mp4 | Format::Webm) && no_picture),
@@ -701,7 +746,12 @@ pub fn run(
                 },
             )?;
             // Without ffprobe the duration is unknown, and ffmpeg exits 0 with an empty file.
-            if trimmed_nothing(trim, reached) {
+            // One frame may report out_time 0 even when written, so a PNG is judged by its file.
+            let empty = match format {
+                Format::Png => std::fs::metadata(out.as_path()).is_ok_and(|m| m.len() == 0),
+                _ => trimmed_nothing(trim, reached),
+            };
+            if empty {
                 return Err(late());
             }
             Ok(())
@@ -853,10 +903,11 @@ mod tests {
                 found("no es un tiempo"),
                 found("Convert video or audio"),
                 found("Quitar el sonido"),
+                found("Imagen PNG (un fotograma)"),
             )
         };
-        assert_eq!(shows("es"), (true, true, true, false, true));
-        assert_eq!(shows("en"), (false, false, false, true, false));
+        assert_eq!(shows("es"), (true, true, true, false, true, true));
+        assert_eq!(shows("en"), (false, false, false, true, false, false));
         // The dialog's own order check too; run()'s ensure stays English.
         crate::i18n::set("es");
         assert!(Trim::parse("10", "5").unwrap_err().contains("posterior"));
@@ -1275,6 +1326,143 @@ mod tests {
         ));
         assert_eq!(a[5..9], ["-ss", "30.000", "-i", "in.mkv"]);
         assert!(!a.contains(&"-t".into()));
+    }
+
+    #[test]
+    fn png_frame_arguments_take_one_frame_at_the_start() {
+        let (i, o) = (Path::new("in.mkv"), Path::new("out.png"));
+        let trim = Trim {
+            start_ms: Some(2_000),
+            end_ms: Some(5_500),
+        };
+        let turned = Edit {
+            turn: Turn::Right,
+            ..Edit::default()
+        };
+        let a = strings(args(true, Format::Png, None, trim, turned, i, o));
+        let at = |s: &str| a.iter().position(|x| x == s).unwrap();
+        assert_eq!(a[at("-ss") + 1], "2.000");
+        assert!(at("-ss") < at("-i"));
+        assert!(!a.contains(&"-t".into()), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["-frames:v", "1"]));
+        assert!(a.windows(2).any(|w| w == ["-c:v", "png"]));
+        assert!(a.contains(&"-an".into()));
+        assert_eq!(a[at("-vf") + 1], "transpose=1");
+        assert_eq!(a.last().unwrap(), "out.png");
+        let plain = strings(args(true, Format::Png, None, trim, Edit::default(), i, o));
+        assert!(!plain.contains(&"-vf".into()), "{plain:?}");
+        let small = strings(args(true, Format::Png, Some(480), trim, turned, i, o));
+        let vf = &small[small.iter().position(|s| s == "-vf").unwrap() + 1];
+        assert_eq!(vf, "transpose=1,scale=-1:'min(480,ih)'");
+        assert_eq!(Format::Png.extension(), "png");
+        assert_eq!(needs(Format::Png), ["png"]);
+    }
+
+    #[test]
+    fn png_frame_skips_audio_only_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let song = dir.path().join("song.mp3");
+        std::fs::write(&song, b"not really audio").unwrap();
+        let err = run(
+            &[song, clip],
+            Format::Png,
+            None,
+            Trim::default(),
+            Edit::default(),
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("song.mp3 has no picture to make a PNG from"),
+            "{err}"
+        );
+        assert!(err.contains("1 of 2"), "{err}");
+        assert!(!dir.path().join("song.png").exists());
+        assert!(dir.path().join("clip.png").exists());
+    }
+
+    #[test]
+    fn saves_a_frame_of_a_clip_as_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = sized_clip(dir.path(), "160x120") else {
+            return;
+        };
+        let at_start = Trim {
+            start_ms: Some(500),
+            // Ignored: a PNG is one frame, even an end before the start is fine.
+            end_ms: Some(100),
+        };
+        let reports = std::cell::RefCell::new(Vec::new());
+        run(
+            std::slice::from_ref(&clip),
+            Format::Png,
+            None,
+            at_start,
+            Edit::default(),
+            &|p| reports.borrow_mut().push(p),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let png = image::open(dir.path().join("clip.png")).unwrap();
+        assert_eq!((png.width(), png.height()), (160, 120));
+        assert!(reports
+            .borrow()
+            .iter()
+            .all(|p| !p.current.contains("NaN") && !p.current.contains("inf")));
+        let turned = Edit {
+            turn: Turn::Right,
+            ..Edit::default()
+        };
+        run(
+            std::slice::from_ref(&clip),
+            Format::Png,
+            None,
+            Trim::default(),
+            turned,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let png = image::open(dir.path().join("clip - converted 1.png")).unwrap();
+        assert_eq!((png.width(), png.height()), (120, 160));
+    }
+
+    #[test]
+    fn a_frame_past_the_end_fails_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let late = Trim {
+            start_ms: Some(5_000),
+            end_ms: None,
+        };
+        let error = run(
+            std::slice::from_ref(&clip),
+            Format::Png,
+            None,
+            late,
+            Edit::default(),
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("starts after the end of the file"),
+            "{error:#}"
+        );
+        assert!(!dir.path().join("clip.png").exists());
+        // Without ffprobe's duration: ffmpeg exits 0 and the empty file decides.
+        let ffmpeg = keel_core::find_tool("ffmpeg").unwrap();
+        let out = reserve_output(&clip, Format::Png).unwrap();
+        let a = args(false, Format::Png, None, late, Edit::default(), &clip, &out);
+        convert(&ffmpeg, &a, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
     }
 
     #[test]
