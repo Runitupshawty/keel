@@ -750,3 +750,26 @@ fn window_export_runs_off_the_ui_thread() {
     assert!(!du.is_exporting());
     assert!(path.exists());
 }
+
+/// Settings → Disk usage edits the same struct: the open window's scan follows it.
+#[test]
+fn the_window_follows_size_options_set_elsewhere() {
+    let (_dir, model) = fixture();
+    let theme: crate::theme::Theme = toml::from_str(crate::theme::BUILTIN[0].1).unwrap();
+    let mut du = DiskUsage {
+        model: Some(model),
+        open: true,
+        ..Default::default()
+    };
+    let mut settings = DuSettings {
+        physical: true,
+        relative: true,
+        ..DuSettings::default()
+    };
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        super::ui::window(ctx, &mut du, &mut settings, &[], &theme, &mut Vec::new())
+    });
+    let m = du.model.as_ref().unwrap();
+    assert!(m.physical && m.relative);
+}

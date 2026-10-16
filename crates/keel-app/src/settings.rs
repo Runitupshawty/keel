@@ -723,6 +723,8 @@ pub enum Page {
     Search,
     /// Phase 15: the folders and volumes Keel's own index walks, and its Exclude rules.
     SearchIndex,
+    /// Task 86: the Disk Usage window's options.
+    DiskUsage,
     Cleanups,
 }
 
@@ -868,6 +870,7 @@ pub fn window(
                     (Page::Devices, "settings.devices"),
                     (Page::Keyboard, "settings.keyboard"),
                     (Page::SearchIndex, "settings.search_index"),
+                    (Page::DiskUsage, "settings.disk_usage"),
                     (Page::Search, "settings.search"),
                     (Page::Cleanups, "settings.cleanups"),
                 ] {
@@ -886,6 +889,7 @@ pub fn window(
                     Page::Appearance => appearance_page(ui, s),
                     Page::Search => crate::bookmarks::settings_page(ui, s, find),
                     Page::SearchIndex => crate::search_settings::settings_page(ui, s, search),
+                    Page::DiskUsage => crate::disk_usage::settings_page(ui, &mut s.disk_usage),
                     Page::Cleanups => crate::cleanups::settings_page(ui, &mut s.cleanups),
                     _ => clouds.settings_page(ui, s, tx),
                 }

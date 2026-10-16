@@ -21,12 +21,14 @@ pub mod chart;
 pub mod model;
 mod os;
 pub mod picker;
+mod settings_page;
 pub mod steps;
 #[cfg(test)]
 mod tests;
 pub mod ui;
 
 pub use model::{Column, FileType, Model};
+pub use settings_page::settings_page;
 
 use crate::i18n::tr;
 use keel_vfs::du::{self, NodeId, Root, ScanHandle, ScanOptions, Tree};

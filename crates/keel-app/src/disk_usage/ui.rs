@@ -80,6 +80,11 @@ pub fn window(
     out: &mut Vec<Action>,
 ) {
     du.poll(ctx, settings);
+    // Settings → Disk usage edits the same struct: the shown scan follows it.
+    if let Some(m) = &mut du.model {
+        m.set_physical(settings.physical);
+        m.set_relative(settings.relative);
+    }
     du.palette.clone_from(&settings.chart_options.palette);
     if let Some(f) = &mut du.fallback {
         if let Some(done) = f.ui(ctx) {
