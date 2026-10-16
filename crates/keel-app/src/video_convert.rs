@@ -20,6 +20,7 @@ pub enum Format {
     M4a,
     Mp3,
     Flac,
+    Gif,
 }
 
 impl Format {
@@ -29,6 +30,7 @@ impl Format {
             Self::M4a => "m4a",
             Self::Mp3 => "mp3",
             Self::Flac => "flac",
+            Self::Gif => "gif",
         }
     }
 
@@ -38,6 +40,7 @@ impl Format {
             Self::M4a => "M4A audio (AAC)",
             Self::Mp3 => "MP3 audio",
             Self::Flac => "FLAC audio (lossless)",
+            Self::Gif => "Animated GIF (no sound)",
         }
     }
 }
@@ -46,6 +49,17 @@ const EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "3gp",
     "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff",
 ];
+
+/// Audio-only extensions: nothing to make a GIF from.
+const AUDIO_ONLY: &[&str] = &[
+    "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff",
+];
+
+fn audio_only(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| AUDIO_ONLY.contains(&e.to_ascii_lowercase().as_str()))
+}
 
 pub fn supported(path: &VPath) -> bool {
     path.to_local_path().is_some_and(|p| {
@@ -133,7 +147,7 @@ fn secs(ms: u64) -> String {
 }
 
 /// The ffmpeg command line; `-y` writes over `output`, which `reserve_output` created empty.
-/// `max_height` caps an MP4's height (keeping its shape); audio formats ignore it.
+/// `max_height` caps an MP4's or GIF's height (keeping its shape); audio formats ignore it.
 /// The trim's start seeks the input (`-ss` before `-i`), its end limits the output's length.
 pub fn args(
     ffmpeg_has_x264: bool,
@@ -154,12 +168,19 @@ pub fn args(
         let length = end.saturating_sub(trim.start_ms.unwrap_or(0));
         a.extend(["-t".into(), secs(length).into()]);
     }
-    if format == Format::Mp4 {
+    if matches!(format, Format::Mp4 | Format::Gif) {
         // Even sizes for yuv420p; -2 keeps the aspect with an even width, min() never upscales.
+        let scale = match max_height {
+            None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
+            Some(h) => format!("scale=-2:'min({h},trunc(ih/2)*2)'"),
+        };
         a.push("-vf".into());
-        a.push(match max_height {
-            None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
-            Some(h) => format!("scale=-2:'min({h},trunc(ih/2)*2)'").into(),
+        a.push(if format == Format::Gif {
+            // One palette made from the whole clip keeps GIF colours close to the original.
+            format!("fps=10,{scale}:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse")
+                .into()
+        } else {
+            scale.into()
         });
     }
     let rest: &[&str] = match format {
@@ -202,6 +223,7 @@ pub fn args(
         Format::M4a => &["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"],
         Format::Mp3 => &["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2"],
         Format::Flac => &["-vn", "-map", "0:a:0", "-c:a", "flac"],
+        Format::Gif => &["-an", "-map", "0:v:0", "-loop", "0"],
     };
     a.extend(rest.iter().map(OsString::from));
     a.extend(["-progress", "pipe:1", "-nostats"].map(OsString::from));
@@ -279,6 +301,8 @@ pub struct ConvertDialog {
     /// From the encoder cache when the dialog opens; true when ffmpeg is missing or not yet
     /// probed (run() reports a missing encoder).
     mp3: bool,
+    /// GIF was picked once; only that first pick moves Original size to 480p.
+    gif_picked: bool,
 }
 
 impl ConvertDialog {
@@ -290,6 +314,7 @@ impl ConvertDialog {
             start: String::new(),
             end: String::new(),
             mp3: mp3_known_or_unknown(),
+            gif_picked: false,
         }
     }
 }
@@ -312,16 +337,26 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         "Convert {} beside the originals",
         crate::jobs::items(d.src.len())
     ));
-    for f in [Format::Mp4, Format::M4a, Format::Mp3, Format::Flac] {
+    for f in [
+        Format::Mp4,
+        Format::Gif,
+        Format::M4a,
+        Format::Mp3,
+        Format::Flac,
+    ] {
         let ok = f != Format::Mp3 || d.mp3;
         let radio = ui
             .add_enabled(ok, egui::RadioButton::new(d.format == f, f.label()))
             .on_disabled_hover_text("This ffmpeg has no MP3 encoder");
         if radio.clicked() {
             d.format = f;
+            // Full-size GIFs are huge.
+            if f == Format::Gif && !std::mem::replace(&mut d.gif_picked, true) {
+                d.max_height = d.max_height.or(Some(480));
+            }
         }
     }
-    if d.format == Format::Mp4 {
+    if matches!(d.format, Format::Mp4 | Format::Gif) {
         let size = |h: Option<u32>| h.map_or("Original size".into(), |h| format!("{h}p"));
         egui::ComboBox::from_label("Size")
             .selected_text(size(d.max_height))
@@ -412,6 +447,10 @@ pub fn run(
                 std::fs::metadata(path).is_ok_and(|m| m.is_file()),
                 "Unsupported local video or audio file: {}",
                 path.display()
+            );
+            anyhow::ensure!(
+                format != Format::Gif || !audio_only(path),
+                "{name} has no picture to make a GIF from"
             );
             let out =
                 output.insert(reserve_output(path, format).with_context(|| {
@@ -750,6 +789,71 @@ mod tests {
     }
 
     #[test]
+    fn gif_arguments_make_a_palette_and_drop_sound() {
+        let (i, o) = (Path::new("in.mkv"), Path::new("out.gif"));
+        let a = strings(args(true, Format::Gif, Some(480), Trim::default(), i, o));
+        assert!(a.contains(&"-an".into()));
+        assert!(a.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(a.windows(2).any(|w| w == ["-loop", "0"]));
+        assert!(a.windows(2).any(|w| w == ["-progress", "pipe:1"]));
+        assert!(!a.contains(&"-c:a".into()) && !a.contains(&"-c:v".into()));
+        let vf = &a[a.iter().position(|s| s == "-vf").unwrap() + 1];
+        for part in ["fps=10", "min(480,", "palettegen", "paletteuse"] {
+            assert!(vf.contains(part), "{vf} lacks {part}");
+        }
+        assert_eq!(a.last().unwrap(), "out.gif");
+        let original = strings(args(true, Format::Gif, None, Trim::default(), i, o));
+        let vf = &original[original.iter().position(|s| s == "-vf").unwrap() + 1];
+        assert!(vf.contains("scale=trunc(iw/2)*2:trunc(ih/2)*2") && !vf.contains("min("));
+        assert_eq!(Format::Gif.extension(), "gif");
+    }
+
+    #[test]
+    fn gif_keeps_the_trim() {
+        let (i, o) = (Path::new("in.mkv"), Path::new("out.gif"));
+        let trim = Trim {
+            start_ms: Some(2_000),
+            end_ms: Some(5_500),
+        };
+        let a = strings(args(true, Format::Gif, Some(480), trim, i, o));
+        let at = |s: &str| a.iter().position(|x| x == s).unwrap();
+        assert_eq!(a[at("-ss") + 1], "2.000");
+        assert_eq!(a[at("-t") + 1], "3.500");
+        assert!(at("-ss") < at("-i") && at("-i") < at("-t"));
+    }
+
+    #[test]
+    fn gif_skips_audio_only_files() {
+        assert!(audio_only(Path::new("song.MP3")));
+        assert!(audio_only(Path::new("take.wav")));
+        assert!(!audio_only(Path::new("clip.mp4")));
+        assert!(!audio_only(Path::new("movie.mkv")));
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let song = dir.path().join("song.mp3");
+        std::fs::write(&song, b"not really audio").unwrap();
+        let err = run(
+            &[song, clip],
+            Format::Gif,
+            Some(480),
+            Trim::default(),
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("song.mp3 has no picture to make a GIF from"),
+            "{err}"
+        );
+        assert!(err.contains("1 of 2"), "{err}");
+        assert!(!dir.path().join("song.gif").exists());
+        assert!(dir.path().join("clip.gif").exists());
+    }
+
+    #[test]
     fn parse_time_reads_seconds_minutes_and_hours() {
         assert_eq!(parse_time("90"), Ok(Some(90_000)));
         assert_eq!(parse_time(" 1:30 "), Ok(Some(90_000)));
@@ -1071,6 +1175,25 @@ mod tests {
             let out = dir.path().join(format!("clip.{}", format.extension()));
             assert!(std::fs::metadata(out).unwrap().len() > 0);
         }
+    }
+
+    #[test]
+    fn converts_a_clip_to_gif_when_ffmpeg_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        run(
+            std::slice::from_ref(&clip),
+            Format::Gif,
+            Some(480),
+            Trim::default(),
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let gif = std::fs::read(dir.path().join("clip.gif")).unwrap();
+        assert!(gif.starts_with(b"GIF8"));
     }
 
     #[test]
