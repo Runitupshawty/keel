@@ -21,6 +21,8 @@ pub enum Format {
     M4a,
     Mp3,
     Flac,
+    Wav,
+    Webm,
     Gif,
 }
 
@@ -31,6 +33,8 @@ impl Format {
             Self::M4a => "m4a",
             Self::Mp3 => "mp3",
             Self::Flac => "flac",
+            Self::Wav => "wav",
+            Self::Webm => "webm",
             Self::Gif => "gif",
         }
     }
@@ -42,6 +46,8 @@ impl Format {
             Self::M4a => "video_convert.m4a",
             Self::Mp3 => "video_convert.mp3",
             Self::Flac => "video_convert.flac",
+            Self::Wav => "video_convert.wav",
+            Self::Webm => "video_convert.webm",
             Self::Gif => "video_convert.gif",
         })
     }
@@ -150,7 +156,7 @@ fn secs(ms: u64) -> String {
 }
 
 /// The ffmpeg command line; `-y` writes over `output`, which `reserve_output` created empty.
-/// `max_height` caps an MP4's or GIF's height (keeping its shape); audio formats ignore it.
+/// `max_height` caps an MP4's, WebM's or GIF's height (keeping its shape); audio formats ignore it.
 /// The trim's start seeks the input (`-ss` before `-i`), its end limits the output's length.
 pub fn args(
     ffmpeg_has_x264: bool,
@@ -171,7 +177,7 @@ pub fn args(
         let length = end.saturating_sub(trim.start_ms.unwrap_or(0));
         a.extend(["-t".into(), secs(length).into()]);
     }
-    if matches!(format, Format::Mp4 | Format::Gif) {
+    if matches!(format, Format::Mp4 | Format::Webm | Format::Gif) {
         // Even sizes for yuv420p; -2 keeps the aspect with an even width, min() never upscales.
         let scale = match max_height {
             None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
@@ -226,6 +232,26 @@ pub fn args(
         Format::M4a => &["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k"],
         Format::Mp3 => &["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2"],
         Format::Flac => &["-vn", "-map", "0:a:0", "-c:a", "flac"],
+        Format::Wav => &["-vn", "-map", "0:a:0", "-c:a", "pcm_s16le"],
+        // An audio-only input maps no video and becomes Opus audio in WebM.
+        Format::Webm => &[
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "0",
+            "-crf",
+            "32",
+            "-row-mt",
+            "1",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "128k",
+        ],
         Format::Gif => &["-an", "-map", "0:v:0", "-loop", "0"],
     };
     a.extend(rest.iter().map(OsString::from));
@@ -279,9 +305,24 @@ fn has_encoder(ffmpeg: &Path, name: &str) -> bool {
     found
 }
 
-/// Whether `format` can be made with this ffmpeg (MP3 needs libmp3lame, often left out).
+/// Whether `format` can be made with this ffmpeg.
 fn can_make(ffmpeg: &Path, format: Format) -> bool {
-    format != Format::Mp3 || has_encoder(ffmpeg, "libmp3lame")
+    makes(format, |name| has_encoder(ffmpeg, name))
+}
+
+/// The encoders `format` needs beyond those built into every ffmpeg; builds often leave
+/// these out.
+fn needs(format: Format) -> &'static [&'static str] {
+    match format {
+        Format::Mp3 => &["libmp3lame"],
+        Format::Webm => &["libvpx-vp9", "libopus"],
+        _ => &[],
+    }
+}
+
+/// Whether `format` can be made by an ffmpeg that has the encoders `has` says it has.
+fn makes(format: Format, has: impl Fn(&str) -> bool) -> bool {
+    needs(format).iter().all(|name| has(name))
 }
 
 /// Seconds of media, when ffprobe is installed and can read it within keel-core's tool
@@ -304,6 +345,8 @@ pub struct ConvertDialog {
     /// From the encoder cache when the dialog opens; true when ffmpeg is missing or not yet
     /// probed (run() reports a missing encoder).
     mp3: bool,
+    /// The same for WebM's libvpx-vp9 and libopus.
+    webm: bool,
     /// GIF was picked once; only that first pick moves Original size to 480p.
     gif_picked: bool,
 }
@@ -316,22 +359,28 @@ impl ConvertDialog {
             max_height: None,
             start: String::new(),
             end: String::new(),
-            mp3: mp3_known_or_unknown(),
+            mp3: known_or_unknown(Format::Mp3),
+            webm: known_or_unknown(Format::Webm),
             gif_picked: false,
         }
     }
 }
 
-/// False only when the cache says this ffmpeg has no libmp3lame; never probes on the UI
-/// thread, but warms the cache in the background so the next dialog knows.
-fn mp3_known_or_unknown() -> bool {
+/// False only when the cache says this ffmpeg lacks an encoder `format` needs; never probes
+/// on the UI thread, but warms the cache in the background so the next dialog knows.
+fn known_or_unknown(format: Format) -> bool {
     let Some(ffmpeg) = keel_core::find_tool("ffmpeg") else {
         return true;
     };
-    known_encoder(&ffmpeg, "libmp3lame").unwrap_or_else(|| {
-        std::thread::spawn(move || has_encoder(&ffmpeg, "libmp3lame"));
-        true
-    })
+    let Some(&first) = needs(format).first() else {
+        return true;
+    };
+    // One `-encoders` listing answers every name, so the cache is all or nothing.
+    if known_encoder(&ffmpeg, first).is_none() {
+        std::thread::spawn(move || has_encoder(&ffmpeg, first));
+        return true;
+    }
+    makes(format, |name| known_encoder(&ffmpeg, name).unwrap_or(true))
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option<Action> {
@@ -345,11 +394,21 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         Format::M4a,
         Format::Mp3,
         Format::Flac,
+        Format::Wav,
+        Format::Webm,
     ] {
-        let ok = f != Format::Mp3 || d.mp3;
-        let radio = ui
-            .add_enabled(ok, egui::RadioButton::new(d.format == f, f.label()))
-            .on_disabled_hover_text(tr("video_convert.no_mp3"));
+        let ok = match f {
+            Format::Mp3 => d.mp3,
+            Format::Webm => d.webm,
+            _ => true,
+        };
+        let radio = ui.add_enabled(ok, egui::RadioButton::new(d.format == f, f.label()));
+        // shortcut: WebM has no translated "missing encoder" hint yet; add a no_webm key.
+        let radio = if f == Format::Mp3 {
+            radio.on_disabled_hover_text(tr("video_convert.no_mp3"))
+        } else {
+            radio
+        };
         if radio.clicked() {
             d.format = f;
             // Full-size GIFs are huge.
@@ -358,7 +417,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             }
         }
     }
-    if matches!(d.format, Format::Mp4 | Format::Gif) {
+    if matches!(d.format, Format::Mp4 | Format::Webm | Format::Gif) {
         let size = |h: Option<u32>| {
             h.map_or(tr("video_convert.original_size").into(), |h| {
                 format!("{h}p")
@@ -432,10 +491,13 @@ pub fn run(
     anyhow::ensure!(trim.valid(), "The end must be after the start");
     let ffmpeg = keel_core::find_tool("ffmpeg")
         .ok_or_else(|| anyhow::anyhow!("ffmpeg was not found; install it to convert media"))?;
-    anyhow::ensure!(
-        can_make(&ffmpeg, format),
-        "This ffmpeg has no MP3 encoder (libmp3lame); install a full ffmpeg build to convert to MP3"
-    );
+    if !can_make(&ffmpeg, format) {
+        anyhow::bail!(if format == Format::Webm {
+            "This ffmpeg has no VP9 or Opus encoder (libvpx-vp9, libopus); install a full ffmpeg build to convert to WebM"
+        } else {
+            "This ffmpeg has no MP3 encoder (libmp3lame); install a full ffmpeg build to convert to MP3"
+        });
+    }
     let x264 = has_encoder(&ffmpeg, "libx264");
     let mut progress = Progress {
         total_items: src.len(),
@@ -1185,6 +1247,122 @@ mod tests {
         }
         for name in ["clip - converted 1.mp4", "clip.m4a"] {
             assert!(std::fs::metadata(dir.path().join(name)).unwrap().len() > 0);
+        }
+    }
+
+    #[test]
+    fn wav_arguments_drop_video_and_write_pcm() {
+        let (i, o) = (Path::new("in.mkv"), Path::new("out.wav"));
+        let a = strings(args(true, Format::Wav, Some(720), Trim::default(), i, o));
+        assert!(a.windows(2).any(|w| w == ["-c:a", "pcm_s16le"]));
+        assert!(a.windows(2).any(|w| w == ["-map", "0:a:0"]));
+        assert!(a.contains(&"-vn".into()) && !a.contains(&"-c:v".into()));
+        assert!(!a.contains(&"-vf".into()));
+        assert_eq!(a.last().unwrap(), "out.wav");
+    }
+
+    #[test]
+    fn webm_arguments_pick_vp9_and_opus_and_keep_even_sizes() {
+        let (i, o) = (Path::new("in.mkv"), Path::new("out.webm"));
+        let vf = |a: &[String]| a[a.iter().position(|s| s == "-vf").unwrap() + 1].clone();
+        let a = strings(args(false, Format::Webm, Some(720), Trim::default(), i, o));
+        assert_eq!(vf(&a), "scale=-2:'min(720,trunc(ih/2)*2)'");
+        for pair in [
+            ["-map", "0:v:0?"],
+            ["-map", "0:a:0?"],
+            ["-c:v", "libvpx-vp9"],
+            ["-b:v", "0"],
+            ["-crf", "32"],
+            ["-row-mt", "1"],
+            ["-c:a", "libopus"],
+            ["-b:a", "128k"],
+        ] {
+            assert!(a.windows(2).any(|w| w == pair), "{a:?} lacks {pair:?}");
+        }
+        assert!(!a.contains(&"-vn".into()) && !a.contains(&"libx264".into()));
+        assert_eq!(a.last().unwrap(), "out.webm");
+        let original = strings(args(true, Format::Webm, None, Trim::default(), i, o));
+        assert_eq!(vf(&original), "scale=trunc(iw/2)*2:trunc(ih/2)*2");
+    }
+
+    #[test]
+    fn webm_needs_both_encoders() {
+        let only = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
+        assert!(makes(Format::Webm, only(&["libvpx-vp9", "libopus"])));
+        assert!(!makes(Format::Webm, only(&["libvpx-vp9"])));
+        assert!(!makes(Format::Webm, only(&["libopus", "libmp3lame"])));
+        assert!(!makes(Format::Mp3, only(&["libvpx-vp9", "libopus"])));
+        assert!(makes(Format::Mp3, only(&["libmp3lame"])));
+        for always in [
+            Format::Wav,
+            Format::Flac,
+            Format::M4a,
+            Format::Mp4,
+            Format::Gif,
+        ] {
+            assert!(makes(always, only(&[])), "{always:?}");
+        }
+    }
+
+    #[test]
+    fn wav_and_webm_names_and_labels() {
+        assert_eq!(Format::Wav.extension(), "wav");
+        assert_eq!(Format::Webm.extension(), "webm");
+        crate::i18n::set("en");
+        assert_eq!(Format::Wav.label(), "WAV (uncompressed audio)");
+        assert_eq!(Format::Webm.label(), "WebM (VP9 video)");
+        crate::i18n::set("es");
+        assert_eq!(Format::Wav.label(), "WAV (audio sin comprimir)");
+        assert_eq!(Format::Webm.label(), "WebM (vídeo VP9)");
+        crate::i18n::set("en");
+    }
+
+    #[test]
+    fn converts_a_clip_and_its_sound_to_wav_and_webm() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let ffmpeg = keel_core::find_tool("ffmpeg").unwrap();
+        let song = dir.path().join("song.m4a");
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(&clip)
+            .args(["-vn", "-c:a", "copy"])
+            .arg(&song)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut formats = vec![Format::Wav];
+        if can_make(&ffmpeg, Format::Webm) {
+            formats.push(Format::Webm);
+        } else {
+            eprintln!("skipped WebM: this ffmpeg has no libvpx-vp9 or libopus");
+        }
+        for format in formats {
+            run(
+                &[clip.clone(), song.clone()],
+                format,
+                Some(480),
+                Trim::default(),
+                &|_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            for stem in ["clip", "song"] {
+                let out = dir.path().join(format!("{stem}.{}", format.extension()));
+                let head = std::fs::read(&out).unwrap();
+                let magic: &[u8] = if format == Format::Wav {
+                    b"RIFF"
+                } else {
+                    &[0x1A, 0x45, 0xDF, 0xA3]
+                };
+                assert!(
+                    head.starts_with(magic),
+                    "{} is not {format:?}",
+                    out.display()
+                );
+            }
         }
     }
 
