@@ -27,6 +27,8 @@ pub(crate) const IMAGES_ARG: &str = "--pdf-images-child";
 pub(crate) const ROTATE_ARG: &str = "--pdf-rotate-child";
 /// The remove-pages child's argument: `--pdf-remove-pages-child <input> <out> <pages>`.
 pub(crate) const REMOVE_ARG: &str = "--pdf-remove-pages-child";
+/// The extract-pages child's argument: `--pdf-extract-child <input> <out> <pages>`.
+pub(crate) const EXTRACT_ARG: &str = "--pdf-extract-child";
 /// How long past the text cap a child may run before it is killed. Must stay below keel_core's
 /// `ABANDON_AFTER` (5 s), so the child is killed and the reader returns before the job gives up.
 const CHILD_GRACE: Duration = Duration::from_secs(3);
@@ -162,8 +164,9 @@ pub fn isolate_pdf_text(program: PathBuf) {
 /// [ranges]` it splits for `split_pdf_cancellable`, as `--pdf-images-child <input> <out_dir>
 /// <dpi> [ranges]` it renders pages for `pdf_to_images_cancellable`, as `--pdf-rotate-child <input> <out>
 /// <degrees> [pages]` it rotates for `rotate_pdf_cancellable`, as `--pdf-remove-pages-child
-/// <input> <out> <pages>` it removes pages for `remove_pages_cancellable`; otherwise returns
-/// at once.
+/// <input> <out> <pages>` it removes pages for `remove_pages_cancellable`, as
+/// `--pdf-extract-child <input> <out> <pages>` it extracts pages for
+/// `extract_pages_cancellable`; otherwise returns at once.
 pub fn pdf_text_child() {
     use std::io::Write;
     let mut args = std::env::args_os().skip(1);
@@ -187,10 +190,13 @@ pub fn pdf_text_child() {
         split_child(Some(dpi), args);
     }
     if first.as_deref() == Some(ROTATE_ARG.as_ref()) {
-        pages_child(true, args.collect());
+        pages_child(PagesOp::Rotate, args.collect());
     }
     if first.as_deref() == Some(REMOVE_ARG.as_ref()) {
-        pages_child(false, args.collect());
+        pages_child(PagesOp::Remove, args.collect());
+    }
+    if first.as_deref() == Some(EXTRACT_ARG.as_ref()) {
+        pages_child(PagesOp::Extract, args.collect());
     }
     if first.as_deref() != Some(CHILD_ARG.as_ref()) {
         return;
@@ -345,15 +351,25 @@ fn split_child(dpi: Option<u32>, args: Vec<std::ffi::OsString>) -> ! {
     std::process::exit(if written.is_ok() { code } else { 1 });
 }
 
-/// The rotate child (`rotate`: `<input> <out> <degrees> [pages]`) or the remove-pages child
-/// (`<input> <out> <pages>`). Exit codes: 0 done (the count `rotate_pdf` or `remove_pages`
-/// returns, on stdout), 2 failed (the reason), 6 the parent is gone, 64 bad arguments.
-fn pages_child(rotate: bool, args: Vec<std::ffi::OsString>) -> ! {
+/// What `pages_child` does with the pages it is given.
+#[derive(Clone, Copy, PartialEq)]
+enum PagesOp {
+    Rotate,
+    Remove,
+    Extract,
+}
+
+/// The rotate child (`Rotate`: `<input> <out> <degrees> [pages]`) or the remove- or
+/// extract-pages child (`<input> <out> <pages>`). Exit codes: 0 done (the count `rotate_pdf`,
+/// `remove_pages` or `extract_pages` returns, on stdout), 2 failed (the reason), 6 the parent
+/// is gone, 64 bad arguments.
+fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
     use std::io::Write;
     let [input, out, rest @ ..] = &args[..] else {
         std::process::exit(64);
     };
     let rest: Vec<Option<&str>> = rest.iter().map(|a| a.to_str()).collect();
+    let rotate = op == PagesOp::Rotate;
     let job = match (rotate, &rest[..]) {
         (true, [Some(degrees)]) => degrees.parse().ok().map(|d| (d, None)),
         (true, [Some(degrees), Some(pages)]) => degrees.parse().ok().map(|d| (d, Some(*pages))),
@@ -372,10 +388,10 @@ fn pages_child(rotate: bool, args: Vec<std::ffi::OsString>) -> ! {
         init(dir);
     }
     let (input, out) = (Path::new(input), Path::new(out));
-    let done = if rotate {
-        crate::pdf_edit::rotate_pdf(input, pages, degrees, out)
-    } else {
-        crate::pdf_edit::remove_pages(input, pages.unwrap_or_default(), out)
+    let done = match op {
+        PagesOp::Rotate => crate::pdf_edit::rotate_pdf(input, pages, degrees, out),
+        PagesOp::Remove => crate::pdf_edit::remove_pages(input, pages.unwrap_or_default(), out),
+        PagesOp::Extract => crate::pdf_edit::extract_pages(input, pages.unwrap_or_default(), out),
     };
     let (code, text) = match done {
         Ok(count) => (0, count.to_string()),

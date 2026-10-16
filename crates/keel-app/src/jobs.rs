@@ -711,6 +711,7 @@ impl Jobs {
         let title = match op {
             PageOp::Rotate(_) => format!("Rotating pages of {name}"),
             PageOp::Remove => format!("Removing pages from {name}"),
+            PageOp::Extract => format!("Extracting pages from {name}"),
         };
         let id = self.spawn(title, tx, move |report, cancel| {
             let (out, count) = crate::pdf_pages::run(&src, op, pages.as_deref(), report, cancel)?;
@@ -718,6 +719,7 @@ impl Jobs {
             let note = match op {
                 PageOp::Rotate(_) => format!("Rotated {count} pages into {name}"),
                 PageOp::Remove => format!("Removed pages; {name} has {count} pages"),
+                PageOp::Extract => format!("Extracted {count} pages into {name}"),
             };
             send(&ntx, &ctx, Msg::Note(note));
             if let Some(dir) = out.parent() {

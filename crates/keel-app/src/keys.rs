@@ -274,6 +274,7 @@ pub enum Action {
     },
     RotatePdfPages,
     RemovePdfPages,
+    ExtractPdfPages,
     PdfToImages,
     /// Sync folders…: the active pane's folder against the other pane's (`folder_sync_ui`).
     SyncFolders,

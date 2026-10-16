@@ -429,6 +429,13 @@ pub fn commands() -> Vec<Command> {
         )
         .ctx(),
         cmd(
+            "file.extract_pdf_pages",
+            "Extract PDF pages…",
+            ExtractPdfPages,
+            &[],
+        )
+        .ctx(),
+        cmd(
             "file.pdf_to_images",
             "Save PDF pages as images…",
             PdfToImages,

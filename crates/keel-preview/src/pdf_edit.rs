@@ -345,6 +345,33 @@ pub fn remove_pages_cancellable(
     }
 }
 
+/// `extract_pages` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
+pub fn extract_pages_cancellable(
+    input: &Path,
+    pages: &str,
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => {
+            let args = [
+                crate::pdf::EXTRACT_ARG.as_ref(),
+                input.as_os_str(),
+                out.as_os_str(),
+                pages.as_ref(),
+            ];
+            count_in_child(&program, &args, None, out, "the PDF page extractor", cancel)
+        }
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => extract_pages(input, pages, out),
+    }
+}
+
 /// `split_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
 /// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests). A
 /// cancelled child may leave written parts and a `.keel-partial-` file in `out_dir`.
@@ -1222,6 +1249,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(true);
         let result = super::split_pdf_cancellable(&sample(), None, dir.path(), &cancel);
+        assert_eq!(result, Err("operation cancelled".into()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn extract_pages_cancellable_cancelled_before_start_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pdf");
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let result = super::extract_pages_cancellable(&sample(), "1", &out, &cancel);
         assert_eq!(result, Err("operation cancelled".into()));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
