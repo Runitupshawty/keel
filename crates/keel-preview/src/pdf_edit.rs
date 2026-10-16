@@ -1133,15 +1133,27 @@ fn place<'a>(
     edge: Edge,
 ) -> Result<(), PdfiumError> {
     let size = text.bounds()?;
-    let (w, h) = (size.width().value, size.height().value);
+    let (mut w, mut h) = (size.width().value, size.height().value);
+    // The glyph box sits around the baseline origin (descenders below it): move it to start
+    // at the origin, which the placement below assumes.
+    text.translate(-size.left(), -size.bottom())?;
     let shown = page.boundaries().bounding()?.bounds;
     let (left, bottom) = (shown.left().value, shown.bottom().value);
     let (right, top) = (shown.right().value, shown.top().value);
     let rotation = page.rotation()?;
-    let tall = match rotation {
-        PdfPageRenderRotation::Degrees90 | PdfPageRenderRotation::Degrees270 => right - left,
-        _ => top - bottom,
+    let (wide, tall) = match rotation {
+        PdfPageRenderRotation::Degrees90 | PdfPageRenderRotation::Degrees270 => {
+            (top - bottom, right - left)
+        }
+        _ => (right - left, top - bottom),
     };
+    // Shrink text wider or taller than the shown page so it lands fully inside it.
+    let side = 18f32.min(wide / 4.0).max(0.0);
+    if w > wide - 2.0 * side || h > tall {
+        let k = ((wide - 2.0 * side) / w).min(tall / h);
+        text.scale(k, k)?;
+        (w, h) = (w * k, h * k);
+    }
     let m = 36f32.min((tall - h) / 2.0).max(0.0);
     // How far above the shown bottom edge the baseline sits, measured up the shown page.
     let up = match edge {

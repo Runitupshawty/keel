@@ -910,12 +910,25 @@ fn stamp_pages_puts_the_text_on_each_listed_page() {
 /// Stamps "TOP" at the top of page 1 of a [`blank_page`] with `boxes` and renders it at 72
 /// dpi, as a viewer shows it.
 fn stamped_render(dir: &Path, name: &str, boxes: &str) -> image::GrayImage {
+    stamp_render(dir, name, boxes, "TOP", "top", 24)
+}
+
+/// Stamps `text` at `at` in `size` points on page 1 of a [`blank_page`] with `boxes` and
+/// renders it at 72 dpi (a point a pixel), as a viewer shows it.
+fn stamp_render(
+    dir: &Path,
+    name: &str,
+    boxes: &str,
+    text: &str,
+    at: &str,
+    size: u32,
+) -> image::GrayImage {
     let (input, out) = (
         dir.join(format!("{name}.pdf")),
         dir.join(format!("{name} s.pdf")),
     );
     blank_page(&input, boxes);
-    assert_eq!(stamp_pages(&input, None, "TOP", "top", 24, &out), Ok(1));
+    assert_eq!(stamp_pages(&input, None, text, at, size, &out), Ok(1));
     let pngs = dir.join(name);
     std::fs::create_dir(&pngs).unwrap();
     let png = &keel_preview::pdf_to_images(&out, Some("1"), &pngs, 72).unwrap()[0];
@@ -960,6 +973,82 @@ fn stamp_pages_reads_upright_on_rotated_pages() {
         .count();
     let inked = upright.pixels().filter(|p| p[0] < 128).count();
     assert!(differ * 5 <= inked, "{differ} of {inked} pixels differ");
+}
+
+/// The dark pixels of `page`, as (x, y).
+fn ink(page: &image::GrayImage) -> Vec<(u32, u32)> {
+    page.enumerate_pixels()
+        .filter(|(_, _, p)| p[0] < 128)
+        .map(|(x, y, _)| (x, y))
+        .collect()
+}
+
+#[test]
+fn stamp_pages_keeps_descenders_on_the_page() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let letter = "/MediaBox [0 0 612 792]";
+    let low = stamp_render(dir.path(), "low", letter, "Copy", "bottom", 200);
+    let high = stamp_render(dir.path(), "high", letter, "Copy", "top", 200);
+    let (low, high) = (ink(&low), ink(&high));
+    assert!(!low.is_empty() && !high.is_empty(), "no stamp drawn");
+    // The p and y descenders stop above the bottom edge, as far up as the cap clears the top.
+    let below = 791 - low.iter().map(|p| p.1).max().unwrap();
+    let above = high.iter().map(|p| p.1).min().unwrap();
+    assert!(below >= 20, "descenders {below} px above the bottom edge");
+    assert!(above >= 20, "cap {above} px below the top edge");
+    assert!(
+        below.abs_diff(above) <= 8,
+        "bottom gap {below}, top gap {above}"
+    );
+}
+
+#[test]
+fn stamp_pages_shrinks_text_wider_than_the_page() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let page = stamp_render(
+        dir.path(),
+        "wide",
+        "/MediaBox [0 0 612 792]",
+        "CONFIDENTIAL CONFIDENTIAL",
+        "center",
+        200,
+    );
+    let ink = ink(&page);
+    assert!(ink.iter().any(|p| p.0 < 204), "no ink in the left third");
+    assert!(ink.iter().any(|p| p.0 >= 408), "no ink in the right third");
+    assert!(
+        ink.iter().all(|p| p.0 >= 8 && p.0 < 604),
+        "ink at the side edges"
+    );
+}
+
+#[test]
+fn stamp_pages_fits_text_taller_than_a_small_page() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let page = stamp_render(
+        dir.path(),
+        "small",
+        "/MediaBox [0 0 100 60]",
+        "Hi",
+        "top",
+        200,
+    );
+    let ink = ink(&page);
+    assert!(!ink.is_empty(), "no stamp drawn");
+    let width = page.width();
+    assert!(
+        ink.iter().all(|p| p.0 >= 4 && p.0 + 4 < width),
+        "ink at the side edges"
+    );
 }
 
 #[test]
