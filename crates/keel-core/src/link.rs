@@ -91,6 +91,23 @@ pub fn parse_for(url: &str, windows: bool) -> Result<Link, LinkError> {
             if query.is_empty() {
                 return Err(LinkError::Missing("q (the search)"));
             }
+            // The text may not scope itself: a typed `in:` is walked (and on Windows a
+            // `\\host\share` contacts that host). `in:` is the only typed term that
+            // keel_search::scope turns into a folder. Looped: an empty `in:` is split off
+            // without a folder, and a later one may follow it.
+            let mut text = query.clone();
+            loop {
+                let (folder, rest) = keel_search::take_within(&text);
+                if folder.is_some() {
+                    return Err(LinkError::BadPath(
+                        "a link's search names its folder with path=, not in:".into(),
+                    ));
+                }
+                if rest == text {
+                    break;
+                }
+                text = rest;
+            }
             let path = get("path").map(|p| local_path(p, windows)).transpose()?;
             Ok(Link::Search { query, path })
         }
@@ -349,6 +366,32 @@ mod tests {
         }
         // A backslash is an ordinary character in a Unix name.
         assert!(unix(r"keel:open?path=/a\b").is_ok());
+    }
+
+    #[test]
+    fn a_search_link_cannot_name_a_folder_with_in() {
+        for q in [
+            r"in:\\attacker\share x",
+            "x in:/net/host/x",
+            "IN:/tmp y",
+            r#"in:"/a b" z"#,
+            "in: in:/x",
+        ] {
+            let url = format!("keel:search?q={}&path=/tmp", encode(q));
+            assert!(
+                matches!(unix(&url), Err(LinkError::BadPath(_))),
+                "{q}: {:?}",
+                unix(&url)
+            );
+            assert!(win(&format!("keel:search?q={}", encode(q))).is_err(), "{q}");
+        }
+        assert_eq!(
+            unix("keel:search?q=report+ext%3Apdf&path=/tmp"),
+            Ok(Link::Search {
+                query: "report ext:pdf".into(),
+                path: Some(PathBuf::from("/tmp"))
+            })
+        );
     }
 
     #[test]
