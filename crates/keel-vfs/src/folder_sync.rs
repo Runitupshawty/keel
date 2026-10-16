@@ -513,6 +513,10 @@ impl Walk<'_> {
                     Err(e) => self.skip(r, e.to_string()),
                     Ok(t) if t.is_symlink() => self.skip(r, "link"),
                     Ok(t) if special(t) => self.skip(r, SPECIAL),
+                    // Excluded names may sit inside: walk it so they are kept.
+                    Ok(t) if t.is_dir() && !self.exclude.is_empty() => {
+                        self.dst_only(&dst.join(name), &r)?;
+                    }
                     Ok(t) => self.out.steps.push(Step::Delete {
                         rel: r,
                         folder: t.is_dir(),
@@ -521,6 +525,54 @@ impl Walk<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A folder only DST has, in mirror mode with excludes: one folder delete when nothing
+    /// inside is kept, otherwise deletes for what can go and the folder stays. Returns
+    /// whether anything was kept (an excluded name, a link, a special file, an error).
+    fn dst_only(&mut self, dir: &Path, rel: &Path) -> anyhow::Result<bool> {
+        let start = self.out.steps.len();
+        let d = match list(dir) {
+            Ok(d) => d,
+            Err(e) => {
+                self.skip(rel.to_owned(), e.to_string());
+                return Ok(true);
+            }
+        };
+        let mut kept = false;
+        for (name, dt) in d {
+            self.check()?;
+            if self.excluded(&name) {
+                kept = true;
+                continue;
+            }
+            let r = rel.join(&name);
+            match dt {
+                Err(e) => self.skip(r, e.to_string()),
+                Ok(t) if t.is_symlink() => self.skip(r, "link"),
+                Ok(t) if special(&t) => self.skip(r, SPECIAL),
+                Ok(t) if t.is_dir() => {
+                    kept |= self.dst_only(&dir.join(&name), &r)?;
+                    continue;
+                }
+                Ok(_) => {
+                    self.out.steps.push(Step::Delete {
+                        rel: r,
+                        folder: false,
+                    });
+                    continue;
+                }
+            }
+            kept = true;
+        }
+        if !kept {
+            self.out.steps.truncate(start);
+            self.out.steps.push(Step::Delete {
+                rel: rel.to_owned(),
+                folder: true,
+            });
+        }
+        Ok(kept)
     }
 
     /// A folder only in the source: everything in it is new.
@@ -1720,6 +1772,44 @@ mod tests {
             .map(|s| s.rel().to_owned())
             .collect();
         assert_eq!(deletes, [p("extra.log")]);
+    }
+
+    fn deletes(plan: &Preview) -> Vec<(PathBuf, bool)> {
+        plan.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Delete { rel, folder } => Some((rel.clone(), *folder)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mirror_keeps_excluded_names_inside_a_folder_only_dst_has() {
+        let (t, s, d) = pair();
+        put(&s, "a.txt", "a", 100);
+        put(&d, "old/keep.tmp", "k", 100);
+        put(&d, "old/drop.txt", "d", 100);
+        put(&d, "old/sub/x.txt", "x", 100);
+        let plan = run_excluding(&s, &d, Mode::Mirror, &["*.tmp"]).unwrap();
+        assert_eq!(
+            deletes(&plan),
+            [(p("old/drop.txt"), false), (p("old/sub"), true)]
+        );
+        let got = Default::default();
+        let a = mirror_run(&s, &d, &plan, &binned(&t.path().join("bin"), &got));
+        assert_eq!((a.deleted, a.failed.clone()), (2, vec![]), "{a:?}");
+        assert_eq!(names(&d.join("old")), ["keep.tmp"]);
+    }
+
+    #[test]
+    fn mirror_still_deletes_a_dst_only_folder_in_one_step_without_excluded_names() {
+        let (_t, s, d) = pair();
+        put(&d, "old/a.txt", "a", 100);
+        put(&d, "old/sub/b.txt", "b", 100);
+        let plan = run_excluding(&s, &d, Mode::Mirror, &["*.tmp"]).unwrap();
+        assert_eq!(plan.steps.len(), 1, "{plan:?}");
+        assert_eq!(deletes(&plan), [(p("old"), true)]);
     }
 
     #[cfg(any(windows, target_os = "macos"))]

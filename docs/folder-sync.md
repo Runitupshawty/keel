@@ -103,6 +103,8 @@ The size in the summary counts both directions. In JSON the extra step kinds are
 matches, on either side and at any depth: it gets no step at all, a matching folder is not
 walked, nothing is copied to or over it, and mirror mode never deletes it from DST even
 when SRC lacks it.
+A folder only DST has is kept, with its excluded entries, when anything inside it is
+excluded: mirror mode deletes only the rest of what is in it.
 
 - A pattern matches a name, not a path: `*` matches any run of characters, `?` one, and
   everything else itself. A pattern with `/` or `\` is a usage error (exit code 2).
