@@ -60,7 +60,9 @@ are shown with replacement characters.
 - Names match by exact bytes. When DST already has a SRC name in another spelling (a disk
   that ignores case or Unicode normalization, so `Read.txt` and `read.txt` are one file),
   it is skipped with the reason `the destination has this name in another spelling`:
-  nothing is copied, and mirror mode never deletes the DST entry.
+  nothing is copied, and mirror mode never deletes the DST entry. A DST hard link to that
+  entry under a name SRC lacks is skipped with the reason `a hard link to an entry listed
+  under another spelling`, so it is reported and never deleted.
 
 ## Excluding names
 
@@ -99,6 +101,9 @@ newer DST files are replaced too, and each `delete` step moves the DST entry to 
   must still be a real folder, not a link swapped in since the preview.
 - If a folder cannot be made, nothing inside it is written; each step under it is
   reported as a failure.
+- A folder to make whose name is taken by the time it runs (by anything, even a folder,
+  such as `A/` just made for SRC's `a/` on a disk that ignores case) fails with
+  `something appeared at this name since the preview`, so two SRC folders never merge.
 - Mirror deletes run in path order with the other steps. Just before each one, DST's
   entry must still be what the preview saw (a folder, or not a folder) and every folder
   on the way must still be a real folder; an entry that changed or is gone since the
