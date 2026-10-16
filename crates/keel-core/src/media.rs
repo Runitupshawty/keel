@@ -605,7 +605,7 @@ pub fn ffprobe_json(path: &Path) -> Result<serde_json::Value> {
             "-show_streams",
         ])
         .arg(path);
-    let (status, stdout, stderr) = run(command)?;
+    let (status, stdout, stderr) = run_tool(command)?;
     if !status.success() {
         return Err(corrupt(format!(
             "ffprobe: {}",
@@ -773,7 +773,7 @@ fn ffmpeg_still(path: &Path, max: u32) -> Result<DynamicImage> {
             "scale=w='min(iw,{max})':h='min(ih,{max})':force_original_aspect_ratio=decrease"
         ))
         .args(["-f", "image2pipe", "-vcodec", "png", "-"]);
-    let (status, stdout, stderr) = run(command)?;
+    let (status, stdout, stderr) = run_tool(command)?;
     if status.success() && !stdout.is_empty() {
         return decode_bounded(|| {
             Ok(ImageReader::with_format(
@@ -798,7 +798,7 @@ fn ffmpeg_still(path: &Path, max: u32) -> Result<DynamicImage> {
 fn ffmpeg_major(ffmpeg: &Path) -> Option<u32> {
     let mut command = Command::new(ffmpeg);
     command.arg("-version");
-    let (_, stdout, _) = run(command).ok()?;
+    let (_, stdout, _) = run_tool(command).ok()?;
     parse_ffmpeg_major(String::from_utf8_lossy(&stdout).lines().next()?)
 }
 
@@ -1116,7 +1116,7 @@ fn video_frame(path: &Path) -> Result<DynamicImage> {
             .args(["-v", "error", "-nostdin", "-y", "-ss", seek, "-i"])
             .arg(path)
             .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
-        let (status, stdout, stderr) = run(command)?;
+        let (status, stdout, stderr) = run_tool(command)?;
         if status.success() && !stdout.is_empty() {
             return image::load_from_memory(&stdout).map_err(corrupt);
         }
@@ -1152,7 +1152,7 @@ pub(crate) fn strip(path: &Path, duration_ms: Option<u64>) -> Result<Vec<u8>> {
         "png",
         "-",
     ]);
-    let (status, stdout, stderr) = run(command)?;
+    let (status, stdout, stderr) = run_tool(command)?;
     if !status.success() || stdout.is_empty() {
         let err = String::from_utf8_lossy(&stderr).trim().to_owned();
         return Err(corrupt(if err.is_empty() {
@@ -1199,7 +1199,7 @@ pub fn find_in(name: &str, dirs: &[PathBuf], extensions: &[&str]) -> Option<Path
 
 /// Runs with piped output and a hard [`TOOL_TIMEOUT`] (no console window on Windows); a
 /// timeout is [`TimedOut`] (not a failure of the file).
-fn run(mut command: Command) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+pub fn run_tool(mut command: Command) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
