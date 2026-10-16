@@ -68,11 +68,16 @@ impl Sink {
     }
 
     /// Full or out of time (the text is then truncated).
-    fn done(&mut self) -> bool {
+    pub(crate) fn done(&mut self) -> bool {
         if !self.truncated && Instant::now() >= self.deadline {
             self.truncated = true;
         }
         self.truncated
+    }
+
+    /// Characters the sink can still take.
+    pub(crate) fn room(&self) -> usize {
+        self.max - self.chars
     }
 
     /// Appends `s` and a line break; false once the sink takes no more.
@@ -280,9 +285,11 @@ fn entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let name = rest[1..]
-            .find(';')
-            .filter(|&n| n <= 10)
+        // Only the next 11 bytes: a run of `&` without `;` stays linear.
+        let name = rest.as_bytes()[1..]
+            .iter()
+            .take(11)
+            .position(|&b| b == b';')
             .map(|n| &rest[1..n + 1]);
         let c = name.and_then(|n| match n.strip_prefix('#') {
             Some(num) => match num.strip_prefix(['x', 'X']) {
@@ -321,5 +328,28 @@ pub fn text_extractor() -> TextExtractor {
             Err(TextError::TooLarge(_)) => TextOutcome::SkippedSize,
             Err(TextError::Failed(why)) => TextOutcome::Failed(why),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::entities;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn entities_are_linear_on_ampersands_without_semicolons() {
+        assert_eq!(
+            entities("&amp; &#233; &#xE9; &nbsp;. &foo; &;"),
+            "& é é  . &foo; &;"
+        );
+        for s in ["&".repeat(8 << 20), "a&b=c".repeat((8 << 20) / 5)] {
+            let start = Instant::now();
+            assert_eq!(entities(&s), s);
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                start.elapsed()
+            );
+        }
     }
 }

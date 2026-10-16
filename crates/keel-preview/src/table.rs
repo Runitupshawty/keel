@@ -240,6 +240,12 @@ pub(crate) fn workbook_text(
                 }
                 row.push_str(&value);
             }
+            // A row the sink cannot take whole (4 bytes per character at most) is cut here,
+            // not built whole: one row of a hostile sheet can hold gigabytes of shared text.
+            if row.len() >= out.room().saturating_mul(4) {
+                out.line(&row);
+                return false;
+            }
             true
         };
         macro_rules! cells {
@@ -248,6 +254,9 @@ pub(crate) fn workbook_text(
                     .worksheet_cells_reader(&name)
                     .map_err(|e| e.to_string())?;
                 while let Some(c) = cells.next_cell().map_err(|e| e.to_string())? {
+                    if out.done() {
+                        return Ok(());
+                    }
                     let value = Data::from(c.get_value().clone()).to_string();
                     if !cell(c.get_position().0, value, out) {
                         return Ok(());

@@ -14,6 +14,39 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Bytes this thread holds and their peak (`a_huge_spreadsheet_row_is_cut_at_the_text_cap`).
+struct Counting;
+
+thread_local! {
+    static HELD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn held(delta: isize) {
+    let _ = HELD.try_with(|c| {
+        let (now, peak) = c.get();
+        let now = now.saturating_add_signed(delta);
+        c.set((now, peak.max(now)));
+    });
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        held(layout.size() as isize);
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        held(-(layout.size() as isize));
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        held(size as isize - layout.size() as isize);
+        unsafe { std::alloc::System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
 fn zip_file(dir: &Path, name: &str, entries: &[(&str, &str)]) -> PathBuf {
     let path = dir.join(name);
     let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
@@ -559,4 +592,91 @@ fn failure_reasons_never_quote_the_file() {
     let named = zip_file(dir.path(), "named.pptx", &[(&marker[..60], "x")]);
     let why = failed(&named, "pptx");
     assert!(!why.contains("SECRETMARKER"), "{why}");
+}
+
+/// A paragraph of 300,000 `<text:s text:c="256"/>` used to expand to 77 MB of spaces: each
+/// paragraph keeps at most 1 MiB, and the whole document no more text than its content.xml.
+#[test]
+fn odf_space_runs_cannot_blow_up_a_paragraph() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        "<office:text><text:p>Keel{}</text:p><text:p>Test Document</text:p></office:text>",
+        r#"<text:s text:c="256"/>x"#.repeat(300_000)
+    );
+    let path = odf(dir.path(), "spaces.odt", &body);
+    let Preview::Doc { blocks } = preview_of(&path, "odt") else {
+        panic!("not a document");
+    };
+    let mut total = 0;
+    for b in &blocks {
+        if let keel_preview::DocBlock::Para(s) | keel_preview::DocBlock::Heading(_, s) = b {
+            assert!(s.len() <= 1 << 20, "{} bytes", s.len());
+            total += s.len();
+        }
+    }
+    assert!(total <= body.len(), "{total} bytes");
+    assert!(blocks
+        .iter()
+        .any(|b| matches!(b, keel_preview::DocBlock::Para(s) if s.starts_with("Keel"))));
+    assert!(blocks
+        .iter()
+        .any(|b| matches!(b, keel_preview::DocBlock::Para(s) if s == "Test Document")));
+}
+
+/// One row of 200,000 cells sharing a 1 KiB string used to be built whole (200 MB) before
+/// the sink cut it: the row now stops at what the sink can still take.
+#[test]
+fn a_huge_spreadsheet_row_is_cut_at_the_text_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let types = XLSX_TYPES.replace(
+        "</Types>",
+        r#"<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>"#,
+    );
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+    let workbook = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Wide" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#;
+    let strings = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>{}</t></si></sst>"#,
+        "k".repeat(1024)
+    );
+    let one = sheet(&format!(
+        r#"<row r="1">{}</row>"#,
+        r#"<c t="s"><v>0</v></c>"#.repeat(200_000)
+    ));
+    let path = zip_file(
+        dir.path(),
+        "wide.xlsx",
+        &[
+            ("[Content_Types].xml", &types),
+            ("_rels/.rels", rels),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/sharedStrings.xml", &strings),
+            ("xl/worksheets/sheet1.xml", &one),
+        ],
+    );
+    let before = HELD.with(|c| {
+        let (now, _) = c.get();
+        c.set((now, now));
+        now
+    });
+    let start = std::time::Instant::now();
+    let e = extract_text(&path, "xlsx", &TEXT_CAPS).unwrap();
+    let took = start.elapsed();
+    let peak = HELD.with(|c| c.get().1) - before;
+    assert!(peak < 32 << 20, "{peak} bytes at the peak");
+    assert!(e.truncated);
+    assert_eq!(e.text.chars().count(), TEXT_CAPS.max_chars);
+    assert!(e.text.starts_with("Wide\nkkkk"));
+    assert!(took < Duration::from_secs(1), "{took:?}");
 }
