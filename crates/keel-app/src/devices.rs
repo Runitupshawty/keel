@@ -138,6 +138,11 @@ pub fn sync_note(on: bool, last: Option<i64>, now: i64) -> String {
     }
 }
 
+/// "Sending 3 items to Desk" (built on the UI thread).
+fn sending_text(n: usize, peer: &str) -> String {
+    (tr("devices_ui.sending").replace("{items}", &crate::i18n::items(n))).replace("{peer}", peer)
+}
+
 /// The offer prompt: who, how many files and bytes (sums saturate: the sizes come from the
 /// other device), and the first few names.
 pub fn offer_text(from: &str, files: &[(String, u64)]) -> String {
@@ -151,16 +156,16 @@ pub fn offer_text(from: &str, files: &[(String, u64)]) -> String {
 /// The offer prompt from counts and the first names (an offer waiting in keel-daemon).
 pub fn offer_summary(from: &str, files: u64, bytes: u64, names: &[&str]) -> String {
     const SHOWN: usize = 3;
-    let mut text = format!(
-        "{from} wants to send {files} file(s) ({})",
-        humansize::format_size(bytes, humansize::DECIMAL)
-    );
+    let mut text = (tr("devices_ui.offer").replace("{from}", from))
+        .replace("{files}", &files.to_string())
+        .replace("{size}", &humansize::format_size(bytes, humansize::DECIMAL));
     for name in names.iter().take(SHOWN) {
         text += &format!("\n• {name}");
     }
     let shown = names.len().min(SHOWN) as u64;
     if files > shown {
-        text += &format!("\n…and {} more", files - shown);
+        text += "\n";
+        text += &tr("devices_ui.offer_more").replace("{n}", &(files - shown).to_string());
     }
     text
 }
@@ -399,7 +404,7 @@ impl Pair {
                 Ok(_) => Pair::Joining { text },
                 Err(_) => Pair::Entering {
                     text,
-                    error: Some("That is not a pairing code".into()),
+                    error: Some(tr("devices_ui.not_a_code").into()),
                 },
             },
             (Pair::Joining { .. }, E::Joined(Ok(label))) => Pair::Paired(label),
@@ -850,10 +855,11 @@ impl Devices {
                 }
                 NetEvent::DropReceived { peer, path, .. } => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    toasts.push(format!(
-                        "Received {name} from {}",
-                        label_of(&self.peers, &peer)
-                    ));
+                    toasts.push(
+                        tr("devices_ui.received")
+                            .replace("{name}", &name)
+                            .replace("{peer}", &label_of(&self.peers, &peer)),
+                    );
                 }
                 NetEvent::LibrarySynced { .. } => {
                     self.synced = true;
@@ -925,10 +931,10 @@ impl AppState {
             .map(|_| device_rows(&self.devices.peers));
         self.sidebar.devices_note = match (&self.devices.node, &self.devices.error) {
             (Some(_), _) => None,
-            (None, Some(e)) => Some(format!("Not available: {e}")),
-            _ if self.devices.opening => Some("Starting…".into()),
-            _ if !self.settings.devices.enabled => Some("Off (Settings → Devices)".into()),
-            _ => Some("Needs the library (Settings → Library)".into()),
+            (None, Some(e)) => Some(tr("devices_ui.not_available").replace("{error}", e)),
+            _ if self.devices.opening => Some(tr("devices_ui.starting").into()),
+            _ if !self.settings.devices.enabled => Some(tr("devices_ui.off_settings").into()),
+            _ => Some(tr("devices_ui.needs_library").into()),
         };
     }
 
@@ -980,7 +986,7 @@ impl AppState {
         self.sidebar.devices_note = match (&d.remote_self, &d.error) {
             (Some(_), _) => None,
             (None, Some(e)) => Some(format!("keel-daemon: {e}")),
-            (None, None) => Some("Asking keel-daemon…".into()),
+            (None, None) => Some(tr("devices_ui.asking_daemon").into()),
         };
     }
 
@@ -1040,7 +1046,11 @@ impl AppState {
                     .and_then(|p| p.parse::<keel_net::NodeId>().ok())
                     .map(|n| label_of(&self.devices.peers, &PeerId(n)))
                     .unwrap_or_default();
-                self.toasts.info(format!("Received {name} from {from}"));
+                self.toasts.info(
+                    tr("devices_ui.received")
+                        .replace("{name}", &name)
+                        .replace("{peer}", &from),
+                );
             }
             _ => {}
         }
@@ -1086,11 +1096,12 @@ impl AppState {
                 // The next poll shows the new label.
                 d.next_poll = Instant::now();
                 if restart {
-                    self.toasts
-                        .info("Relays change when keel-daemon starts again");
+                    self.toasts.info(tr("devices_ui.relays_restart"));
                 }
             }
-            DevMsg::Applied(Err(e)) => self.toasts.error(format!("Settings → Devices: {e}")),
+            DevMsg::Applied(Err(e)) => self
+                .toasts
+                .error(tr("devices_ui.settings_error").replace("{error}", &e)),
             DevMsg::SyncTimes(times) => d.last_sync = times,
             DevMsg::Remote(Ok(r)) => {
                 d.remote_self = Some((r.id, r.label));
@@ -1116,9 +1127,7 @@ impl AppState {
                 d.grants.clear();
                 d.remote_offers.clear();
                 d.error = Some(if e.contains("devices are off") {
-                    "devices are off there (turn on Settings → Devices, then restart \
-                     keel-daemon)"
-                        .into()
+                    tr("devices_ui.devices_off_there").into()
                 } else {
                     e
                 });
@@ -1158,6 +1167,7 @@ impl AppState {
                                 l => l.to_owned(),
                             })
                         })()
+                        // On a worker, where `tr` is English: this error stays English.
                         .map_err(|e| format!("Pairing failed: {e:#}"));
                         worker::send(&tx, &ctx, Msg::Devices(DevMsg::Joined(joined)));
                     });
@@ -1190,6 +1200,7 @@ impl AppState {
                         let peer = rt.block_on(node.pair_with(&code))?;
                         Ok(label_of(std::slice::from_ref(&peer), &peer.id))
                     })()
+                    // On a worker, where `tr` is English: this error stays English.
                     .map_err(|e| format!("Pairing failed: {e:#}"));
                     worker::send(&tx, &ctx, Msg::Devices(DevMsg::Joined(joined)));
                 });
@@ -1205,8 +1216,7 @@ impl AppState {
         }
         let Some(node) = self.devices.node.clone() else {
             if !matches!(cmd, DevCmd::Answer { .. }) {
-                self.toasts
-                    .error("Devices are not running (Settings → Devices, and the library)");
+                self.toasts.error(tr("devices_ui.not_running"));
             }
             return;
         };
@@ -1217,14 +1227,11 @@ impl AppState {
         match cmd {
             DevCmd::Send { peer, paths } => {
                 if let Some(bad) = paths.iter().find(|p| p.split_archive().is_some()) {
-                    return self.toasts.error(format!(
-                        "Extract {} first: Spacedrop sends files and folders",
-                        bad.name()
-                    ));
+                    return (self.toasts)
+                        .error(tr("devices_ui.extract_first").replace("{name}", bad.name()));
                 }
-                let n = paths.len();
                 self.toasts
-                    .info(format!("Sending {n} item(s) to {}", label(self, &peer)));
+                    .info(sending_text(paths.len(), &label(self, &peer)));
                 self.library.send_drop(node, peer, paths);
             }
             DevCmd::Grant {
@@ -1241,7 +1248,8 @@ impl AppState {
                     created: chrono::Utc::now().timestamp(),
                 };
                 if let Err(e) = node.grant(grant) {
-                    self.toasts.error(format!("Could not share: {e:#}"));
+                    let what = tr("devices_ui.could_not_share");
+                    self.toasts.error(format!("{what}: {e:#}"));
                 }
                 self.devices.refresh();
             }
@@ -1251,7 +1259,8 @@ impl AppState {
                 subtree,
             } => {
                 if let Err(e) = node.revoke(&peer, &source, &subtree) {
-                    self.toasts.error(format!("Could not revoke: {e:#}"));
+                    let what = tr("devices_ui.could_not_revoke");
+                    self.toasts.error(format!("{what}: {e:#}"));
                 }
                 self.devices.refresh();
             }
@@ -1260,8 +1269,8 @@ impl AppState {
                 self.settings.devices.auto_accept.retain(|a| *a != id);
                 self.settings.devices.sync.retain(|a| *a != id);
                 if let Err(e) = node.forget_peer(&peer) {
-                    self.toasts
-                        .error(format!("Could not forget the device: {e:#}"));
+                    let what = tr("devices_ui.could_not_forget");
+                    self.toasts.error(format!("{what}: {e:#}"));
                 }
                 for id in device_sources_of(&self.library.sources, &peer) {
                     self.library_cmd(p, crate::library::LibCmd::RemoveConfirmed(id));
@@ -1293,6 +1302,7 @@ impl AppState {
             DevCmd::Browse(peer) => self.run(p, Action::NewTabAt(root_of(&peer))),
             DevCmd::SendFiles(peer) => {
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                // The picker runs on a worker, where `tr` is English: its title stays English.
                 worker::spawn("keel-drop-pick", move || {
                     let picked =
                         crate::platform::file_dialog("Send with Spacedrop", |d| d.pick_files());
@@ -1306,9 +1316,9 @@ impl AppState {
                     .filter_map(|e| crate::library::real_of(&self.library.sources, &e.path))
                     .collect();
                 if paths.is_empty() {
-                    self.toasts.error("Nothing selected to send");
+                    self.toasts.error(tr("devices_ui.nothing_selected"));
                 } else if self.devices.peers.is_empty() {
-                    self.toasts.error("No paired devices (Devices → Pair…)");
+                    self.toasts.error(tr("devices_ui.no_peers"));
                 } else {
                     self.devices.send_pick = Some(paths);
                 }
@@ -1390,7 +1400,7 @@ impl AppState {
         if self.devices.remote_self.is_none() && !matches!(cmd, DevCmd::Answer { .. }) {
             return self.toasts.error(match &self.devices.error {
                 Some(e) => format!("keel-daemon: {e}"),
-                None => "Still asking keel-daemon about devices".into(),
+                None => tr("devices_ui.still_asking").into(),
             });
         }
         // Runs `f` on a worker; an error is a toast; peers and grants are read again.
@@ -1411,15 +1421,12 @@ impl AppState {
         match cmd {
             DevCmd::Send { peer, paths } => {
                 if let Some(bad) = paths.iter().find(|p| p.split_archive().is_some()) {
-                    return self.toasts.error(format!(
-                        "Extract {} first: Spacedrop sends files and folders",
-                        bad.name()
-                    ));
+                    return (self.toasts)
+                        .error(tr("devices_ui.extract_first").replace("{name}", bad.name()));
                 }
-                self.toasts.info(format!(
-                    "Sending {} item(s) to {}",
+                (self.toasts).info(sending_text(
                     paths.len(),
-                    label_of(&self.devices.peers, &peer)
+                    &label_of(&self.devices.peers, &peer),
                 ));
                 let paths: Vec<String> = paths.iter().map(VPath::display).collect();
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
@@ -1452,7 +1459,7 @@ impl AppState {
                     "subtree": clean_subtree(&subtree), "access": access});
                 run(
                     self,
-                    "Could not share",
+                    tr("devices_ui.could_not_share"),
                     Box::new(move || remote.apply("shares.grant", params).map(drop)),
                 );
             }
@@ -1465,7 +1472,7 @@ impl AppState {
                     json!({"peer": peer.0.to_string(), "source": source, "subtree": subtree});
                 run(
                     self,
-                    "Could not revoke",
+                    tr("devices_ui.could_not_revoke"),
                     Box::new(move || {
                         remote
                             .call::<api::Revoked>("shares.revoke", params)
@@ -1479,7 +1486,7 @@ impl AppState {
                 self.settings.devices.sync.retain(|a| *a != id);
                 run(
                     self,
-                    "Could not forget the device",
+                    tr("devices_ui.could_not_forget"),
                     Box::new(move || {
                         remote
                             .apply("devices.forget", json!({ "peer": id }))
@@ -1536,7 +1543,7 @@ pub fn sidebar(
     out: &mut Vec<Action>,
 ) {
     let Some(rows) = rows else {
-        ui.weak(note.unwrap_or("Off"));
+        ui.weak(note.unwrap_or(tr("devices_ui.off")));
         return;
     };
     for row in rows {
@@ -1554,9 +1561,9 @@ pub fn sidebar(
             })
             .inner;
         let tip = match row.link {
-            Link::Lan => "Connected directly",
-            Link::Relay => "Connected through a relay",
-            Link::Offline => "Offline",
+            Link::Lan => tr("devices_ui.link_lan"),
+            Link::Relay => tr("devices_ui.link_relay"),
+            Link::Offline => tr("devices_ui.link_offline"),
         };
         let r = r.on_hover_text(tip);
         if r.clicked() {
@@ -1572,12 +1579,12 @@ pub fn sidebar(
         }
         r.context_menu(|ui| {
             for (text, cmd) in [
-                ("Browse", DevCmd::Browse(row.id)),
-                ("Send files…", DevCmd::SendFiles(row.id)),
-                ("Shares…", DevCmd::Shares(row.id)),
-                ("Forget…", DevCmd::Forget(row.id)),
+                ("devices_ui.browse", DevCmd::Browse(row.id)),
+                ("devices_ui.send_files", DevCmd::SendFiles(row.id)),
+                ("devices_ui.shares_menu", DevCmd::Shares(row.id)),
+                ("devices_ui.forget_menu", DevCmd::Forget(row.id)),
             ] {
-                if ui.button(text).clicked() {
+                if ui.button(tr(text)).clicked() {
                     out.push(dev(cmd));
                     ui.close_menu();
                 }
@@ -1590,14 +1597,17 @@ pub fn sidebar(
                     .desired_height(4.0)
                     .fill(accent),
             )
-            .on_hover_text(format!(
-                "{} used of {}",
-                humansize::format_size(used, humansize::DECIMAL),
-                humansize::format_size(total, humansize::DECIMAL)
-            ));
+            .on_hover_text(
+                tr("devices_ui.storage_used")
+                    .replace("{used}", &humansize::format_size(used, humansize::DECIMAL))
+                    .replace(
+                        "{total}",
+                        &humansize::format_size(total, humansize::DECIMAL),
+                    ),
+            );
         }
     }
-    if ui.small_button("Pair…").clicked() {
+    if ui.small_button(tr("devices_ui.pair_button")).clicked() {
         out.push(dev(DevCmd::Pair));
     }
 }
@@ -1611,22 +1621,20 @@ pub fn windows(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
         let label = label_of(&s.devices.peers, &peer);
         let mut open = true;
         // Esc closes it (a11y).
-        crate::a11y::esc_closes(ctx, "Forget device", &mut open);
-        egui::Window::new("Forget device")
+        let title = tr("devices_ui.forget_title");
+        crate::a11y::esc_closes(ctx, title, &mut open);
+        egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "Forget {label}? Its shares end now and its folders leave the library; \
-                     pair again to reconnect."
-                ));
+                ui.label(tr("devices_ui.forget_body").replace("{label}", &label));
                 ui.horizontal(|ui| {
-                    if ui.button("Forget").clicked() {
+                    if ui.button(tr("devices_ui.forget")).clicked() {
                         out.push(dev(DevCmd::ForgetConfirmed(peer)));
                         s.devices.forget = None;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("devices_ui.cancel")).clicked() {
                         s.devices.forget = None;
                     }
                 });
@@ -1645,19 +1653,20 @@ fn pair_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
     let step = |ev| dev(DevCmd::PairStep(ev));
     let mut open = true;
     // Esc closes it (a11y).
-    crate::a11y::esc_closes(ctx, "Pair a device", &mut open);
-    egui::Window::new("Pair a device")
+    let title = tr("devices_ui.pair_title");
+    crate::a11y::esc_closes(ctx, title, &mut open);
+    egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| match state {
             Pair::Choose => {
-                ui.label("Pair with another Keel: show this device's code there, or enter its code here.");
+                ui.label(tr("devices_ui.pair_intro"));
                 ui.horizontal(|ui| {
-                    if ui.button("Show code").clicked() {
+                    if ui.button(tr("devices_ui.show_code")).clicked() {
                         out.push(step(PairEvent::ShowCode));
                     }
-                    if ui.button("Enter code").clicked() {
+                    if ui.button(tr("devices_ui.enter_code")).clicked() {
                         out.push(step(PairEvent::EnterCode));
                     }
                 });
@@ -1665,15 +1674,15 @@ fn pair_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
             Pair::Requesting => {
                 ui.horizontal(|ui| {
                     crate::anim::spinner(ui);
-                    ui.label("Making a code…");
+                    ui.label(tr("devices_ui.making_code"));
                 });
             }
             Pair::Showing { short, ticket } => {
-                ui.label("On the other device: Pair… → Enter code, then type or scan:");
+                ui.label(tr("devices_ui.on_other_device"));
                 // One line: a code wrapped at a hyphen reads as two.
                 let code = egui::RichText::new(&short).monospace().size(18.0);
                 ui.add(egui::Label::new(code).extend());
-                if ui.small_button("Copy full code").clicked() {
+                if ui.small_button(tr("devices_ui.copy_full_code")).clicked() {
                     ui.ctx().copy_text(ticket.clone());
                 }
                 if s.devices.qr.as_ref().is_none_or(|(t, _)| *t != ticket) {
@@ -1686,14 +1695,14 @@ fn pair_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
                 if let Some((_, tex)) = &s.devices.qr {
                     ui.add(egui::Image::new(tex).fit_to_exact_size([240.0, 240.0].into()));
                 }
-                ui.weak("The code works once, for ten minutes, also on the same network without internet. Anyone who has it can pair.");
+                ui.weak(tr("devices_ui.code_note"));
                 ui.horizontal(|ui| {
                     crate::anim::spinner(ui);
-                    ui.label("Waiting for the other device…");
+                    ui.label(tr("devices_ui.waiting"));
                 });
             }
             Pair::Entering { mut text, error } => {
-                ui.label("Code shown on the other device (short code or full code):");
+                ui.label(tr("devices_ui.code_prompt"));
                 let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(360.0));
                 if r.changed() {
                     s.devices.pair = Some(Pair::Entering {
@@ -1705,26 +1714,26 @@ fn pair_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
                     ui.colored_label(ui.visuals().error_fg_color, e);
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Pair").clicked() || enter {
+                if ui.button(tr("devices_ui.pair")).clicked() || enter {
                     out.push(step(PairEvent::Submit));
                 }
             }
             Pair::Joining { .. } => {
                 ui.horizontal(|ui| {
                     crate::anim::spinner(ui);
-                    ui.label("Pairing…");
+                    ui.label(tr("devices_ui.pairing"));
                 });
             }
             Pair::Paired(label) => {
-                ui.label(format!("Paired with {label}."));
-                ui.weak("It sees nothing until you share a source: right-click it → Shares….");
-                if ui.button("Done").clicked() {
+                ui.label(tr("devices_ui.paired_with").replace("{label}", &label));
+                ui.weak(tr("devices_ui.paired_note"));
+                if ui.button(tr("devices_ui.done")).clicked() {
                     s.devices.pair = None;
                 }
             }
             Pair::Failed(e) => {
                 ui.colored_label(ui.visuals().error_fg_color, e);
-                if ui.button("Back").clicked() {
+                if ui.button(tr("devices_ui.back")).clicked() {
                     out.push(step(PairEvent::Back));
                 }
             }
@@ -1744,7 +1753,7 @@ fn shares_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
     let rows = share_rows(&s.devices.grants, &s.library.sources, &peer);
     let sources = shareable(&s.library.sources);
     let mut open = true;
-    let title = format!("Shares with {label}");
+    let title = tr("devices_ui.shares_title").replace("{label}", &label);
     crate::a11y::esc_closes(ctx, &title, &mut open);
     egui::Window::new(title)
         .id(egui::Id::new("keel-shares"))
@@ -1753,7 +1762,7 @@ fn shares_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
         .resizable(false)
         .show(ctx, |ui| {
             if rows.is_empty() {
-                ui.weak("Nothing shared: this device sees none of your sources.");
+                ui.weak(tr("devices_ui.nothing_shared"));
             }
             egui::Grid::new("keel-shares-grid")
                 .num_columns(4)
@@ -1762,15 +1771,15 @@ fn shares_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
                     for row in &rows {
                         ui.label(&row.label);
                         ui.label(if row.subtree.is_empty() {
-                            "(whole source)"
+                            tr("devices_ui.whole_source")
                         } else {
                             row.subtree.as_str()
                         });
                         ui.label(match row.access {
-                            Access::Read => "Read",
-                            Access::ReadWrite => "Read-write",
+                            Access::Read => tr("devices_ui.read"),
+                            Access::ReadWrite => tr("devices_ui.read_write"),
                         });
-                        if ui.button("Revoke").clicked() {
+                        if ui.button(tr("devices_ui.revoke")).clicked() {
                             out.push(dev(DevCmd::Revoke {
                                 peer,
                                 source: row.source.clone(),
@@ -1781,9 +1790,9 @@ fn shares_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
                     }
                 });
             ui.separator();
-            ui.strong("Share");
+            ui.strong(tr("devices_ui.share"));
             if sources.is_empty() {
-                ui.weak("Add a source to the library first.");
+                ui.weak(tr("devices_ui.add_source_first"));
                 return;
             }
             let shown = (d.source.as_ref())
@@ -1797,18 +1806,22 @@ fn shares_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
                     }
                 });
             ui.horizontal(|ui| {
-                ui.label("Folder inside it");
+                ui.label(tr("devices_ui.folder_inside"));
                 ui.add(
                     egui::TextEdit::singleline(&mut d.subtree)
-                        .hint_text("empty: the whole source")
+                        .hint_text(tr("devices_ui.folder_hint"))
                         .desired_width(220.0),
                 );
             });
             ui.horizontal(|ui| {
-                ui.radio_value(&mut d.access, Access::Read, "Read");
-                ui.radio_value(&mut d.access, Access::ReadWrite, "Read-write");
+                ui.radio_value(&mut d.access, Access::Read, tr("devices_ui.read"));
+                ui.radio_value(
+                    &mut d.access,
+                    Access::ReadWrite,
+                    tr("devices_ui.read_write"),
+                );
             });
-            if ui.button("Share").clicked() {
+            if ui.button(tr("devices_ui.share")).clicked() {
                 if let Some(source) = d.source.clone() {
                     out.push(dev(DevCmd::Grant {
                         peer,
@@ -1830,13 +1843,14 @@ fn pick_window(ctx: &egui::Context, s: &mut AppState, out: &mut Vec<Action>) {
     };
     let mut open = true;
     // Esc closes it (a11y).
-    crate::a11y::esc_closes(ctx, "Send with Spacedrop", &mut open);
-    egui::Window::new("Send with Spacedrop")
+    let title = tr("devices_ui.send_title");
+    crate::a11y::esc_closes(ctx, title, &mut open);
+    egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
-            ui.label(format!("Send {} item(s) to:", paths.len()));
+            ui.label(tr("devices_ui.send_to").replace("{items}", &crate::i18n::items(paths.len())));
             for row in device_rows(&s.devices.peers) {
                 if ui.button(&row.label).clicked() {
                     out.push(dev(DevCmd::Send {
@@ -1890,10 +1904,12 @@ fn offer_prompt(
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(420.0);
                 ui.label(text);
-                ui.checkbox(always, "Always accept from this device");
+                ui.checkbox(always, tr("devices_ui.always_accept"));
                 ui.horizontal(|ui| {
-                    for (text, accept) in [("Accept", true), ("Decline", false)] {
-                        if ui.button(text).clicked() {
+                    for (key, accept) in
+                        [("devices_ui.accept", true), ("devices_ui.decline", false)]
+                    {
+                        if ui.button(tr(key)).clicked() {
                             out.push(dev(DevCmd::Answer {
                                 id: id.to_owned(),
                                 accept,
@@ -2074,7 +2090,41 @@ mod tests {
         h.run_steps(3);
         let b = h.get_by_label(short).raw_bounds().unwrap();
         assert!(b.y1 - b.y0 < 30.0, "{b:?}");
+        h.state_mut().state.settings.language = "es".into();
+        h.run_steps(3);
+        assert!(h.query_by_label("Copiar código completo").is_some());
+        assert!(h.query_by_label("Copy full code").is_none());
+        crate::i18n::set("en");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devices_ui_strings_are_translated() {
+        let keys = [
+            "devices_ui.pair",
+            "devices_ui.show_code",
+            "devices_ui.paired_with",
+        ];
+        crate::i18n::set("en");
+        let en: Vec<String> = keys.iter().map(|k| tr(k).to_owned()).collect();
+        crate::i18n::set("es");
+        for (key, en) in keys.iter().zip(&en) {
+            assert_ne!(tr(key), en, "{key}");
+            assert_ne!(tr(key), *key, "{key}");
+        }
+        assert_eq!(tr("devices_ui.pair"), "Emparejar");
+        let paired = tr("devices_ui.paired_with");
+        assert!(paired.contains("{label}"), "{paired}");
+        assert_eq!(paired.replace("{label}", "Desk"), "Emparejado con Desk.");
+        assert_eq!(sending_text(3, "Desk"), "Enviando 3 elementos a Desk");
+        let offer = offer_summary("Desk", 5, 0, &["a"]);
+        assert!(
+            offer.starts_with("Desk quiere enviar 5 archivo(s)"),
+            "{offer}"
+        );
+        assert!(offer.ends_with("…y 4 más"), "{offer}");
+        crate::i18n::set("en");
+        assert_eq!(sending_text(1, "Desk"), "Sending 1 item to Desk");
     }
     use keel_core::{SourceId, SourceStatus};
     use keel_net::{NodeId, Storage};
