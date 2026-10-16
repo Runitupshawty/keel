@@ -12,6 +12,7 @@
 //!   trash is never replaced by a link.
 
 use crate::du_tabs::Worker;
+use crate::i18n::tr;
 use humansize::{format_size, DECIMAL};
 use keel_core::{JobId, JobStatus, Op};
 use keel_vfs::{LinkKind, VPath};
@@ -89,10 +90,8 @@ impl Steps {
                 let left = self.queue.len();
                 self.stop();
                 if left > 0 {
-                    return Some(format!(
-                        "Preview cancelled: the {} step(s) after it were not run",
-                        left
-                    ));
+                    let n = left.to_string();
+                    return Some(tr("disk_usage.preview_cancelled").replace("{n}", &n));
                 }
             }
             // The plan was refused at execute and previewed again.
@@ -101,7 +100,7 @@ impl Steps {
                 if self.asked.is_some_and(|t| t.elapsed() > ANSWER_WAIT) =>
             {
                 self.stop();
-                return Some("The library did not answer: the steps were stopped".into());
+                return Some(tr("disk_usage.no_answer").into());
             }
             _ => {}
         }
@@ -130,7 +129,7 @@ impl Steps {
         }
         let left = self.queue.len();
         self.stop();
-        (left > 0).then(|| format!("The {left} step(s) after the failed one were not run"))
+        (left > 0).then(|| tr("disk_usage.after_failed").replace("{n}", &left.to_string()))
     }
 
     /// Job `id` ended with `status`: the next step to preview, when it was ours and done.
@@ -146,9 +145,7 @@ impl Steps {
         self.stop();
         match left {
             0 => Ok(None),
-            n => Err(format!(
-                "The step did not finish: the {n} step(s) after it were not run"
-            )),
+            n => Err(tr("disk_usage.did_not_finish").replace("{n}", &n.to_string())),
         }
     }
 
@@ -156,11 +153,12 @@ impl Steps {
     pub fn status(&self) -> Option<String> {
         let what = match self.phase {
             Phase::Idle => return None,
-            Phase::Preview { .. } => "confirm or cancel its preview",
-            Phase::Executing => "starting",
-            Phase::Running(_) => "running",
+            Phase::Preview { .. } => tr("disk_usage.phase_preview"),
+            Phase::Executing => tr("disk_usage.phase_starting"),
+            Phase::Running(_) => tr("disk_usage.phase_running"),
         };
-        Some(format!("Step {} of {}: {what}", self.current, self.total))
+        let text = tr("disk_usage.step_status").replace("{current}", &self.current.to_string());
+        Some((text.replace("{total}", &self.total.to_string())).replace("{what}", what))
     }
 }
 
@@ -175,23 +173,23 @@ pub fn describe(ops: &[Op]) -> Vec<String> {
                     .filter_map(|p| std::fs::symlink_metadata(p).ok())
                     .map(|m| m.len())
                     .sum();
-                out.push(format!(
-                    "Move {} item(s), {}, to the trash:",
-                    paths.len(),
-                    format_size(bytes, DECIMAL)
-                ));
+                out.push(
+                    (tr("disk_usage.move_to_trash").replace("{n}", &paths.len().to_string()))
+                        .replace("{size}", &format_size(bytes, DECIMAL)),
+                );
                 out.extend(paths.iter().map(|p| format!("    {}", p.display())));
             }
-            Op::Link { target, link, kind } => out.push(format!(
-                "Make {} {} pointing at {}",
-                match kind {
-                    LinkKind::Hardlink => "the hard link",
-                    _ => "the link",
-                },
-                link.display(),
-                target.display()
-            )),
-            other => out.push(format!("Not supported without the library: {other:?}")),
+            Op::Link { target, link, kind } => out.push(
+                tr(match kind {
+                    LinkKind::Hardlink => "disk_usage.make_hard_link",
+                    _ => "disk_usage.make_link",
+                })
+                .replace("{link}", &link.display().to_string())
+                .replace("{target}", &target.display().to_string()),
+            ),
+            other => {
+                out.push(tr("disk_usage.not_supported").replace("{op}", &format!("{other:?}")))
+            }
         }
     }
     out
@@ -260,7 +258,7 @@ impl Fallback {
         if let Some(job) = &self.job {
             if let Some(r) = job.poll() {
                 return Some(Some(match r {
-                    Ok(done) => format!("Done: {done}"),
+                    Ok(done) => tr("disk_usage.done").replace("{done}", &done),
                     Err(e) => format!("{e:#}"),
                 }));
             }
@@ -269,11 +267,8 @@ impl Fallback {
         let can_run = runs_without_library(&self.ops);
         let modal = egui::Modal::new(egui::Id::new("keel-du-steps")).show(ctx, |ui| {
             ui.set_width(560.0);
-            ui.heading("Run these steps?");
-            ui.label(
-                "The library is not open, so Keel runs them itself, in this order, and stops at \
-                 the first one that fails. Items go to the Recycle Bin or Trash.",
-            );
+            ui.heading(tr("disk_usage.run_title"));
+            ui.label(tr("disk_usage.run_note"));
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .max_height(320.0)
@@ -287,21 +282,22 @@ impl Fallback {
                 Some(_) => {
                     ui.horizontal(|ui| {
                         crate::anim::spinner(ui);
-                        ui.label("Running the steps…");
+                        ui.label(tr("disk_usage.running_steps"));
                     });
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 None => {
                     ui.horizontal(|ui| {
-                        let button = ui.add_enabled(can_run, egui::Button::new("Run"));
+                        let button =
+                            ui.add_enabled(can_run, egui::Button::new(tr("disk_usage.run")));
                         if button.clicked() {
                             let ops = self.ops.clone();
                             self.job = Some(Worker::spawn(ui.ctx(), "keel-du-steps", move |h| {
                                 run(&ops, &h)
                             }));
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("disk_usage.cancel")).clicked() {
                             answer = Some(None);
                         }
                     });

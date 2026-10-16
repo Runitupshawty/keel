@@ -5,6 +5,7 @@ use super::model::{attributes, Column, FileType, Model};
 use super::picker::Answer;
 use super::{DiskUsage, DuSettings, ExportKind, Layout, Tab, TITLE};
 use crate::a11y::Named;
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::theme::Theme;
 use egui::{Align, Color32, Key, Modifiers, Sense, Ui};
@@ -83,7 +84,7 @@ pub fn window(
     if let Some(f) = &mut du.fallback {
         if let Some(done) = f.ui(ctx) {
             du.fallback = None;
-            du.note = done.map(|d| format!("{d}. Rescan to see the change."));
+            du.note = done.map(|d| tr("disk_usage.rescan_to_see").replace("{done}", &d));
         }
     }
     if let Some(p) = &mut du.picker {
@@ -128,7 +129,8 @@ pub fn window(
         ));
     }
     let mut open = du.open;
-    let shown = egui::Window::new(TITLE)
+    let shown = egui::Window::new(tr("disk_usage.title"))
+        .id(egui::Id::new(TITLE))
         .open(&mut open)
         .default_size([1100.0, 700.0])
         .min_size([520.0, 320.0])
@@ -157,24 +159,28 @@ fn body(
         let mut cancel = false;
         ui.horizontal(|ui| {
             if p.paused {
-                ui.weak("Paused");
+                ui.weak(tr("disk_usage.paused"));
             } else {
                 crate::anim::spinner(ui);
             }
-            ui.label(format!(
-                "Scanning {what}: {} files, {} ({:.0} files/s), {}",
-                p.files,
-                size_text(p.bytes),
-                p.files_per_sec,
-                elapsed_text(p.elapsed)
-            ));
-            let label = if p.paused { "Resume" } else { "Pause" };
+            ui.label(
+                (tr("disk_usage.scanning").replace("{what}", &what))
+                    .replace("{files}", &p.files.to_string())
+                    .replace("{size}", &size_text(p.bytes))
+                    .replace("{rate}", &format!("{:.0}", p.files_per_sec))
+                    .replace("{elapsed}", &elapsed_text(p.elapsed)),
+            );
+            let label = tr(if p.paused {
+                "disk_usage.resume"
+            } else {
+                "disk_usage.pause"
+            });
             if ui.button(label).clicked() {
                 pause = Some(!p.paused);
             }
             if ui
-                .button("Stop")
-                .on_hover_text("Stop scanning and show what was found")
+                .button(tr("disk_usage.stop"))
+                .on_hover_text(tr("disk_usage.stop_tip"))
                 .clicked()
             {
                 cancel = true;
@@ -198,8 +204,8 @@ fn body(
         if du.scanning().is_none() {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
-                ui.label("Scan drives or folders to see what takes their space.");
-                if ui.button("Select drives…").clicked() {
+                ui.label(tr("disk_usage.empty"));
+                if ui.button(tr("disk_usage.select_drives_button")).clicked() {
                     du.picker = Some(super::picker::Picker::new(drives));
                 }
             });
@@ -264,9 +270,9 @@ fn remember(setting: &mut f32, now: f32) {
 fn roots_text(roots: &[Root]) -> String {
     let names: Vec<String> = (roots.iter())
         .map(|r| match r {
-            Root::AllLocalDrives => "all local drives".to_owned(),
+            Root::AllLocalDrives => tr("disk_usage.all_local_drives_lower").to_owned(),
             Root::Path(p) => p.display().to_string(),
-            Root::Mtp { .. } => "a portable device".to_owned(),
+            Root::Mtp { .. } => tr("disk_usage.portable_device").to_owned(),
         })
         .collect();
     names.join(", ")
@@ -288,23 +294,23 @@ fn toolbar(
     drives: &[crate::sidebar::Drive],
 ) {
     ui.horizontal(|ui| {
-        if ui.button("Select drives…").clicked() {
+        if ui.button(tr("disk_usage.select_drives_button")).clicked() {
             du.picker = Some(super::picker::Picker::new(drives));
         }
         let can_rescan = !du.roots.is_empty() && du.scanning().is_none();
         if ui
-            .add_enabled(can_rescan, egui::Button::new("Rescan"))
-            .on_hover_text("Scan the same drives and folders again")
+            .add_enabled(can_rescan, egui::Button::new(tr("disk_usage.rescan")))
+            .on_hover_text(tr("disk_usage.rescan_tip"))
             .clicked()
         {
             du.rescan();
         }
         ui.separator();
         let mut physical = settings.physical;
-        ui.selectable_value(&mut physical, false, "Size")
-            .on_hover_text("Sizes are the files' lengths");
-        ui.selectable_value(&mut physical, true, "Size on disk")
-            .on_hover_text("Sizes are the space the files take on the drive");
+        ui.selectable_value(&mut physical, false, Column::Size.label())
+            .on_hover_text(tr("disk_usage.size_tip"));
+        ui.selectable_value(&mut physical, true, Column::Allocated.label())
+            .on_hover_text(tr("disk_usage.size_on_disk_tip"));
         if physical != settings.physical {
             settings.physical = physical;
             if let Some(m) = &mut du.model {
@@ -320,12 +326,12 @@ fn toolbar(
                 }
             })
             .response
-            .named("Layout");
-        ui.menu_button("Columns", |ui| column_chooser(ui, settings));
-        ui.menu_button("Options", |ui| {
+            .named(tr("disk_usage.layout"));
+        ui.menu_button(tr("disk_usage.columns"), |ui| column_chooser(ui, settings));
+        ui.menu_button(tr("disk_usage.options"), |ui| {
             let mut relative = settings.relative;
-            ui.radio_value(&mut relative, false, "Percentage of the whole scan");
-            ui.radio_value(&mut relative, true, "Percentage of the parent folder");
+            ui.radio_value(&mut relative, false, tr("disk_usage.percent_of_scan"));
+            ui.radio_value(&mut relative, true, tr("disk_usage.percent_of_parent"));
             if relative != settings.relative {
                 settings.relative = relative;
                 if let Some(m) = &mut du.model {
@@ -335,27 +341,30 @@ fn toolbar(
             ui.separator();
             ui.checkbox(
                 &mut settings.group_unregistered,
-                "Group unregistered extensions",
+                tr("disk_usage.group_unregistered"),
             )
-            .on_hover_text("One row for every extension this system has no file type for");
-            ui.checkbox(&mut settings.grid, "Grid lines");
-            ui.checkbox(&mut settings.stripes, "Striped rows");
-            ui.checkbox(&mut settings.seconds, "Seconds in times");
+            .on_hover_text(tr("disk_usage.group_unregistered_tip"));
+            ui.checkbox(&mut settings.grid, tr("disk_usage.grid_lines"));
+            ui.checkbox(&mut settings.stripes, tr("disk_usage.striped_rows"));
+            ui.checkbox(&mut settings.seconds, tr("disk_usage.seconds_in_times"));
         });
         let can_export = du.model.is_some() && du.scanning().is_none() && !du.is_exporting();
         ui.add_enabled_ui(can_export, |ui| {
-            ui.menu_button("Export", |ui| {
+            ui.menu_button(tr("disk_usage.export"), |ui| {
                 for kind in ExportKind::ALL {
                     if ui.button(kind.label()).clicked() {
                         ui.close_menu();
-                        let picked = crate::platform::file_dialog("Export disk usage", |d| {
-                            let d = d.set_file_name(kind.default_name());
-                            match kind {
-                                ExportKind::Report => d.add_filter("HTML", &["html", "htm"]),
-                                _ => d.add_filter("CSV", &["csv"]).add_filter("JSON", &["json"]),
-                            }
-                            .save_file()
-                        });
+                        let picked =
+                            crate::platform::file_dialog(tr("disk_usage.export_dialog"), |d| {
+                                let d = d.set_file_name(kind.default_name());
+                                match kind {
+                                    ExportKind::Report => d.add_filter("HTML", &["html", "htm"]),
+                                    _ => {
+                                        d.add_filter("CSV", &["csv"]).add_filter("JSON", &["json"])
+                                    }
+                                }
+                                .save_file()
+                            });
                         if let Some(path) = picked {
                             du.export(kind, path, settings.physical);
                         }
@@ -375,7 +384,7 @@ fn column_chooser(ui: &mut Ui, settings: &mut DuSettings) {
             settings.toggle_column(c);
         }
     }
-    if ui.button("Default columns").clicked() {
+    if ui.button(tr("disk_usage.default_columns")).clicked() {
         settings.columns = Column::DEFAULT.to_vec();
         ui.close_menu();
     }
@@ -384,29 +393,37 @@ fn column_chooser(ui: &mut Ui, settings: &mut DuSettings) {
 fn status(ui: &mut Ui, du: &DiskUsage) {
     let Some(m) = &du.model else { return };
     ui.horizontal(|ui| {
-        let what = if m.physical { "on disk" } else { "" };
+        let what = if m.physical {
+            tr("disk_usage.on_disk")
+        } else {
+            ""
+        };
+        let size = size_text(m.selection_bytes());
         match m.selected.len() {
-            0 => ui.label("Nothing selected"),
-            1 => ui.label(format!("{} {what}", size_text(m.selection_bytes()))),
-            n => ui.label(format!(
-                "{n} items selected: {} {what}",
-                size_text(m.selection_bytes())
-            )),
+            0 => ui.label(tr("disk_usage.nothing_selected")),
+            1 => ui.label(format!("{size} {what}")),
+            n => ui.label(
+                (tr("disk_usage.selected_many").replace("{n}", &n.to_string()))
+                    .replace("{size}", &size)
+                    .replace("{what}", what),
+            ),
         };
         ui.separator();
         let info = &m.tree.info;
-        let mut text = format!("Scanned in {}", elapsed_text(info.elapsed));
+        let mut text =
+            tr("disk_usage.scanned_in").replace("{elapsed}", &elapsed_text(info.elapsed));
         if !info.complete {
-            text.push_str(" (stopped: incomplete)");
+            text.push_str(tr("disk_usage.incomplete"));
         }
         if info.unreadable > 0 {
-            text.push_str(&format!(", {} folders could not be read", info.unreadable));
+            let n = info.unreadable.to_string();
+            text.push_str(&tr("disk_usage.unreadable_folders").replace("{n}", &n));
         }
         ui.weak(text);
         if let Some(f) = &m.filter {
             ui.separator();
             let list: Vec<String> = f.iter().map(|e| format!(".{e}")).collect();
-            ui.label(format!("Showing only {}", list.join(" ")));
+            ui.label(tr("disk_usage.showing_only").replace("{list}", &list.join(" ")));
         }
         if let Some(msg) = &du.message {
             ui.separator();
@@ -472,7 +489,14 @@ fn types_area(ui: &mut Ui, du: &mut DiskUsage, group: bool, out: &mut Vec<Action
     }
     table
         .header(ROW_H, |mut h| {
-            for label in ["", "Extension", "Description", "Bytes", "%", "Files"] {
+            for label in [
+                "",
+                tr("disk_usage.col_extension"),
+                tr("disk_usage.col_description"),
+                tr("disk_usage.col_bytes"),
+                "%",
+                Column::Files.label(),
+            ] {
                 h.col(|ui| {
                     ui.strong(label);
                 });
@@ -515,21 +539,21 @@ fn types_area(ui: &mut Ui, du: &mut DiskUsage, group: bool, out: &mut Vec<Action
                     ui.label(type_hover(t));
                 })
                 .context_menu(|ui| {
-                    if ui.button("Show only these files in the tree").clicked() {
+                    if ui.button(tr("disk_usage.show_only_these")).clicked() {
                         event = Some(TypeEvent::Filter(exts.clone()));
                         ui.close_menu();
                     }
                     let single = exts.len() == 1 && exts.iter().all(|e| !e.is_empty());
                     if single
                         && ui
-                            .button(format!("Search for {label} in a new tab"))
+                            .button(tr("disk_usage.search_new_tab").replace("{name}", &label))
                             .clicked()
                     {
                         let ext = exts.iter().next().cloned().unwrap_or_default();
                         out.push(Action::SearchFor(format!("*.{ext}")));
                         ui.close_menu();
                     }
-                    if single && ui.button("List these files in the Search tab").clicked() {
+                    if single && ui.button(tr("disk_usage.list_in_search_tab")).clicked() {
                         event = Some(TypeEvent::SearchTab(
                             exts.iter().next().cloned().unwrap_or_default(),
                         ));
@@ -567,12 +591,17 @@ fn type_hover(t: &FileType) -> String {
             .collect();
         let more = if t.extensions.len() > 40 { " …" } else { "" };
         format!(
-            "{}\n{}{more}\nDouble-click to list only these files",
+            "{}\n{}{more}\n{}",
             t.description,
-            list.join(" ")
+            list.join(" "),
+            tr("disk_usage.double_click_filter")
         )
     } else {
-        format!("{}\nDouble-click to list only these files", t.description)
+        format!(
+            "{}\n{}",
+            t.description,
+            tr("disk_usage.double_click_filter")
+        )
     }
 }
 
@@ -604,8 +633,8 @@ fn main_area(
             ui.label(status);
             if !du.steps.queue.is_empty()
                 && ui
-                    .button("Stop after this step")
-                    .on_hover_text("The steps after this one are not run")
+                    .button(tr("disk_usage.stop_after_step"))
+                    .on_hover_text(tr("disk_usage.stop_after_step_tip"))
                     .clicked()
             {
                 du.steps.queue.clear();
@@ -616,7 +645,10 @@ fn main_area(
     if let Some(note) = &du.note {
         ui.horizontal(|ui| {
             ui.label(note);
-            dismiss = ui.small_button("×").named("Dismiss").clicked();
+            dismiss = ui
+                .small_button("×")
+                .named(tr("disk_usage.dismiss"))
+                .clicked();
         });
     }
     if dismiss {
@@ -750,10 +782,14 @@ fn tree_area(
                     let text = egui::RichText::new(format!("{}{arrow}", c.label())).strong();
                     let r = ui
                         .add(egui::Button::new(text).frame(false))
-                        .on_hover_text("Click to sort, right-click to choose the columns");
+                        .on_hover_text(tr("disk_usage.header_tip"));
                     let name = match model.sort {
-                        (k, true) if k == c => format!("{}, sorted ascending", c.label()),
-                        (k, false) if k == c => format!("{}, sorted descending", c.label()),
+                        (k, true) if k == c => {
+                            tr("disk_usage.sorted_ascending").replace("{column}", c.label())
+                        }
+                        (k, false) if k == c => {
+                            tr("disk_usage.sorted_descending").replace("{column}", c.label())
+                        }
                         _ => c.label().to_owned(),
                     };
                     let r = r.named(&name);
@@ -808,7 +844,11 @@ fn tree_area(
                                                 .frame(false)
                                                 .small(),
                                         )
-                                        .named(if open { "Collapse" } else { "Expand" });
+                                        .named(tr(if open {
+                                            "disk_usage.collapse"
+                                        } else {
+                                            "disk_usage.expand"
+                                        }));
                                     if r.clicked() {
                                         events.push(TreeEvent::Toggle(id));
                                     }
@@ -1009,34 +1049,36 @@ fn row_hover(model: &Model, id: NodeId) -> String {
     };
     text.push_str(&format!("\n{}", size_text(bytes)));
     if n.is_pseudo() {
-        text.push_str(&format!(
-            ", {:.1} % of the drive",
-            100.0 * model.fraction(id, true)
-        ));
+        let percent = format!("{:.1}", 100.0 * model.fraction(id, true));
+        text.push_str(&tr("disk_usage.of_drive").replace("{percent}", &percent));
         return text;
     }
     let parent = n.parent;
     if parent != keel_vfs::du::TOP && parent != keel_vfs::du::NONE {
-        text.push_str(&format!(
-            "\n{:.1} % of {} ({})",
-            100.0 * model.fraction(id, true),
-            model.tree.node(parent).name,
-            size_text(model.bytes(parent))
-        ));
+        let line = (tr("disk_usage.of_parent"))
+            .replace(
+                "{percent}",
+                &format!("{:.1}", 100.0 * model.fraction(id, true)),
+            )
+            .replace("{name}", &model.tree.node(parent).name)
+            .replace("{size}", &size_text(model.bytes(parent)));
+        text.push_str(&format!("\n{line}"));
     }
-    text.push_str(&format!(
-        "\n{:.1} % of everything scanned ({})",
-        100.0 * model.fraction(id, false),
-        size_text(model.bytes(keel_vfs::du::TOP))
-    ));
+    let line = (tr("disk_usage.of_scan"))
+        .replace(
+            "{percent}",
+            &format!("{:.1}", 100.0 * model.fraction(id, false)),
+        )
+        .replace("{size}", &size_text(model.bytes(keel_vfs::du::TOP)));
+    text.push_str(&format!("\n{line}"));
     if n.has(keel_vfs::du::flag::HARDLINK_DUP) {
-        text.push_str("\nAnother name of a file counted elsewhere (hard link)");
+        text.push_str(&format!("\n{}", tr("disk_usage.hard_link")));
     }
     if n.has(keel_vfs::du::flag::UNREADABLE) {
-        text.push_str("\nCould not be read");
+        text.push_str(&format!("\n{}", tr("disk_usage.unreadable")));
     }
     if n.has(keel_vfs::du::flag::CLOUD) {
-        text.push_str("\nCloud placeholder: not downloaded");
+        text.push_str(&format!("\n{}", tr("disk_usage.cloud")));
     }
     text
 }
@@ -1053,29 +1095,33 @@ fn row_menu(
     let container = model.tree.node(id).is_container();
     r.context_menu(|ui| {
         let Some(path) = &path else {
-            ui.weak("Free and unknown space have no files");
+            ui.weak(tr("disk_usage.no_files"));
             return;
         };
-        if ui.button("Show in Keel").clicked() {
+        if ui.button(tr("disk_usage.show_in_keel")).clicked() {
             out.push(Action::OpenPath(VPath::local(path)));
             ui.close_menu();
         }
-        if container && ui.button("Open in a new tab").clicked() {
+        if container && ui.button(tr("disk_usage.open_new_tab")).clicked() {
             out.push(Action::NewTabAt(VPath::local(path)));
             ui.close_menu();
         }
-        if ui.button("Copy path").clicked() {
+        if ui.button(tr("disk_usage.copy_path")).clicked() {
             ui.ctx().copy_text(path.display().to_string());
             ui.close_menu();
         }
-        if ui.button("Copy as text").clicked() {
+        if ui.button(tr("disk_usage.copy_as_text")).clicked() {
             ui.ctx().copy_text(model.rows_text(id));
             ui.close_menu();
         }
         if container && model.expandable(id) && model.filter.is_none() {
             let open = model.expanded.contains(&id);
             if ui
-                .button(if open { "Collapse" } else { "Expand" })
+                .button(tr(if open {
+                    "disk_usage.collapse"
+                } else {
+                    "disk_usage.expand"
+                }))
                 .clicked()
             {
                 events.push(TreeEvent::Toggle(id));
@@ -1084,7 +1130,7 @@ fn row_menu(
         }
         if let Some(ext) = ext.filter(|e| !e.is_empty()) {
             if ui
-                .button(format!("Search for .{ext} in a new tab"))
+                .button(tr("disk_usage.search_new_tab").replace("{name}", &format!(".{ext}")))
                 .clicked()
             {
                 out.push(Action::SearchFor(format!("*.{ext}")));

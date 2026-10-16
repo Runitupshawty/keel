@@ -9,6 +9,7 @@
 //! tiles at every zoom level.
 
 use super::{DuSettings, Model};
+use crate::i18n::tr;
 use crate::treemap::panel::options_ui;
 use crate::treemap::tree::{NodeId as ChartId, Tree, WeightedTree};
 use crate::treemap::widget::{Chart, TreemapView};
@@ -256,28 +257,27 @@ pub fn show(
     host.poll(ui.ctx(), key, model, ranks);
     ui.horizontal_wrapped(|ui| {
         for c in [Chart::Treemap, Chart::Sunburst, Chart::Flame] {
-            ui.selectable_value(&mut settings.chart, c, c.name())
-                .on_hover_text(match c {
-                    Chart::Treemap => {
-                        "Each file a rectangle by its size, inside its folder's (double-click zooms in, Backspace out)"
-                    }
-                    Chart::Sunburst => "Folders as rings around the scan",
-                    Chart::Flame => "Folders as rows below the scan",
-                });
+            let (name, tip) = match c {
+                Chart::Treemap => ("disk_usage.chart_treemap", "disk_usage.chart_treemap_tip"),
+                Chart::Sunburst => ("disk_usage.chart_sunburst", "disk_usage.chart_sunburst_tip"),
+                Chart::Flame => ("disk_usage.chart_flame", "disk_usage.chart_flame_tip"),
+            };
+            ui.selectable_value(&mut settings.chart, c, tr(name))
+                .on_hover_text(tr(tip));
         }
         ui.separator();
-        ui.menu_button("Chart options", |ui| {
-            ui.checkbox(&mut settings.chart_free, "Show free space")
-                .on_hover_text("Each drive's free space as a tile");
-            ui.checkbox(&mut settings.chart_unknown, "Show unknown space")
-                .on_hover_text("Space in use that the scan did not find, as a tile");
+        ui.menu_button(tr("disk_usage.chart_options"), |ui| {
+            ui.checkbox(&mut settings.chart_free, tr("disk_usage.show_free"))
+                .on_hover_text(tr("disk_usage.show_free_tip"));
+            ui.checkbox(&mut settings.chart_unknown, tr("disk_usage.show_unknown"))
+                .on_hover_text(tr("disk_usage.show_unknown_tip"));
             ui.separator();
             options_ui(ui, &mut settings.chart_options);
         });
         if host.view.root != 0 {
             if ui
-                .button("⏶ Zoom out")
-                .on_hover_text("Backspace or the mouse's back button")
+                .button(tr("disk_usage.zoom_out"))
+                .on_hover_text(tr("disk_usage.zoom_out_tip"))
                 .clicked()
             {
                 host.view.zoom_out();
@@ -287,7 +287,7 @@ pub fn show(
         }
     });
     if host.built.is_none() {
-        ui.centered_and_justified(|ui| ui.weak("Laying out the chart…"));
+        ui.centered_and_justified(|ui| ui.weak(tr("disk_usage.laying_out")));
         return None;
     }
     // The tree list's cursor and the file types list's selection show in the chart.

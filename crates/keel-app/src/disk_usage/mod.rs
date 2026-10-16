@@ -28,6 +28,7 @@ pub mod ui;
 
 pub use model::{Column, FileType, Model};
 
+use crate::i18n::tr;
 use keel_vfs::du::{self, NodeId, Root, ScanHandle, ScanOptions, Tree};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -78,12 +79,12 @@ impl Tab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Tree => "Tree",
-            Self::Largest => "Largest files",
-            Self::Duplicates => "Duplicates",
-            Self::Search => "Search",
-            Self::Storage => "Storage analytics",
-            Self::Permissions => "Permissions",
+            Self::Tree => tr("disk_usage.tab_tree"),
+            Self::Largest => tr("disk_usage.tab_largest"),
+            Self::Duplicates => tr("disk_usage.tab_duplicates"),
+            Self::Search => tr("disk_usage.tab_search"),
+            Self::Storage => tr("disk_usage.tab_storage"),
+            Self::Permissions => tr("disk_usage.tab_permissions"),
         }
     }
 }
@@ -116,9 +117,9 @@ impl Layout {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Tree and types above the treemap",
-            Self::TreemapLeft => "Treemap on the left",
-            Self::ListsOnly => "Lists only",
+            Self::Classic => tr("disk_usage.layout_classic"),
+            Self::TreemapLeft => tr("disk_usage.layout_treemap_left"),
+            Self::ListsOnly => tr("disk_usage.layout_lists_only"),
         }
     }
 }
@@ -219,10 +220,10 @@ impl ExportKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Items => "Items…",
-            Self::FileTypes => "File types…",
-            Self::Largest => "Largest files…",
-            Self::Report => "HTML report…",
+            Self::Items => tr("disk_usage.export_items"),
+            Self::FileTypes => tr("disk_usage.export_file_types"),
+            Self::Largest => tr("disk_usage.export_largest"),
+            Self::Report => tr("disk_usage.export_report"),
         }
     }
 
@@ -449,7 +450,7 @@ impl DiskUsage {
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
                 Err(TryRecvError::Disconnected) => {
                     self.scan = None;
-                    self.error = Some("The scan stopped unexpectedly".into());
+                    self.error = Some(tr("disk_usage.scan_stopped").into());
                 }
             }
         }
@@ -477,12 +478,15 @@ impl DiskUsage {
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    Err(anyhow::anyhow!("The export stopped unexpectedly"))
+                    Err(anyhow::anyhow!(tr("disk_usage.export_stopped").to_owned()))
                 }
             };
             match result {
-                Ok(()) => self.message = Some(format!("Saved {name}")),
-                Err(e) => self.error = Some(format!("Could not export: {e:#}")),
+                Ok(()) => self.message = Some(tr("disk_usage.saved").replace("{name}", name)),
+                Err(e) => {
+                    self.error =
+                        Some(tr("disk_usage.export_failed").replace("{error}", &format!("{e:#}")))
+                }
             }
             self.exporting = None;
             ctx.request_repaint();

@@ -1,6 +1,7 @@
 //! The **Select drives** dialog: all local drives, some drives (each with its used and
 //! free space; double-click scans that one), or one or more folders.
 
+use crate::i18n::tr;
 use crate::sidebar::Drive;
 use humansize::{format_size, DECIMAL};
 use keel_vfs::du::Root;
@@ -79,9 +80,11 @@ impl Picker {
     fn browse(&mut self, ctx: &egui::Context) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        // The dialog opens on a worker, which reads English: take the title here.
+        let title = tr("disk_usage.picker_dialog");
         crate::worker::spawn("keel-du-pick", move || {
-            let picked = crate::platform::file_dialog("Folders to scan", |d| d.pick_folders())
-                .unwrap_or_default();
+            let picked =
+                crate::platform::file_dialog(title, |d| d.pick_folders()).unwrap_or_default();
             let _ = tx.send(picked);
             ctx.request_repaint();
         });
@@ -99,14 +102,19 @@ impl Picker {
         let mut answer = None;
         let modal = egui::Modal::new(egui::Id::new("keel-du-picker")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading("Select drives");
+            ui.heading(tr("disk_usage.select_drives"));
             ui.add_space(4.0);
-            ui.radio_value(&mut self.choice, Choice::AllLocal, "All local drives");
-            ui.radio_value(&mut self.choice, Choice::Drives, "Individual drives");
+            ui.radio_value(
+                &mut self.choice,
+                Choice::AllLocal,
+                tr("disk_usage.all_local_drives"),
+            );
+            let individual = tr("disk_usage.individual_drives");
+            ui.radio_value(&mut self.choice, Choice::Drives, individual);
             let drives_on = self.choice == Choice::Drives;
             ui.indent("keel-du-drives", |ui| {
                 if self.drives.is_empty() {
-                    ui.weak("No drives found");
+                    ui.weak(tr("disk_usage.no_drives"));
                 }
                 let mut scan_one = None;
                 for (path, text, free, total, ticked) in self.drives.iter_mut() {
@@ -130,31 +138,34 @@ impl Picker {
                                         accent
                                     }),
                             );
-                            ui.weak(format!(
-                                "{} free of {}",
-                                format_size(*free, DECIMAL),
-                                format_size(*total, DECIMAL)
-                            ));
+                            ui.weak(
+                                (tr("disk_usage.free_of"))
+                                    .replace("{free}", &format_size(*free, DECIMAL))
+                                    .replace("{total}", &format_size(*total, DECIMAL)),
+                            );
                         }
                     })
                     .response
-                    .on_hover_text(format!("Double-click to scan {}", path.display()));
+                    .on_hover_text(
+                        tr("disk_usage.double_click_scan")
+                            .replace("{path}", &path.display().to_string()),
+                    );
                 }
                 if let Some(path) = scan_one {
                     answer = Some(Answer::Scan(vec![Root::Path(path)]));
                 }
                 if !drives_on && self.drives.iter().any(|d| d.4) {
-                    ui.weak("Choose Individual drives to scan the ticked ones");
+                    ui.weak(tr("disk_usage.choose_individual"));
                 }
             });
-            ui.radio_value(&mut self.choice, Choice::Folders, "Folders");
+            ui.radio_value(&mut self.choice, Choice::Folders, tr("disk_usage.folders"));
             ui.indent("keel-du-folders", |ui| {
                 let mut remove = None;
                 for (i, f) in self.folders.iter().enumerate() {
                     ui.horizontal(|ui| {
                         if ui
                             .small_button("×")
-                            .on_hover_text("Remove from the list")
+                            .on_hover_text(tr("disk_usage.remove_from_list"))
                             .clicked()
                         {
                             remove = Some(i);
@@ -168,7 +179,7 @@ impl Picker {
                 ui.horizontal(|ui| {
                     let idle = self.browsing.is_none();
                     if ui
-                        .add_enabled(idle, egui::Button::new("Add folders…"))
+                        .add_enabled(idle, egui::Button::new(tr("disk_usage.add_folders")))
                         .clicked()
                     {
                         self.browse(ui.ctx());
@@ -181,12 +192,13 @@ impl Picker {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let roots = self.roots();
-                let scan = ui.add_enabled(!roots.is_empty(), egui::Button::new("Scan"));
+                let scan =
+                    ui.add_enabled(!roots.is_empty(), egui::Button::new(tr("disk_usage.scan")));
                 crate::a11y::first_focus(&scan);
                 if scan.clicked() {
                     answer = Some(Answer::Scan(roots));
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr("disk_usage.cancel")).clicked() {
                     answer = Some(Answer::Cancel);
                 }
             });
