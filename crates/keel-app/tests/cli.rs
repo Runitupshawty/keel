@@ -1072,6 +1072,43 @@ fn du_refuses_two_outputs_that_differ_only_by_dot_dot() {
     assert!(!out.path().join("x.csv").exists());
 }
 
+/// On macOS `café.csv` spelled NFC and NFD is one file: refused up front when it exists,
+/// and the second write is refused (not a silent overwrite) when the first one made it.
+#[cfg(target_os = "macos")]
+#[test]
+fn du_refuses_two_outputs_that_differ_only_by_unicode_form() {
+    let env = env();
+    let out = tempfile::tempdir().unwrap();
+    let (nfc, nfd) = (
+        out.path().join("caf\u{e9}.csv"),
+        out.path().join("cafe\u{301}.csv"),
+    );
+    let root = s(env.files.path());
+    let (x, y) = (s(&nfc), s(&nfd));
+    let args = [
+        "du",
+        "--scan",
+        &root,
+        "--save-to",
+        &x,
+        "--save-types-to",
+        &y,
+    ];
+    let run = env.run(&args);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert!(err.contains("is the same file as"), "{err}");
+    let names = std::fs::read_dir(out.path()).unwrap().count();
+    assert_eq!(names, 1);
+    let first = std::fs::read_to_string(&nfc).unwrap();
+    // Now it exists: both names resolve to it, so nothing is written at all.
+    let run = env.run(&args);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "{err}");
+    assert!(err.contains("two outputs name the same file"), "{err}");
+    assert_eq!(std::fs::read_to_string(&nfc).unwrap(), first);
+}
+
 #[test]
 fn du_saves_permissions_as_json() {
     let env = env();

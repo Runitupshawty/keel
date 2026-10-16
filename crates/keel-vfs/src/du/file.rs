@@ -25,7 +25,7 @@ use super::{
 use anyhow::{Context, Result};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -179,19 +179,9 @@ pub fn save_to(tree: &Tree, w: impl Write, compress: bool) -> Result<()> {
 }
 
 /// Saves `tree` to `path` (gzip-compressed unless `compress` is false), replacing it in
-/// one step.
+/// one step: an existing file keeps its mode and a link keeps pointing at it.
 pub fn save(tree: &Tree, path: &Path, compress: bool) -> Result<()> {
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    let tmp = tempfile::NamedTempFile::new_in(dir)
-        .with_context(|| format!("cannot write in {}", dir.display()))?;
-    save_to(tree, BufWriter::new(tmp.as_file()), compress)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(())
+    super::export::atomic_write(path, |w| save_to(tree, w, compress))
 }
 
 /// Reads a scan saved by [`save`] (compressed or not).

@@ -705,8 +705,10 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
     };
 
     let mut results: Vec<(&str, &PathBuf, anyhow::Result<()>)> = Vec::new();
+    let mut seen = Vec::new();
     if let Some(file) = &a.save {
-        results.push(("scan", file, du::save(&tree, file, true)));
+        let saved = write_once(&mut seen, file, || du::save(&tree, file, true));
+        results.push(("scan", file, saved));
     }
     let options = export::Options {
         bom: a.bom,
@@ -714,7 +716,8 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
         size_on_disk: a.size_on_disk,
     };
     for &(list, path, what) in &exports {
-        results.push((what, path, export::save(&tree, list, options, path)));
+        let saved = write_once(&mut seen, path, || export::save(&tree, list, options, path));
+        results.push((what, path, saved));
     }
     let bom = |w: &mut dyn std::io::Write| -> std::io::Result<()> {
         if a.bom {
@@ -736,15 +739,17 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
             &handle,
         );
         drop(ticker);
-        let saved = export::atomic_write(path, |w| {
-            match format {
-                export::Format::Csv => {
-                    bom(w)?;
-                    duplicates::write_csv(&found, w)?;
+        let saved = write_once(&mut seen, path, || {
+            export::atomic_write(path, |w| {
+                match format {
+                    export::Format::Csv => {
+                        bom(w)?;
+                        duplicates::write_csv(&found, w)?;
+                    }
+                    export::Format::Json => duplicates::write_json(&found, w)?,
                 }
-                export::Format::Json => duplicates::write_json(&found, w)?,
-            }
-            Ok(())
+                Ok(())
+            })
         });
         if saved.is_ok() {
             duplicates_summary = Some(json!({
@@ -770,15 +775,17 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
         let ticker = (!a.quiet).then(|| Ticker::start(&handle)).flatten();
         let found = permissions::scan(&tree, true, &handle);
         drop(ticker);
-        let saved = export::atomic_write(path, |w| {
-            match format {
-                export::Format::Csv => {
-                    bom(w)?;
-                    permissions::write_csv(&found, w)?;
+        let saved = write_once(&mut seen, path, || {
+            export::atomic_write(path, |w| {
+                match format {
+                    export::Format::Csv => {
+                        bom(w)?;
+                        permissions::write_csv(&found, w)?;
+                    }
+                    export::Format::Json => permissions::write_json(&found, w)?,
                 }
-                export::Format::Json => permissions::write_json(&found, w)?,
-            }
-            Ok(())
+                Ok(())
+            })
         });
         results.push(("permissions", path, saved));
     }
@@ -788,7 +795,7 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
             top: a.top.unwrap_or(20),
             ..options
         };
-        let saved = report::save(&tree, options, file);
+        let saved = write_once(&mut seen, file, || report::save(&tree, options, file));
         if saved.is_ok() && a.mail {
             mail = Some(report::mailto(&tree, file));
         }
@@ -857,20 +864,65 @@ fn du_scan(a: DuArgs, json: bool, out: &mut Out) -> Result<i32, Fail> {
     Ok(OK)
 }
 
-/// The file an output path names, for spotting two outputs that are one file: `..`
-/// resolved through the real parent folder, and case folded where disks usually ignore it.
+/// Runs `write` for one du output unless an output written earlier in this run is already
+/// that file: two spellings [`output_key`] could not see were one (NFC and NFD names on
+/// macOS, hard links made meanwhile). `seen` holds each written file's identity.
+fn write_once(
+    seen: &mut Vec<(u64, u64, std::path::PathBuf)>,
+    path: &std::path::Path,
+    write: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        if let Some((dev, ino)) = id(path) {
+            if let Some((.., earlier)) = seen.iter().find(|s| (s.0, s.1) == (dev, ino)) {
+                anyhow::bail!("is the same file as {}", earlier.display());
+            }
+        }
+        write()?;
+        if let Some((dev, ino)) = id(path) {
+            seen.push((dev, ino, path.to_path_buf()));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = seen;
+        write()
+    }
+}
+
+/// The file an output path names, for spotting two outputs that are one file: an existing
+/// file by its identity (so links, hard links and any spelling the disk resolves match),
+/// else `..` resolved through the real parent folder (or a link's full target), and case
+/// folded where disks usually ignore it.
 fn output_key(p: &std::path::Path) -> String {
+    #[cfg(unix)]
+    if let Ok(m) = std::fs::metadata(p) {
+        use std::os::unix::fs::MetadataExt;
+        return format!("inode:{}:{}", m.dev(), m.ino());
+    }
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    let key = match (abs.parent(), abs.file_name()) {
-        (Some(dir), Some(name)) => dir
+    let is_link = p
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink());
+    // A dangling link keeps the path key: atomic_write replaces the link itself then.
+    let target = is_link.then(|| std::fs::canonicalize(p).ok()).flatten();
+    let key = match (target, abs.parent(), abs.file_name()) {
+        (Some(target), ..) => target,
+        (None, Some(dir), Some(name)) => dir
             .canonicalize()
             .unwrap_or_else(|_| dir.to_path_buf())
             .join(name),
         _ => abs,
     };
     let key = key.to_string_lossy().into_owned();
-    // shortcut: assumes the default case-blind disks on Windows and macOS; a case-sensitive
-    // APFS volume gets a false "same file" refusal, upgrade by probing the folder if it bites.
+    // shortcut: new files on Windows are matched by path with case folded only (no
+    // identity check, no Unicode normalization); write_once catches the rest on unix. It
+    // assumes the default case-blind disks on Windows and macOS; a case-sensitive APFS
+    // volume gets a false "same file" refusal, upgrade by probing the folder if it bites.
     if cfg!(any(windows, target_os = "macos")) {
         key.to_lowercase()
     } else {
@@ -2047,6 +2099,27 @@ mod etp_tests {
 #[cfg(test)]
 mod du_tests {
     use super::output_key;
+
+    #[cfg(unix)]
+    #[test]
+    fn output_key_follows_a_symlinked_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |p: &str| output_key(&dir.path().join(p));
+        std::fs::write(dir.path().join("a.csv"), "").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("a.csv"), dir.path().join("b.csv")).unwrap();
+        assert_eq!(key("a.csv"), key("b.csv"));
+        assert_ne!(key("a.csv"), key("c.csv"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_key_matches_one_file_by_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |p: &str| output_key(&dir.path().join(p));
+        std::fs::write(dir.path().join("a.csv"), "").unwrap();
+        std::fs::hard_link(dir.path().join("a.csv"), dir.path().join("h.csv")).unwrap();
+        assert_eq!(key("a.csv"), key("h.csv"));
+    }
 
     #[test]
     fn output_key_folds_case_and_dot_dot() {
