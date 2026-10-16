@@ -673,3 +673,78 @@ path = "/srv/docs"
     clear_login(&store, "p").unwrap();
     assert!(login(&store, "p").unwrap().is_none());
 }
+
+#[test]
+fn sign_in_has_a_deadline_even_with_noops() {
+    let f = start(false, |c, _| c.login_wait = Duration::from_secs(1));
+    let (mut raw, _) = Raw::connect(f.addr);
+    let began = Instant::now();
+    // NOOPs before the deadline do not extend it; nothing is sent after it.
+    let mut last = String::new();
+    for _ in 0..3 {
+        last = raw.cmd("NOOP");
+        if !last.starts_with("200") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    if last.starts_with("200") {
+        last = raw.read();
+    }
+    assert_eq!(last, "421 Timeout.");
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert_eq!(raw.read(), "", "closed");
+    // A drip of bytes inside one line does not pass the deadline either.
+    let (mut raw, _) = Raw::connect(f.addr);
+    let began = Instant::now();
+    for b in b"NOO" {
+        raw.w.write_all(&[*b]).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    assert_eq!(raw.read(), "421 Timeout.");
+    assert!(began.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn a_signed_in_client_is_not_cut_by_the_sign_in_deadline() {
+    let f = start(false, |c, _| c.login_wait = Duration::from_millis(500));
+    let (mut raw, _) = Raw::connect(f.addr);
+    raw.login();
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(raw.cmd("NOOP").starts_with("200"));
+}
+
+#[test]
+fn pasv_works_for_ipv4_clients_on_a_dual_stack_bind() {
+    if TcpListener::bind("[::]:0").is_err() {
+        eprintln!("no IPv6 on this machine: skipped");
+        return;
+    }
+    let f = start(false, |c, _| {
+        c.bind = "[::]:0".parse().unwrap();
+        c.allow_unencrypted = true;
+    });
+    let (mut raw, _) = Raw::connect(SocketAddr::from(([127, 0, 0, 1], f.addr.port())));
+    raw.login();
+    let r = raw.cmd("PASV");
+    assert!(r.starts_with("227"), "{r}");
+    let nums: Vec<u16> = r
+        .split(['(', ')'])
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    assert_eq!(nums[..4], [127, 0, 0, 1]);
+    let port = nums[4] << 8 | nums[5];
+    let first = raw.cmd("LIST");
+    assert!(first.starts_with("150"), "{first}");
+    let mut data = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut bytes = Vec::new();
+    data.read_to_end(&mut bytes).unwrap();
+    assert!(raw.read().starts_with("226"));
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("media"),
+        "{bytes:?}"
+    );
+}

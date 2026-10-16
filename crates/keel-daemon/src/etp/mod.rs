@@ -55,7 +55,7 @@ pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_PER_IP: usize = 8;
 /// Failed sign-ins before the connection is closed.
 pub const MAX_FAILED_LOGINS: u32 = 3;
-/// How long a connection may wait between commands before signing in, and after.
+/// How long a connection has to sign in (in all), and may wait between commands after.
 const LOGIN_WAIT: Duration = Duration::from_secs(30);
 const IDLE_WAIT: Duration = Duration::from_secs(300);
 /// How long a client has to open the data connection, and to take each part of a transfer.
@@ -81,6 +81,8 @@ pub struct Config {
     /// `require_tls` (default true when TLS is configured): sign-in and transfers only
     /// over TLS.
     pub require_tls: bool,
+    /// How long a connection has to sign in: `LOGIN_WAIT` (not in config.toml; tests set it).
+    pub login_wait: Duration,
 }
 
 impl Default for Config {
@@ -95,6 +97,7 @@ impl Default for Config {
             allow_unencrypted: false,
             tls: None,
             require_tls: false,
+            login_wait: LOGIN_WAIT,
         }
     }
 }
@@ -334,10 +337,12 @@ pub fn serve(
                     Ok(p) => p,
                     Err(_) => continue,
                 };
-                let ip_slot = if peer.ip().is_loopback() {
+                // An IPv4 client on a dual-stack bind shows as ::ffff:a.b.c.d.
+                let ip = peer.ip().to_canonical();
+                let ip_slot = if ip.is_loopback() {
                     None
                 } else {
-                    match IpSlot::take(&per_ip, peer.ip()) {
+                    match IpSlot::take(&per_ip, ip) {
                         Some(s) => Some(s),
                         None => {
                             let _ = (&stream).write_all(b"421 Too many connections.\r\n");
@@ -462,6 +467,8 @@ struct Session<'a> {
     local: SocketAddr,
     user: Option<String>,
     logged_in: bool,
+    /// When a connection that has not signed in is closed.
+    login_deadline: Instant,
     failures: u32,
     tls: bool,
     private_data: bool,
@@ -490,6 +497,7 @@ fn session(srv: &Server, tcp: TcpStream, peer: SocketAddr) -> Result<()> {
         local,
         user: None,
         logged_in: false,
+        login_deadline: Instant::now() + srv.cfg.login_wait,
         failures: 0,
         tls: false,
         private_data: false,
@@ -504,8 +512,9 @@ fn session(srv: &Server, tcp: TcpStream, peer: SocketAddr) -> Result<()> {
             let _ = s.reply("421 The server is shutting down.");
             break;
         }
-        let wait = if s.logged_in { IDLE_WAIT } else { LOGIN_WAIT };
-        s.ctrl.get_ref().tcp().set_read_timeout(Some(wait))?;
+        if s.logged_in {
+            s.ctrl.get_ref().tcp().set_read_timeout(Some(IDLE_WAIT))?;
+        }
         let line = match s.read_line() {
             Ok(Some(l)) => l,
             Ok(None) => break,
@@ -553,17 +562,47 @@ fn session(srv: &Server, tcp: TcpStream, peer: SocketAddr) -> Result<()> {
 impl Session<'_> {
     /// One command line, without its line break; None at the end of the connection;
     /// `InvalidData` when it is longer than `proto::MAX_LINE`. Telnet interrupt bytes in
-    /// front (sent before `ABOR`) are skipped.
+    /// front (sent before `ABOR`) are skipped. Before sign-in, `TimedOut` once
+    /// `login_deadline` passes, however slowly the line arrives.
     fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut buf = Vec::new();
-        let limit = proto::MAX_LINE as u64 + 2;
-        let n = (&mut self.ctrl)
-            .take(limit + 1)
-            .read_until(b'\n', &mut buf)?;
-        if n == 0 {
+        let limit = proto::MAX_LINE + 2;
+        loop {
+            if !self.logged_in {
+                let left = self
+                    .login_deadline
+                    .saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                // shortcut: under TLS one read may take several socket reads, each up to
+                // `left`, so a drip inside one TLS record can stretch the deadline; wrap the
+                // socket in a deadline-aware reader if that matters.
+                self.ctrl.get_ref().tcp().set_read_timeout(Some(left))?;
+            }
+            let avail = match self.ctrl.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if avail.is_empty() {
+                break;
+            }
+            let room = (limit + 1 - buf.len()).min(avail.len());
+            let (n, done) = match avail[..room].iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (room, false),
+            };
+            buf.extend_from_slice(&avail[..n]);
+            self.ctrl.consume(n);
+            if done || buf.len() > limit {
+                break;
+            }
+        }
+        if buf.is_empty() {
             return Ok(None);
         }
-        if buf.last() != Some(&b'\n') && n as u64 > limit {
+        if buf.last() != Some(&b'\n') && buf.len() > limit {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
         }
         while matches!(buf.last(), Some(b'\n' | b'\r')) {
@@ -801,6 +840,9 @@ impl Session<'_> {
         self.ctrl = BufReader::new(Stream::accept(tcp, &config)?);
         self.tls = true;
         // RFC 4217: the security exchange starts the session over.
+        if self.logged_in {
+            self.login_deadline = Instant::now() + self.srv.cfg.login_wait;
+        }
         self.user = None;
         self.logged_in = false;
         Ok(Flow::Go)
@@ -861,7 +903,8 @@ impl Session<'_> {
         if extended && !matches!(arg, "" | "1" | "2") {
             return self.reply("522 Network protocol not supported, use (1,2)");
         }
-        let ip = self.local.ip();
+        // An IPv4 client on a dual-stack bind talks to ::ffff:a.b.c.d.
+        let ip = self.local.ip().to_canonical();
         if !extended && !ip.is_ipv4() {
             return self.reply("500 PASV is not available over IPv6: use EPSV.");
         }
@@ -903,7 +946,9 @@ impl Session<'_> {
         let tcp = loop {
             match listener.accept() {
                 // Another address connecting first (port theft) is dropped.
-                Ok((s, from)) if from.ip() == self.peer.ip() => break Some(s),
+                Ok((s, from)) if from.ip().to_canonical() == self.peer.ip().to_canonical() => {
+                    break Some(s)
+                }
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
