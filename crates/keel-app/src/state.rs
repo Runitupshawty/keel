@@ -2848,13 +2848,14 @@ impl AppState {
             Action::ConvertImages {
                 src,
                 format,
+                quality,
                 turn,
                 flip,
                 max,
             } => {
                 self.undo.refuse("image conversion");
                 self.jobs
-                    .convert_images(src, format, turn, flip, max, self.tx.clone());
+                    .convert_images(src, format, quality, turn, flip, max, self.tx.clone());
             }
             Action::ConvertVideo => {
                 let paths = self.target_paths(p);

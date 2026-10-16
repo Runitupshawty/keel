@@ -4,6 +4,7 @@ use crate::a11y::Named as _;
 use crate::i18n::tr;
 use crate::keys::Action;
 use anyhow::{Context, Result};
+use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use keel_vfs::{Progress, VPath};
 use std::fs::OpenOptions;
@@ -33,6 +34,34 @@ impl Format {
             Self::Jpeg => "jpg",
             Self::WebP => "webp",
         }
+    }
+}
+
+/// JPEG compression: a smaller file or a better picture. PNG and WebP ignore it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum JpegQuality {
+    Smaller,
+    /// The image crate's own default, so these files match earlier conversions.
+    #[default]
+    Standard,
+    Better,
+}
+
+impl JpegQuality {
+    fn value(self) -> u8 {
+        match self {
+            Self::Smaller => 55,
+            Self::Standard => 75,
+            Self::Better => 90,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        tr(match self {
+            Self::Smaller => "image_convert.quality_smaller",
+            Self::Standard => "image_convert.quality_standard",
+            Self::Better => "image_convert.quality_better",
+        })
     }
 }
 
@@ -86,6 +115,7 @@ pub fn supported(path: &VPath) -> bool {
 pub struct ConvertDialog {
     src: Vec<PathBuf>,
     format: Format,
+    quality: JpegQuality,
     turn: Turn,
     flip: Flip,
     max: String,
@@ -97,6 +127,7 @@ impl ConvertDialog {
         Self {
             src,
             format: Format::Png,
+            quality: JpegQuality::default(),
             turn: Turn::None,
             flip: Flip::None,
             max: String::new(),
@@ -117,6 +148,7 @@ impl ConvertDialog {
         Ok(Action::ConvertImages {
             src: self.src.clone(),
             format: self.format,
+            quality: self.quality,
             turn: self.turn,
             flip: self.flip,
             max,
@@ -138,6 +170,19 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             ui.radio_value(&mut d.format, f, label);
         }
     });
+    if d.format == Format::Jpeg {
+        ui.label(tr("image_convert.quality"))
+            .on_hover_text(tr("image_convert.quality_hover"));
+        ui.horizontal(|ui| {
+            for q in [
+                JpegQuality::Smaller,
+                JpegQuality::Standard,
+                JpegQuality::Better,
+            ] {
+                ui.radio_value(&mut d.quality, q, q.label());
+            }
+        });
+    }
     ui.label(tr("image_convert.turn"));
     ui.horizontal(|ui| {
         for (key, t) in [
@@ -180,9 +225,11 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     src: &[PathBuf],
     format: Format,
+    quality: JpegQuality,
     turn: Turn,
     flip: Flip,
     max: Option<u32>,
@@ -289,7 +336,12 @@ pub fn run(
         report(progress.clone());
         let result = (|| -> Result<()> {
             let mut writer = BufWriter::new(file);
-            decoded.write_to(&mut writer, format.encoding())?;
+            if format == Format::Jpeg {
+                let encoder = JpegEncoder::new_with_quality(&mut writer, quality.value());
+                decoded.write_with_encoder(encoder)?;
+            } else {
+                decoded.write_to(&mut writer, format.encoding())?;
+            }
             writer.flush()?;
             check()?;
             std::fs::rename(&partial, &output)?;
@@ -345,6 +397,7 @@ mod tests {
         run(
             &[src],
             Format::Png,
+            JpegQuality::Standard,
             Turn::None,
             Flip::None,
             Some(10),
@@ -371,6 +424,7 @@ mod tests {
         run(
             &[src.to_path_buf()],
             Format::Png,
+            JpegQuality::Standard,
             turn,
             flip,
             max,
@@ -441,6 +495,7 @@ mod tests {
             run(
                 std::slice::from_ref(&src),
                 format,
+                JpegQuality::Standard,
                 Turn::None,
                 Flip::None,
                 Some(8),
@@ -478,6 +533,7 @@ mod tests {
         let error = run(
             &[good, bad],
             Format::WebP,
+            JpegQuality::Standard,
             Turn::None,
             Flip::None,
             None,
@@ -501,6 +557,7 @@ mod tests {
             assert!(run(
                 std::slice::from_ref(&src),
                 Format::WebP,
+                JpegQuality::Standard,
                 Turn::None,
                 Flip::None,
                 max,
@@ -528,6 +585,7 @@ mod tests {
         run(
             std::slice::from_ref(&src),
             Format::WebP,
+            JpegQuality::Standard,
             Turn::None,
             Flip::None,
             Some(20),
@@ -541,6 +599,7 @@ mod tests {
         assert!(run(
             &[src],
             Format::WebP,
+            JpegQuality::Standard,
             Turn::None,
             Flip::None,
             None,
@@ -575,6 +634,7 @@ mod tests {
             run(
                 std::slice::from_ref(src),
                 Format::Png,
+                JpegQuality::Standard,
                 Turn::None,
                 Flip::None,
                 None,
@@ -602,6 +662,7 @@ mod tests {
         run(
             std::slice::from_ref(&src),
             Format::Jpeg,
+            JpegQuality::Standard,
             Turn::None,
             Flip::None,
             None,
@@ -630,6 +691,7 @@ mod tests {
         run(
             std::slice::from_ref(&src),
             Format::WebP,
+            JpegQuality::Standard,
             Turn::None,
             Flip::None,
             None,
@@ -656,6 +718,7 @@ mod tests {
         let error = run(
             std::slice::from_ref(&src),
             Format::WebP,
+            JpegQuality::Standard,
             Turn::None,
             Flip::None,
             None,
@@ -666,6 +729,87 @@ mod tests {
         assert!(format!("{error:#}").contains("earlier run"), "{error:#}");
         assert_eq!(std::fs::read(&partial).unwrap(), b"old");
         assert!(!dir.path().join("pic.webp").exists());
+    }
+
+    /// A 256x256 picture of pseudo-random pixels, which JPEG cannot squeeze much.
+    fn noisy_png(dir: &std::path::Path) -> PathBuf {
+        let src = dir.join("noise.png");
+        let mut seed = 0x2545_f491_u32;
+        image::RgbImage::from_fn(256, 256, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, _] = seed.to_le_bytes();
+            image::Rgb([r, g, b])
+        })
+        .save(&src)
+        .unwrap();
+        src
+    }
+
+    fn jpeg_bytes(src: &std::path::Path, quality: JpegQuality) -> Vec<u8> {
+        run(
+            &[src.to_path_buf()],
+            Format::Jpeg,
+            quality,
+            Turn::None,
+            Flip::None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = src.with_extension("jpg");
+        let bytes = std::fs::read(&out).unwrap();
+        std::fs::remove_file(out).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn jpeg_quality_changes_the_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = noisy_png(dir.path());
+        let smaller = jpeg_bytes(&src, JpegQuality::Smaller);
+        let better = jpeg_bytes(&src, JpegQuality::Better);
+        assert!(
+            smaller.len() < better.len(),
+            "{} vs {}",
+            smaller.len(),
+            better.len()
+        );
+        for bytes in [smaller, better] {
+            let img = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((img.width(), img.height()), (256, 256));
+        }
+    }
+
+    #[test]
+    fn standard_jpeg_quality_matches_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = noisy_png(dir.path());
+        let mut expected = std::io::Cursor::new(Vec::new());
+        image::open(&src)
+            .unwrap()
+            .to_rgb8()
+            .write_to(&mut expected, image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(
+            jpeg_bytes(&src, JpegQuality::Standard),
+            expected.into_inner()
+        );
+    }
+
+    #[test]
+    fn dialog_action_carries_the_quality() {
+        let mut d = ConvertDialog::new(vec![PathBuf::from("a.png")]);
+        let quality = |d: &ConvertDialog| match d.action().unwrap() {
+            Action::ConvertImages { quality, .. } => quality,
+            _ => unreachable!(),
+        };
+        assert_eq!(quality(&d), JpegQuality::Standard);
+        d.format = Format::Jpeg;
+        d.quality = JpegQuality::Better;
+        assert_eq!(quality(&d), JpegQuality::Better);
     }
 
     #[test]
