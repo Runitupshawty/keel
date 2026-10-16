@@ -902,3 +902,115 @@ fn fixing_a_filter_clears_its_error() {
     du.poll(&ctx, &settings);
     assert_eq!(du.error.as_deref(), Some("The scan stopped"));
 }
+
+/// Polls until the window's scan or refresh is done.
+fn wait(du: &mut DiskUsage) {
+    let (ctx, settings) = (egui::Context::default(), DuSettings::default());
+    for _ in 0..500 {
+        du.poll(&ctx, &settings);
+        if du.scanning().is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the scan did not finish");
+}
+
+/// The window with the fixture scanned and the cursor on `rel`.
+fn scanned_at(dir: &Path, rel: &str) -> DiskUsage {
+    let mut du = DiskUsage::default();
+    du.start(vec![Root::Path(dir.into())]);
+    wait(&mut du);
+    let m = du.model.as_mut().expect("scan finished");
+    let at = id(m, dir, rel);
+    m.reveal(at);
+    du
+}
+
+#[test]
+fn refresh_selected_updates_a_folder_and_its_parents() {
+    let (dir, _) = fixture();
+    let mut du = scanned_at(dir.path(), "nested");
+    let size = |du: &DiskUsage, rel: Option<&str>| {
+        let m = du.model.as_ref().unwrap();
+        let at = rel.map_or(m.tree.roots()[0].node, |r| id(m, dir.path(), r));
+        m.tree.node(at).size
+    };
+    let (sub, top) = (size(&du, Some("nested")), size(&du, None));
+    let old_generation = du.generation;
+    let m = du.model.as_mut().unwrap();
+    m.toggle(id(m, dir.path(), "nested"));
+    std::fs::write(dir.path().join("nested/big.bin"), vec![0; 1 << 20]).unwrap();
+    du.refresh_selected();
+    assert!(du.scanning().is_some(), "runs as a scan does (Stop, Pause)");
+    assert!(du.model.is_some(), "the old tree stays shown");
+    wait(&mut du);
+    assert_eq!(du.error, None);
+    assert_eq!(size(&du, Some("nested")), sub + (1 << 20));
+    assert_eq!(size(&du, None), top + (1 << 20));
+    let m = du.model.as_ref().unwrap();
+    assert_eq!(m.cursor, Some(id(m, dir.path(), "nested")));
+    assert!(m
+        .rows
+        .iter()
+        .any(|r| r.0 == id(m, dir.path(), "nested/big.bin")));
+    assert!(du.generation > old_generation, "old metadata is dropped");
+    assert_eq!(du.roots, vec![Root::Path(dir.path().into())]);
+}
+
+#[test]
+fn refresh_of_a_removed_folder_moves_the_cursor_to_its_parent() {
+    let (dir, _) = fixture();
+    let mut du = scanned_at(dir.path(), "nested/deeper");
+    std::fs::remove_dir_all(dir.path().join("nested/deeper")).unwrap();
+    du.refresh_selected();
+    wait(&mut du);
+    assert_eq!(du.error, None);
+    let m = du.model.as_ref().unwrap();
+    assert!(m.tree.find(&dir.path().join("nested/deeper")).is_none());
+    assert_eq!(m.cursor, Some(id(m, dir.path(), "nested")));
+    assert_eq!(m.tree.node(id(m, dir.path(), "nested")).size, 30);
+}
+
+#[test]
+fn refresh_is_ignored_while_a_scan_runs() {
+    let (dir, _) = fixture();
+    let mut du = scanned_at(dir.path(), "nested");
+    du.rescan();
+    assert_eq!(du.refresh_target(), None);
+    du.refresh_selected();
+    assert!(du.scan.as_ref().is_some_and(|s| s.refresh.is_none()));
+    wait(&mut du);
+    assert!(du.refresh_target().is_some());
+}
+
+#[test]
+fn a_stopped_refresh_keeps_the_shown_scan() {
+    crate::i18n::set("en");
+    let (dir, _) = fixture();
+    let mut du = scanned_at(dir.path(), "nested");
+    let before = du.model.as_ref().map(|m| Arc::clone(&m.tree));
+    du.refresh_selected();
+    du.cancel();
+    wait(&mut du);
+    let m = du.model.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&m.tree, before.as_ref().unwrap()));
+    assert_eq!(
+        du.error.as_deref(),
+        Some("The refresh was stopped; the scan shown is unchanged")
+    );
+}
+
+#[test]
+fn refresh_selected_has_a_spanish_label() {
+    crate::i18n::set("es");
+    assert_eq!(
+        crate::i18n::tr("disk_usage.refresh_selected"),
+        "Actualizar la selección"
+    );
+    assert_ne!(
+        crate::i18n::tr("disk_usage.refresh_selected_tip"),
+        "Scan only the selected folder or file again (F5)"
+    );
+    crate::i18n::set("en");
+}
