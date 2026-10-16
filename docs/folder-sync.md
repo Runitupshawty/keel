@@ -1,14 +1,16 @@
 # Folder sync
 
-Folder sync keeps one local folder in step with another. This first slice only
-**previews**: it lists what a one-way copy or mirror from a source folder (SRC) to a
-destination folder (DST) would do. Nothing is written, copied or deleted yet; running the
-steps comes in a later slice. Two-way sync, archive and on-demand cache are not done.
+Folder sync keeps one local folder in step with another. `preview` lists what a one-way
+copy or mirror from a source folder (SRC) to a destination folder (DST) would do, and
+writes nothing. `run` carries out a copy: new and changed files go across, nothing is
+deleted (see [Running](#running)). Running a mirror, two-way sync, archive and on-demand
+cache are not done.
 
 ```sh
 keel folder-sync preview <SRC> <DST>            # copy mode
 keel folder-sync preview <SRC> <DST> --mirror   # mirror mode
 keel --json folder-sync preview <SRC> <DST>     # the preview as one JSON document
+keel folder-sync run <SRC> <DST>                # copy new and changed files
 ```
 
 ## Output
@@ -50,10 +52,37 @@ are shown with replacement characters.
 - Names match by exact bytes. On a disk that ignores case, `A.txt` and `a.txt` show as a
   copy (and in mirror mode a delete).
 
+## Running
+
+`keel folder-sync run <SRC> <DST>` makes a fresh copy-mode preview and runs it. Copy mode
+only: it never deletes and never overwrites a DST file that is newer (`keep newer` and
+`skip` steps are left alone). There is no mirror run yet.
+
+- Steps run in path order, so a folder is made before its files.
+- Each file is written to a temporary `.<name>.keel-sync-partial` in the destination
+  folder, given the source's modification time, then renamed over the DST file. A
+  failed or cancelled file leaves no temporary file behind.
+- Just before each file is written it is checked again: the source must still be a
+  regular file (links are never followed); for a new file the DST name must still be
+  free (a file that appeared since the preview is not overwritten, and is reported as a
+  failure); for an update the DST file must still be a regular file, not a link.
+- A step that fails is reported and the run goes on with the next one.
+
+```text
+mkdir   photos
+copied  photos/beach.jpg
+updated notes.txt
+1 copied, 1 updated (1.2 MB written), 0 failed
+```
+
+Failures go to standard error with the path and the reason. With `--json` the output is
+`{"copied": N, "updated": N, "folders": N, "bytes": N, "failed": [{"rel": ..., "error":
+...}]}`.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | The preview was listed. |
-| 1 | The preview failed. |
+| 0 | The preview was listed, or every step of the run was done. |
+| 1 | The preview or run failed, or at least one step of the run failed. |
 | 2 | Usage error, including folders that cannot be synced (missing, not folders, the same, or nested). |

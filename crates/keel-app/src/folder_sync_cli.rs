@@ -1,41 +1,68 @@
-//! `keel folder-sync preview <SRC> <DST> [--mirror]` (Backlog 8, first slice): what a
-//! one-way copy or mirror between two local folders would do, through
-//! `keel_vfs::folder_sync`. Nothing is written. Names are shown with control characters
-//! escaped.
+//! `keel folder-sync preview <SRC> <DST> [--mirror]` (Backlog 8): what a one-way copy or
+//! mirror between two local folders would do, through `keel_vfs::folder_sync`; nothing is
+//! written. `keel folder-sync run <SRC> <DST>` runs the copy (new and changed files, never
+//! a delete). Names are shown with control characters escaped.
 
 use crate::cli::FolderSyncCmd;
 use crate::commands::{FAILED, OK, USAGE};
 use crate::recover_cli::shown;
 use humansize::{format_size, DECIMAL};
-use keel_vfs::folder_sync::{self, Mode, Preview, Refused, Step};
+use keel_vfs::folder_sync::{self, Applied, Mode, Preview, Refused, Step};
 use std::sync::atomic::AtomicBool;
 
 pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
-    let FolderSyncCmd::Preview { src, dst, mirror } = cmd;
-    let mode = if mirror { Mode::Mirror } else { Mode::Copy };
-    match folder_sync::preview(&src, &dst, mode, &AtomicBool::new(false)) {
-        Ok(p) if json => match serde_json::to_string_pretty(&p) {
-            Ok(doc) => {
-                println!("{doc}");
-                OK
-            }
-            Err(e) => {
-                eprintln!("keel: {e}");
-                FAILED
-            }
-        },
-        Ok(p) => {
-            print!("{}", text(&p));
-            OK
+    let no = AtomicBool::new(false);
+    let (src, dst, mode, apply) = match cmd {
+        FolderSyncCmd::Preview { src, dst, mirror } => {
+            let mode = if mirror { Mode::Mirror } else { Mode::Copy };
+            (src, dst, mode, false)
         }
+        FolderSyncCmd::Run { src, dst } => (src, dst, Mode::Copy, true),
+    };
+    let done = folder_sync::preview(&src, &dst, mode, &no).and_then(|p| {
+        let applied = match apply {
+            true => Some(folder_sync::apply(&src, &dst, &p, &no)?),
+            false => None,
+        };
+        Ok((p, applied))
+    });
+    let (p, applied) = match done {
+        Ok(d) => d,
         Err(e) => {
             eprintln!("keel: {}", shown(&format!("{e:#}")));
-            if e.downcast_ref::<Refused>().is_some() {
+            return if e.downcast_ref::<Refused>().is_some() {
                 USAGE
             } else {
                 FAILED
+            };
+        }
+    };
+    if json {
+        let doc = match &applied {
+            Some(a) => serde_json::to_string_pretty(a),
+            None => serde_json::to_string_pretty(&p),
+        };
+        match doc {
+            Ok(doc) => println!("{doc}"),
+            Err(e) => {
+                eprintln!("keel: {e}");
+                return FAILED;
             }
         }
+    } else if let Some(a) = &applied {
+        print!("{}", written(&p, a));
+    } else {
+        print!("{}", text(&p));
+    }
+    match applied {
+        Some(a) if !a.failed.is_empty() => {
+            for f in &a.failed {
+                let rel = f.rel.to_string_lossy();
+                eprintln!("keel: {}: {}", shown(&rel), shown(&f.error));
+            }
+            FAILED
+        }
+        _ => OK,
     }
 }
 
@@ -74,6 +101,34 @@ fn text(p: &Preview) -> String {
         "{copy} to copy, {update} to update ({} to write), {delete} to delete, {} the same\n",
         size(p.copy_bytes),
         p.same
+    ));
+    out
+}
+
+/// One line per folder made and file written, then the totals.
+fn written(p: &Preview, a: &Applied) -> String {
+    let mut out = String::new();
+    for step in &p.steps {
+        if a.failed.iter().any(|f| f.rel == step.rel()) {
+            continue;
+        }
+        let verb = match step {
+            Step::Copy { .. } => "copied ",
+            Step::Update { .. } => "updated",
+            Step::MakeFolder { .. } => "mkdir  ",
+            _ => continue,
+        };
+        out.push_str(&format!(
+            "{verb} {}\n",
+            shown(&step.rel().to_string_lossy())
+        ));
+    }
+    out.push_str(&format!(
+        "{} copied, {} updated ({} written), {} failed\n",
+        a.copied,
+        a.updated,
+        format_size(a.bytes, DECIMAL),
+        a.failed.len()
     ));
     out
 }
