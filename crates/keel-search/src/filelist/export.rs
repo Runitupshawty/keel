@@ -110,8 +110,26 @@ pub fn export(list: &FileList, opts: &ExportOptions, w: &mut dyn Write) -> std::
             }
             for e in &list.entries {
                 // A path holding a line break cannot be one line: it is left out.
-                if !e.path.contains(['\r', '\n']) {
-                    write!(w, "{}{EOL}", e.path)?;
+                if e.path.is_empty() || e.path.contains(['\r', '\n']) {
+                    continue;
+                }
+                // Mirrors read_lines (mod.rs): trailing separator = folder, one pair of quotes
+                // stripped, lines trimmed, and in M3U `#` lines are comments.
+                let mut line = e.path.clone();
+                if e.is_dir && !line.ends_with(['/', '\\']) {
+                    line.push(if line.contains('\\') && !line.contains('/') {
+                        '\\'
+                    } else {
+                        '/'
+                    });
+                }
+                let quoted = line.trim() != line
+                    || (line.len() > 1 && line.starts_with('"') && line.ends_with('"'))
+                    || (opts.format != Format::Txt && line.starts_with('#'));
+                if quoted {
+                    write!(w, "\"{line}\"{EOL}")?;
+                } else {
+                    write!(w, "{line}{EOL}")?;
                 }
             }
             Ok(())
