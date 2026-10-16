@@ -59,10 +59,20 @@ pub enum Claim {
 /// Hands `req` to the instance listening on `name` (unless `hand_off` is false, as for
 /// `--new-window`) or becomes that instance.
 pub fn claim(name: &str, req: &Request, hand_off: bool) -> Claim {
+    // shortcut: a folder that is not UTF-8 cannot go as JSON, so this process runs alone;
+    // lossless OsString transport is the upgrade when non-UTF-8 folders matter.
+    let line = match serde_json::to_string(req) {
+        Ok(line) => line + "\n",
+        Err(e) => {
+            tracing::warn!("cannot hand this request to the running Keel: {e}");
+            return Claim::Alone;
+        }
+    };
     // Twice: losing the race to listen means another instance started just now.
     for _ in 0..2 {
+        let mut refused = false;
         if hand_off {
-            match send(name, req) {
+            match send(name, &line) {
                 Ok(()) => return Claim::Handed,
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                     tracing::warn!("running Keel did not answer: {e}");
@@ -70,16 +80,14 @@ pub fn claim(name: &str, req: &Request, hand_off: bool) -> Claim {
                 }
                 Err(e) => {
                     tracing::debug!("no running Keel on {name}: {e}");
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) {
-                        remove_stale(name);
-                    }
+                    refused = e.kind() == io::ErrorKind::ConnectionRefused;
                 }
             }
         }
-        match listen(name) {
+        // A refused socket may be a crashed instance's file: `bind` probes it again and
+        // removes it only when still refused, so a live instance's socket is never removed.
+        let listened = if refused { bind(name) } else { listen(name) };
+        match listened {
             Ok(listener) => return Claim::Server(listener),
             // Taken (Windows reports access denied for a pipe name in use).
             Err(e) if hand_off => tracing::debug!("single instance {name}: {e}"),
@@ -94,7 +102,7 @@ pub fn claim(name: &str, req: &Request, hand_off: bool) -> Claim {
 
 #[cfg(unix)]
 use keel_api::socket::check_peer;
-use keel_api::socket::{bind, listen, remove_stale};
+use keel_api::socket::{bind, listen};
 
 /// Connects to the instance on `name`, which must run as this user. On Windows it may take
 /// the foreground (this process was just started by the user).
@@ -107,12 +115,10 @@ fn connect(name: &str) -> io::Result<impl Read + Write> {
     Ok(conn)
 }
 
-/// Sends `req` and waits up to `ANSWER_WAIT` for the `ok`, connecting included (a busy or
-/// hung instance can't hold this process).
-fn send(name: &str, req: &Request) -> io::Result<()> {
-    let mut line = serde_json::to_string(req)?;
-    line.push('\n');
-    let name = name.to_owned();
+/// Sends the request `line` (JSON and a newline) and waits up to `ANSWER_WAIT` for the
+/// `ok`, connecting included (a busy or hung instance can't hold this process).
+fn send(name: &str, line: &str) -> io::Result<()> {
+    let (name, line) = (name.to_owned(), line.to_owned());
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
         let answer = (|| {
@@ -327,6 +333,54 @@ mod tests {
             Claim::Alone
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_that_cannot_be_sent_runs_alone_and_leaves_the_socket() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = Request {
+            folder: Some(std::ffi::OsStr::from_bytes(b"/tmp/\xff").into()),
+            ..Request::default()
+        };
+        // Nobody listening: it neither listens nor takes the name.
+        let free = test_name("odd-free");
+        assert!(matches!(claim(&free, &odd, true), Claim::Alone));
+        assert!(matches!(claim(&free, &odd, false), Claim::Alone));
+        assert!(matches!(
+            claim(&free, &Request::default(), false),
+            Claim::Server(_)
+        ));
+        // A running instance keeps its socket and still takes the next request.
+        let name = test_name("odd");
+        let (_server, rx) = served(&name);
+        assert!(matches!(claim(&name, &odd, true), Claim::Alone));
+        let req = Request {
+            search: Some("after odd".into()),
+            ..Request::default()
+        };
+        assert!(matches!(claim(&name, &req, true), Claim::Handed));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), req);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_connect_reclaims_only_a_stale_socket() {
+        let name = test_name("stale");
+        let path = keel_api::socket::sock_path(&name).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // A crashed instance's file: bound, then nobody listening.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let Claim::Server(listener) = claim(&name, &Request::default(), true) else {
+            panic!("a stale socket should be reclaimed");
+        };
+        let _server = serve(listener, &name, |_| {});
+        // Now live: a later claim hands over instead of removing it.
+        assert!(matches!(
+            claim(&name, &Request::default(), true),
+            Claim::Handed
+        ));
     }
 
     /// Task 51: `keel.exe .` started inside WSL asks for a `\\wsl.localhost\...` folder; the
