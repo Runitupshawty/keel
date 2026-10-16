@@ -2,7 +2,7 @@
 //! progress and cancel, shown in a panel at the bottom of the window.
 
 use crate::clipboard::Clipboard;
-use crate::i18n::tr;
+use crate::i18n::{items as n_items, tr};
 use crate::state::Msg;
 use crate::worker::{send, spawn};
 use crossbeam_channel::Sender;
@@ -157,8 +157,16 @@ impl Jobs {
         if let Some(src) = t.extract {
             return self.extract(src, t.dst, conflict, router, tx);
         }
-        let verb = if t.mv { "Moving" } else { "Copying" };
-        let title = format!("{verb} {} to {}", items(t.src.len()), t.dst.display());
+        let key = if t.mv {
+            "jobs.title.move"
+        } else {
+            "jobs.title.copy"
+        };
+        let dst = t.dst.display();
+        let title = fill(
+            tr(key),
+            &[("{items}", &n_items(t.src.len())), ("{dst}", &dst)],
+        );
         let remote = t.src.iter().chain([&t.dst]).any(crate::remotes::is_network);
         let queue = self.one_per_drive;
         let record = crate::undo::transfer_refusal(&t, conflict).is_none();
@@ -207,7 +215,11 @@ impl Jobs {
 
     /// Undoes a journal entry (already checked once and confirmed): `undo::run`.
     pub fn undo(&mut self, e: crate::undo::Entry, router: Arc<Router>, tx: Sender<Msg>) -> u64 {
-        let title = format!("Undo {}: {}", e.noun(), items(e.items.len()));
+        let n = n_items(e.items.len());
+        let title = fill(
+            tr("jobs.title.undo"),
+            &[("{what}", e.noun()), ("{items}", &n)],
+        );
         let remote = e.items.iter().any(|i| crate::remotes::is_network(&i.now));
         let id = self.spawn(title, tx, move |report, cancel| {
             crate::undo::run(&e, &router, report, cancel)
@@ -225,7 +237,7 @@ impl Jobs {
         router: Arc<Router>,
         tx: Sender<Msg>,
     ) -> u64 {
-        let title = format!("Extracting {}", src.archive.name());
+        let title = fill(tr("jobs.title.extract"), &[("{name}", src.archive.name())]);
         let remote = crate::remotes::is_network(&dst);
         let id = self.spawn(title, tx, move |report, cancel| {
             match dst.to_local_path() {
@@ -258,7 +270,8 @@ impl Jobs {
     /// Adds `src` to `zip` (created when missing; same-named entries are replaced).
     pub fn add_to_zip(&mut self, zip: PathBuf, src: Vec<PathBuf>, tx: Sender<Msg>) -> u64 {
         let name = zip.file_name().map(|n| n.to_string_lossy().into_owned());
-        let title = format!("Adding to {}", name.unwrap_or_default());
+        let name = name.unwrap_or_default();
+        let title = fill(tr("jobs.title.add_to_zip"), &[("{name}", &name)]);
         self.spawn(title, tx, move |report, cancel| {
             keel_vfs::ops::add_to_archive(&zip, &src, "", report, cancel)
         })
@@ -269,10 +282,15 @@ impl Jobs {
     pub fn compress(&mut self, start: crate::compress_ui::CompressStart, tx: Sender<Msg>) -> u64 {
         let title = match start.what {
             keel_vfs::compress::Action::Compress(alg) => {
-                format!("Compressing {} ({})", items(start.paths.len()), alg.label())
+                let n = n_items(start.paths.len());
+                fill(
+                    tr("jobs.title.compress"),
+                    &[("{items}", &n), ("{alg}", alg.label())],
+                )
             }
             keel_vfs::compress::Action::Uncompress => {
-                format!("Uncompressing {}", items(start.paths.len()))
+                let n = n_items(start.paths.len());
+                fill(tr("jobs.title.uncompress"), &[("{items}", &n)])
             }
         };
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
@@ -330,7 +348,7 @@ impl Jobs {
     /// Task 85: a confirmed user-defined cleanup (`cleanups::run`); the folders shown are
     /// refreshed after when it says so.
     pub fn cleanup(&mut self, p: crate::cleanups::Prepared, tx: Sender<Msg>) -> u64 {
-        let title = format!("Cleanup: {}", p.cleanup.title);
+        let title = fill(tr("jobs.title.cleanup"), &[("{name}", &p.cleanup.title)]);
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         self.spawn(title, tx, move |report, cancel| {
             let result = crate::cleanups::run(&p, report, cancel);
@@ -347,10 +365,13 @@ impl Jobs {
     pub fn trash_op(&mut self, op: TrashOp, tx: Sender<Msg>) -> u64 {
         let title = match &op {
             TrashOp::Restore(p) | TrashOp::RestoreTo(p, _) => {
-                format!("Restoring {}", items(p.len()))
+                fill(tr("jobs.title.restore"), &[("{items}", &n_items(p.len()))])
             }
-            TrashOp::Purge(p) => format!("Deleting {} permanently", items(p.len())),
-            TrashOp::Empty => format!("Emptying the {}", keel_vfs::trashbin::label()),
+            TrashOp::Purge(p) => fill(tr("jobs.title.purge"), &[("{items}", &n_items(p.len()))]),
+            TrashOp::Empty => fill(
+                tr("jobs.title.empty_trash"),
+                &[("{bin}", keel_vfs::trashbin::label())],
+            ),
         };
         self.spawn(title, tx, move |_, _| {
             let bin = keel_vfs::TrashProvider;
@@ -373,7 +394,7 @@ impl Jobs {
         router: Arc<Router>,
         tx: Sender<Msg>,
     ) -> u64 {
-        let title = format!("Calculating sizes in {}", dir.display());
+        let title = fill(tr("jobs.title.sizes"), &[("{dir}", &dir.display())]);
         let remote = crate::remotes::is_network(dir);
         let (out, ctx) = (tx.clone(), self.ctx.clone());
         let id = self.spawn(title, tx, move |report, cancel| {
@@ -462,7 +483,11 @@ impl Jobs {
         // Entries of a zip: one rewrite of the archive for all of them, progress by bytes.
         if let Some((archive, _)) = paths.first().and_then(VPath::split_archive) {
             if paths.iter().all(|p| p.split_archive().is_some()) {
-                let title = format!("Deleting {} from {}", items(paths.len()), archive.name());
+                let (n, name) = (n_items(paths.len()), archive.name());
+                let title = fill(
+                    tr("jobs.title.delete_entries"),
+                    &[("{items}", &n), ("{name}", name)],
+                );
                 return self.spawn(title, tx, move |report, cancel| {
                     keel_vfs::ops::remove_entries(&paths, report, cancel)
                 });
@@ -472,14 +497,12 @@ impl Jobs {
         let wsl = crate::wsl::one_distro(&paths).is_some();
         let remote = wsl || paths.first().is_some_and(crate::remotes::is_network);
         let (utx, uctx, generation) = (tx.clone(), self.ctx.clone(), self.undo_generation);
-        let (title, did) = if remote {
-            (format!("Deleting {}", items(paths.len())), "deleted")
+        let (key, did) = if remote {
+            ("jobs.title.delete", "deleted")
         } else {
-            (
-                format!("Moving {} to the trash", items(paths.len())),
-                "moved to trash",
-            )
+            ("jobs.title.trash", "moved to trash")
         };
+        let title = fill(tr(key), &[("{items}", &n_items(paths.len()))]);
         let id = self.spawn(title, tx, move |report, cancel| {
             let mut p = Progress {
                 done_bytes: 0,
@@ -554,7 +577,10 @@ impl Jobs {
         tx: Sender<Msg>,
     ) -> u64 {
         let id = self.spawn(
-            format!("Converting {}", items(src.len())),
+            fill(
+                tr("jobs.title.convert"),
+                &[("{items}", &n_items(src.len()))],
+            ),
             tx,
             move |report, cancel| {
                 crate::image_convert::run(&src, format, quality, turn, flip, max, report, cancel)
@@ -573,7 +599,10 @@ impl Jobs {
         tx: Sender<Msg>,
     ) -> u64 {
         self.spawn(
-            format!("Converting {}", items(src.len())),
+            fill(
+                tr("jobs.title.convert"),
+                &[("{items}", &n_items(src.len()))],
+            ),
             tx,
             move |report, cancel| {
                 crate::video_convert::run(&src, format, max_height, trim, edit, report, cancel)
@@ -584,13 +613,15 @@ impl Jobs {
     /// Merge PDFs: a toast names the new file and its folder is refreshed.
     pub fn merge_pdfs(&mut self, src: Vec<PathBuf>, name: String, tx: Sender<Msg>) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let n = src.len().to_string();
+        let note = tr("jobs.note.merged_pdfs").replace("{n}", &n);
         let id = self.spawn(
-            format!("Merging {} PDFs", src.len()),
+            fill(tr("jobs.title.merge_pdfs"), &[("{n}", &n)]),
             tx,
             move |report, cancel| {
                 let out = crate::pdf_merge::run(&src, &name, report, cancel)?;
                 let file = out.file_name().unwrap_or_default().to_string_lossy();
-                let note = format!("Merged {} PDFs into {file}", src.len());
+                let note = note.replace("{file}", &file);
                 send(&ntx, &ctx, Msg::Note(note));
                 if let Some(dir) = out.parent() {
                     let dir = VPath::local(dir);
@@ -605,17 +636,19 @@ impl Jobs {
     /// Make a PDF from images: a toast names the new file and its folder is refreshed.
     pub fn images_to_pdf(&mut self, src: Vec<PathBuf>, name: String, tx: Sender<Msg>) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let n = src.len();
+        let key = match n {
+            1 => "jobs.note.made_pdf_one",
+            _ => "jobs.note.made_pdf",
+        };
+        let note = tr(key).replace("{n}", &n.to_string());
         let id = self.spawn(
-            format!("Making a PDF from {}", items(src.len())),
+            fill(tr("jobs.title.images_to_pdf"), &[("{items}", &n_items(n))]),
             tx,
             move |report, cancel| {
                 let out = crate::pdf_from_images::run(&src, &name, report, cancel)?;
                 let file = out.file_name().unwrap_or_default().to_string_lossy();
-                let n = src.len();
-                let note = format!(
-                    "Made {file} from {n} image{}",
-                    if n == 1 { "" } else { "s" }
-                );
+                let note = note.replace("{file}", &file);
                 send(&ntx, &ctx, Msg::Note(note));
                 if let Some(dir) = out.parent() {
                     let dir = VPath::local(dir);
@@ -631,11 +664,12 @@ impl Jobs {
     pub fn split_pdf(&mut self, src: PathBuf, ranges: Option<String>, tx: Sender<Msg>) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         let name = src.file_name().unwrap_or_default().to_string_lossy();
-        let id = self.spawn(format!("Splitting {name}"), tx, move |report, cancel| {
+        let title = fill(tr("jobs.title.split_pdf"), &[("{name}", &name)]);
+        let note = tr("jobs.note.split_pdf").replace("{name}", &name);
+        let id = self.spawn(title, tx, move |report, cancel| {
             let (folder, count) = crate::pdf_split::run(&src, ranges.as_deref(), report, cancel)?;
-            let name = src.file_name().unwrap_or_default().to_string_lossy();
             let into = folder.file_name().unwrap_or_default().to_string_lossy();
-            let note = format!("Split {name} into {count} files in {into}");
+            let note = fill(&note, &[("{count}", &count.to_string()), ("{into}", &into)]);
             send(&ntx, &ctx, Msg::Note(note));
             if let Some(dir) = folder.parent() {
                 let dir = VPath::local(dir);
@@ -658,7 +692,8 @@ impl Jobs {
     ) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         let name = dst.file_name().unwrap_or_default().to_string_lossy();
-        let id = self.spawn(format!("Syncing to {name}"), tx, move |_report, cancel| {
+        let title = fill(tr("jobs.title.sync"), &[("{name}", &name)]);
+        let id = self.spawn(title, tx, move |_report, cancel| {
             let done = crate::folder_sync_ui::run(&src, &dst, mode, &preview, cancel)?;
             let text = crate::folder_sync_ui::summary(&done);
             let msg = match done.failed.is_empty() {
@@ -680,13 +715,14 @@ impl Jobs {
     pub fn pdf_text(&mut self, src: PathBuf, pages: Option<String>, tx: Sender<Msg>) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         let name = src.file_name().unwrap_or_default().to_string_lossy();
+        let note = tr("jobs.note.pdf_text").to_owned();
         let id = self.spawn(
-            format!("Saving the text of {name}"),
+            fill(tr("jobs.title.pdf_text"), &[("{name}", &name)]),
             tx,
             move |report, cancel| {
                 let (out, count) = crate::pdf_text::run(&src, pages.as_deref(), report, cancel)?;
                 let into = out.file_name().unwrap_or_default().to_string_lossy();
-                let note = format!("Saved the text of {count} pages to {into}");
+                let note = fill(&note, &[("{count}", &count.to_string()), ("{into}", &into)]);
                 send(&ntx, &ctx, Msg::Note(note));
                 if let Some(dir) = out.parent() {
                     let dir = VPath::local(dir);
@@ -709,15 +745,15 @@ impl Jobs {
     ) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         let name = src.file_name().unwrap_or_default().to_string_lossy();
+        let note = tr("jobs.note.pdf_images").replace("{name}", &name);
         let id = self.spawn(
-            format!("Saving pages of {name}"),
+            fill(tr("jobs.title.pdf_images"), &[("{name}", &name)]),
             tx,
             move |report, cancel| {
                 let (folder, count) =
                     crate::pdf_images::run(&src, ranges.as_deref(), dpi, report, cancel)?;
-                let name = src.file_name().unwrap_or_default().to_string_lossy();
                 let into = folder.file_name().unwrap_or_default().to_string_lossy();
-                let note = format!("Saved {count} pages of {name} as images in {into}");
+                let note = fill(&note, &[("{count}", &count.to_string()), ("{into}", &into)]);
                 send(&ntx, &ctx, Msg::Note(note));
                 if let Some(dir) = folder.parent() {
                     let dir = VPath::local(dir);
@@ -737,22 +773,13 @@ impl Jobs {
         pages: Option<String>,
         tx: Sender<Msg>,
     ) -> u64 {
-        use crate::pdf_pages::PageOp;
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         let name = src.file_name().unwrap_or_default().to_string_lossy();
-        let title = match op {
-            PageOp::Rotate(_) => format!("Rotating pages of {name}"),
-            PageOp::Remove => format!("Removing pages from {name}"),
-            PageOp::Extract => format!("Extracting pages from {name}"),
-        };
+        let (title, note) = page_op_text(op, &name);
         let id = self.spawn(title, tx, move |report, cancel| {
             let (out, count) = crate::pdf_pages::run(&src, op, pages.as_deref(), report, cancel)?;
             let name = out.file_name().unwrap_or_default().to_string_lossy();
-            let note = match op {
-                PageOp::Rotate(_) => format!("Rotated {count} pages into {name}"),
-                PageOp::Remove => format!("Removed pages; {name} has {count} pages"),
-                PageOp::Extract => format!("Extracted {count} pages into {name}"),
-            };
+            let note = fill(&note, &[("{count}", &count.to_string()), ("{name}", &name)]);
             send(&ntx, &ctx, Msg::Note(note));
             if let Some(dir) = out.parent() {
                 let dir = VPath::local(dir);
@@ -775,16 +802,14 @@ impl Jobs {
     ) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         let name = base.file_name().unwrap_or_default().to_string_lossy();
-        let title = format!("Inserting pages into {name}");
+        let title = fill(tr("jobs.title.insert_pages"), &[("{name}", &name)]);
+        let note = tr("jobs.note.inserted_pages").to_owned();
         let id = self.spawn(title, tx, move |report, cancel| {
             let (out, count) =
                 crate::pdf_insert::run(&base, &from, at, pages.as_deref(), report, cancel)?;
             let name = out.file_name().unwrap_or_default().to_string_lossy();
-            send(
-                &ntx,
-                &ctx,
-                Msg::Note(format!("Inserted pages; {name} has {count} pages")),
-            );
+            let note = fill(&note, &[("{name}", &name), ("{count}", &count.to_string())]);
+            send(&ntx, &ctx, Msg::Note(note));
             if let Some(dir) = out.parent() {
                 let dir = VPath::local(dir);
                 send(&ntx, &ctx, Msg::Changed { dir });
@@ -1039,6 +1064,29 @@ pub enum TrashOp {
     RestoreTo(Vec<VPath>, std::path::PathBuf),
     Purge(Vec<VPath>),
     Empty,
+}
+
+/// `template` with each `(placeholder, value)` filled in. Job titles are made on the UI
+/// thread from `tr(..)`; result notes are made on a worker thread (English there), so their
+/// template is looked up before the job starts and filled inside it.
+fn fill(template: &str, args: &[(&str, &str)]) -> String {
+    let mut text = template.to_owned();
+    for (key, value) in args {
+        text = text.replace(key, value);
+    }
+    text
+}
+
+/// A Rotate / Remove / Extract pages job's title, and its result note's template (`{count}`
+/// and `{name}`, the new file, are filled when it is done).
+fn page_op_text(op: crate::pdf_pages::PageOp, name: &str) -> (String, String) {
+    use crate::pdf_pages::PageOp;
+    let (title, note) = match op {
+        PageOp::Rotate(_) => ("jobs.title.rotate_pages", "jobs.note.rotated_pages"),
+        PageOp::Remove => ("jobs.title.remove_pages", "jobs.note.removed_pages"),
+        PageOp::Extract => ("jobs.title.extract_pages", "jobs.note.extracted_pages"),
+    };
+    (fill(tr(title), &[("{name}", name)]), tr(note).to_owned())
 }
 
 /// "1 folder" / "N folders".
@@ -1734,6 +1782,46 @@ mod tests {
         assert_eq!(jobs.list.iter().map(|j| j.id).collect::<Vec<_>>(), [bad]);
         // The failure that stays never schedules a wake-up (no repaint loop).
         assert!(jobs.list.iter().all(|j| !j.clears()));
+    }
+
+    #[test]
+    fn job_titles_follow_the_interface_language() {
+        use crate::pdf_pages::PageOp;
+        let mut jobs = Jobs::new(egui::Context::default());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let missing = PathBuf::from("/no/such/dir/Informe.pdf");
+        crate::i18n::set("es");
+        jobs.split_pdf(missing.clone(), None, tx.clone());
+        let (rotate, _) = page_op_text(PageOp::Remove, "Informe.pdf");
+        let copy = fill(
+            tr("jobs.title.copy"),
+            &[("{items}", &n_items(3)), ("{dst}", "/x")],
+        );
+        crate::i18n::set("en");
+        jobs.split_pdf(missing, None, tx);
+        let (rotate_en, _) = page_op_text(PageOp::Remove, "Informe.pdf");
+        assert_eq!(jobs.list[0].title, "Dividiendo Informe.pdf");
+        assert_eq!(rotate, "Quitando páginas de Informe.pdf");
+        assert_eq!(copy, "Copiando 3 elementos a /x");
+        assert_eq!(jobs.list[1].title, "Splitting Informe.pdf");
+        assert_eq!(rotate_en, "Removing pages from Informe.pdf");
+    }
+
+    #[test]
+    fn job_notes_are_resolved_before_the_worker_runs() {
+        use crate::pdf_pages::PageOp;
+        crate::i18n::set("es");
+        let (_, note) = page_op_text(PageOp::Extract, "a.pdf");
+        crate::i18n::set("en");
+        let filled = std::thread::spawn(move || {
+            // Worker threads are English; the template was looked up on this one.
+            assert_eq!(
+                tr("jobs.note.extracted_pages"),
+                "Extracted {count} pages into {name}"
+            );
+            fill(&note, &[("{count}", "2"), ("{name}", "b.pdf")])
+        });
+        assert_eq!(filled.join().unwrap(), "Se extrajeron 2 páginas en b.pdf");
     }
 
     #[test]
