@@ -4,8 +4,10 @@ use crate::a11y::Named as _;
 use crate::i18n::tr;
 use crate::keys::Action;
 use anyhow::{Context, Result};
+use image::codecs::ico::{IcoEncoder, IcoFrame};
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
+use image::ExtendedColorType;
 use keel_vfs::{Progress, VPath};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
@@ -279,11 +281,6 @@ pub fn run(
                 decoded = decoded.resize(max, max, image::imageops::FilterType::Lanczos3);
             }
         }
-        // shortcut: ICO writes one size, fitted within 256x256 (the format's limit); write
-        // several sizes when users ask for multi-size icons.
-        if format == Format::Ico && (decoded.width() > 256 || decoded.height() > 256) {
-            decoded = decoded.resize(256, 256, image::imageops::FilterType::Lanczos3);
-        }
         match (format, decoded.color()) {
             // JPEG has no transparency: lay see-through pixels on white, not their stored colour.
             (Format::Jpeg, color) if color.has_alpha() => {
@@ -305,13 +302,14 @@ pub fn run(
             (Format::Png | Format::Tiff, image::ColorType::Rgb32F) => {
                 decoded = decoded.to_rgb16().into()
             }
-            // The BMP encoder takes 8-bit grey or colour only.
+            // The TIFF encoder refuses grey with alpha.
+            (Format::Tiff, image::ColorType::La8) => decoded = decoded.to_rgba8().into(),
+            (Format::Tiff, image::ColorType::La16) => decoded = decoded.to_rgba16().into(),
+            // The BMP encoder takes 8-bit grey or colour only; it writes grey with alpha as
+            // paletted grey, dropping the alpha, so that goes to RGBA below.
             (
                 Format::Bmp,
-                image::ColorType::L8
-                | image::ColorType::La8
-                | image::ColorType::Rgb8
-                | image::ColorType::Rgba8,
+                image::ColorType::L8 | image::ColorType::Rgb8 | image::ColorType::Rgba8,
             ) => {}
             (Format::Bmp, color) if color.has_alpha() => decoded = decoded.to_rgba8().into(),
             (Format::Bmp, _) => decoded = decoded.to_rgb8().into(),
@@ -371,6 +369,35 @@ pub fn run(
             if format == Format::Jpeg {
                 let encoder = JpegEncoder::new_with_quality(&mut writer, quality.value());
                 decoded.write_with_encoder(encoder)?;
+            } else if format == Format::Ico {
+                // The common icon sizes below the picture's, plus the picture fitted within
+                // 256x256 (the format's limit); never enlarged.
+                let longest = decoded.width().max(decoded.height());
+                let mut sizes: Vec<u32> = [16, 32, 48, 256]
+                    .into_iter()
+                    .filter(|&s| s < longest)
+                    .collect();
+                sizes.push(longest.min(256));
+                sizes.dedup();
+                let frames = sizes
+                    .into_iter()
+                    .map(|s| {
+                        let frame = if s == longest {
+                            decoded.to_rgba8()
+                        } else {
+                            decoded
+                                .resize(s, s, image::imageops::FilterType::Lanczos3)
+                                .to_rgba8()
+                        };
+                        IcoFrame::as_png(
+                            &frame,
+                            frame.width(),
+                            frame.height(),
+                            ExtendedColorType::Rgba8,
+                        )
+                    })
+                    .collect::<image::ImageResult<Vec<_>>>()?;
+                IcoEncoder::new(&mut writer).encode_images(&frames)?;
             } else {
                 decoded.write_to(&mut writer, format.encoding())?;
             }
@@ -896,15 +923,100 @@ mod tests {
         assert_eq!(out.to_rgb8().get_pixel(0, 0).0, [255, 0, 0]);
     }
 
+    /// Converts `src` to ICO and returns each icon's (width, height) from the directory.
+    fn ico_sizes(src: &std::path::Path) -> Vec<(u32, u32)> {
+        run(
+            &[src.to_path_buf()],
+            Format::Ico,
+            JpegQuality::Standard,
+            Turn::None,
+            Flip::None,
+            None,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = src.with_extension("ico");
+        let bytes = std::fs::read(&out).unwrap();
+        image::open(&out).unwrap();
+        std::fs::remove_file(out).unwrap();
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        let side = |b: u8| if b == 0 { 256 } else { u32::from(b) };
+        (0..count)
+            .map(|i| {
+                let entry = &bytes[6 + 16 * i..];
+                (side(entry[0]), side(entry[1]))
+            })
+            .collect()
+    }
+
     #[test]
     fn converts_a_large_image_to_ico_within_256() {
         let dir = tempfile::tempdir().unwrap();
-        for ((w, h), expected) in [((1000, 500), (256, 128)), ((100, 60), (100, 60))] {
+        for ((w, h), largest) in [((1000, 500), (256, 128)), ((100, 60), (100, 60))] {
             let src = dir.path().join(format!("icon{w}.png"));
             image::RgbImage::new(w, h).save(&src).unwrap();
-            let out = convert_to(&src, Format::Ico);
-            assert_eq!((out.width(), out.height()), expected);
+            assert_eq!(ico_sizes(&src).last(), Some(&largest));
         }
+    }
+
+    #[test]
+    fn converts_png_to_ico_with_several_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.png");
+        image::RgbaImage::new(512, 512).save(&src).unwrap();
+        let mut sizes = ico_sizes(&src);
+        sizes.sort();
+        assert_eq!(sizes, [(16, 16), (32, 32), (48, 48), (256, 256)]);
+    }
+
+    #[test]
+    fn small_image_to_ico_keeps_its_own_size() {
+        let dir = tempfile::tempdir().unwrap();
+        for ((w, h), expected) in [
+            ((20, 10), vec![(16, 8), (20, 10)]),
+            ((10, 10), vec![(10, 10)]),
+        ] {
+            let src = dir.path().join(format!("small{w}.png"));
+            image::RgbaImage::new(w, h).save(&src).unwrap();
+            let mut sizes = ico_sizes(&src);
+            sizes.sort();
+            assert_eq!(sizes, expected);
+        }
+    }
+
+    #[test]
+    fn luma_alpha_png_to_tiff_converts() {
+        let dir = tempfile::tempdir().unwrap();
+        let src8 = dir.path().join("grey8.png");
+        image::GrayAlphaImage::from_pixel(4, 3, image::LumaA([90, 40]))
+            .save(&src8)
+            .unwrap();
+        let src16 = dir.path().join("grey16.png");
+        image::ImageBuffer::<image::LumaA<u16>, _>::from_pixel(4, 3, image::LumaA([9000, 4000]))
+            .save(&src16)
+            .unwrap();
+        for src in [src8, src16] {
+            let out = convert_to(&src, Format::Tiff);
+            assert!(out.color().has_alpha(), "{}", src.display());
+            assert_eq!((out.width(), out.height()), (4, 3));
+        }
+    }
+
+    #[test]
+    fn translucent_luma_alpha_png_to_bmp_keeps_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("grey.png");
+        let mut img = image::GrayAlphaImage::from_pixel(3, 2, image::LumaA([200, 255]));
+        img.put_pixel(0, 0, image::LumaA([50, 0]));
+        img.put_pixel(1, 0, image::LumaA([50, 128]));
+        img.save(&src).unwrap();
+        let out = convert_to(&src, Format::Bmp);
+        assert!(out.color().has_alpha());
+        let rgba = out.to_rgba8();
+        assert_eq!(rgba.get_pixel(0, 0).0[3], 0);
+        assert_eq!(rgba.get_pixel(1, 0).0[3], 128);
+        assert_eq!(rgba.get_pixel(2, 1).0, [200, 200, 200, 255]);
     }
 
     #[test]
