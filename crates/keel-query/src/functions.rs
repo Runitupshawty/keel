@@ -92,6 +92,18 @@ pub enum DatePart {
     Year,
 }
 
+/// How a content function decodes the file's bytes (`content:`, `utf16content:`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Encoding {
+    /// A UTF-16 byte order mark picks UTF-16; anything else is UTF-8.
+    Auto,
+    Utf8,
+    /// Each byte is the character with that code point (Latin-1).
+    Ansi,
+    Utf16Le,
+    Utf16Be,
+}
+
 /// What a function does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FnKind {
@@ -123,6 +135,8 @@ pub enum FnKind {
     FileList,
     /// A function over the whole result set (`dupe:`, `unique:`, `count:`).
     Set(SetFn),
+    /// The file's text, read from disk, contains the value (`content:`, `utf16content:`).
+    Content(Encoding),
     /// A UI-state function (`sort:`, `columns:`, ...): recorded, never filters.
     Ui,
     /// Known, not evaluated yet: the reason (which task adds it).
@@ -212,6 +226,31 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
         &["ext"],
         K::Text(T::Ext),
         "the whole extension, `;` lists (`ext:jpg;png`), leading `.` ignored"
+    ),
+    f!(
+        &["content"],
+        K::Content(Encoding::Auto),
+        "the file's text contains the value (UTF-8, or UTF-16 with a byte order mark)"
+    ),
+    f!(
+        &["utf8content"],
+        K::Content(Encoding::Utf8),
+        "the file's text, read as UTF-8, contains the value"
+    ),
+    f!(
+        &["ansicontent"],
+        K::Content(Encoding::Ansi),
+        "the file's text, read as Latin-1 (one character per byte), contains the value"
+    ),
+    f!(
+        &["utf16content"],
+        K::Content(Encoding::Utf16Le),
+        "the file's text, read as UTF-16 little-endian, contains the value"
+    ),
+    f!(
+        &["utf16becontent"],
+        K::Content(Encoding::Utf16Be),
+        "the file's text, read as UTF-16 big-endian, contains the value"
     ),
     f!(
         &["full-path", "fullpath"],
@@ -625,10 +664,8 @@ pub static FILTER_MACROS: &[(&[&str], &str)] = &[
 /// reason shown in the error.
 pub static UNSUPPORTED: &[(&[&str], &str)] = &[
     (
-        &[
-            "content", "utf8content", "ansicontent", "utf16content", "utf16becontent", "textplain",
-        ],
-        "a content function (Phase 15, Task 73; `utf8content:` will be `utf8:content:`)",
+        &["textplain"],
+        "text read through a Windows IFilter (Phase 15, Task 73)",
     ),
     (
         &[

@@ -2,8 +2,11 @@
 //! whole words, prefix/suffix, start/end/whole, regular expressions and Soundex.
 
 use std::borrow::Cow;
+use std::io::{self, Read};
 
 use regex::{Regex, RegexBuilder};
+
+use crate::functions::Encoding;
 
 /// Compiled regexes may not grow past this (bytes of program); a typed query is bounded.
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -304,6 +307,168 @@ pub(crate) fn decode_hex(s: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "hex: the bytes are not UTF-8 text".into())
 }
 
+/// Content functions read files in chunks of this many bytes.
+const CONTENT_CHUNK: usize = 1 << 20;
+
+/// Whether the regular file at `path` holds `needle` (already folded with `fold`) once its
+/// bytes are decoded as `enc` and folded. Folders, special files (FIFOs, devices) and files
+/// that cannot be read never match; an empty needle matches every readable file.
+pub(crate) fn file_contains(path: &str, enc: Encoding, needle: &str, fold: Fold) -> bool {
+    // shortcut: the path can become a FIFO between `metadata` and `open` (the open would then
+    // block); opening with O_NONBLOCK and checking the handle closes that, upgrade if a source
+    // hands over paths an attacker can swap.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    reader_contains(file, enc, needle, fold, CONTENT_CHUNK)
+}
+
+/// [`file_contains`] over any reader, `chunk` bytes at a time: each chunk is decoded (an
+/// incomplete UTF-8 or UTF-16 sequence waits for the next one), folded and searched together
+/// with the last (needle length - 1) characters of the previous chunk.
+fn reader_contains(
+    mut r: impl Read,
+    enc: Encoding,
+    needle: &str,
+    fold: Fold,
+    chunk: usize,
+) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let keep = needle.chars().count() - 1;
+    let mut buf = vec![0u8; chunk];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut tail = String::new();
+    let mut enc = Some(enc);
+    let mut resolved = Encoding::Utf8;
+    loop {
+        let Ok(n) = fill(&mut r, &mut buf) else {
+            return false;
+        };
+        let eof = n < buf.len();
+        pending.extend_from_slice(&buf[..n]);
+        if let Some(e) = enc {
+            if pending.len() < 3 && !eof {
+                continue;
+            }
+            let (e, bom) = bom(e, &pending);
+            resolved = e;
+            pending.drain(..bom);
+            enc = None;
+        }
+        let text = decode(resolved, &mut pending, eof);
+        tail.push_str(&fold.apply(&text));
+        if tail.contains(needle) {
+            return true;
+        }
+        if eof {
+            return false;
+        }
+        match keep.checked_sub(1) {
+            None => tail.clear(),
+            Some(k) => {
+                if let Some((i, _)) = tail.char_indices().rev().nth(k) {
+                    tail.drain(..i);
+                }
+            }
+        }
+    }
+}
+
+/// Reads until `buf` is full or the reader ends; the number of bytes read.
+fn fill(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// The encoding a byte order mark picks for `enc`, and the mark's length to skip.
+fn bom(enc: Encoding, b: &[u8]) -> (Encoding, usize) {
+    let utf8 = b.starts_with(&[0xef, 0xbb, 0xbf]);
+    let le = b.starts_with(&[0xff, 0xfe]);
+    let be = b.starts_with(&[0xfe, 0xff]);
+    match enc {
+        Encoding::Auto if le => (Encoding::Utf16Le, 2),
+        Encoding::Auto if be => (Encoding::Utf16Be, 2),
+        Encoding::Auto | Encoding::Utf8 => (Encoding::Utf8, if utf8 { 3 } else { 0 }),
+        Encoding::Utf16Le => (enc, if le { 2 } else { 0 }),
+        Encoding::Utf16Be => (enc, if be { 2 } else { 0 }),
+        Encoding::Ansi => (enc, 0),
+    }
+}
+
+/// Decodes the complete characters of `pending` (lossily), leaving an incomplete sequence at
+/// its end there unless `eof`.
+fn decode(enc: Encoding, pending: &mut Vec<u8>, eof: bool) -> String {
+    match enc {
+        // shortcut: bytes 0x80..0x9f stay C1 controls, not Windows-1252's extras (€, smart
+        // quotes); map them if `ansicontent:` searches for those characters come up.
+        Encoding::Ansi => pending.drain(..).map(char::from).collect(),
+        Encoding::Auto | Encoding::Utf8 => {
+            let end = if eof {
+                pending.len()
+            } else {
+                utf8_complete(pending)
+            };
+            let text = String::from_utf8_lossy(&pending[..end]).into_owned();
+            pending.drain(..end);
+            text
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let mut units: Vec<u16> = pending
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&p| match enc {
+                    Encoding::Utf16Be => u16::from_be_bytes(p),
+                    _ => u16::from_le_bytes(p),
+                })
+                .collect();
+            let mut used = units.len() * 2;
+            if !eof && units.last().is_some_and(|u| (0xd800..0xdc00).contains(u)) {
+                units.pop();
+                used -= 2;
+            }
+            if eof {
+                used = pending.len();
+            }
+            pending.drain(..used);
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect()
+        }
+    }
+}
+
+/// The length of `b` without a UTF-8 sequence cut off at its end.
+fn utf8_complete(b: &[u8]) -> usize {
+    let n = b.len();
+    for back in 1..=n.min(3) {
+        let c = b[n - back];
+        if c & 0xc0 != 0x80 {
+            let need = match c {
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => 1,
+            };
+            return if need > back { n - back } else { n };
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +568,33 @@ mod tests {
         assert!(decode_hex("4").is_err());
         assert!(decode_hex("zz").is_err());
         assert!(decode_hex("ff").is_err());
+    }
+
+    #[test]
+    fn content_is_found_at_every_chunk_size() {
+        let fold = Fold::default();
+        let text = "aé🙂 Ünïcode needle Z";
+        let mut le = vec![0xff, 0xfe];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let cases: [(&[u8], Encoding); 3] = [
+            (text.as_bytes(), Encoding::Utf8),
+            (text.as_bytes(), Encoding::Auto),
+            (&le, Encoding::Auto),
+        ];
+        for (bytes, enc) in cases {
+            for chunk in 1..=bytes.len() + 1 {
+                for needle in ["aé🙂", "🙂 ünï", "unicode needle z", "z"] {
+                    let n = fold.apply(needle).into_owned();
+                    assert!(
+                        reader_contains(bytes, enc, &n, fold, chunk),
+                        "{enc:?} {chunk} {needle}"
+                    );
+                }
+                assert!(
+                    !reader_contains(bytes, enc, "needles", fold, chunk),
+                    "{enc:?} {chunk}"
+                );
+            }
+        }
     }
 }

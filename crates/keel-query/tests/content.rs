@@ -1,0 +1,195 @@
+//! Content functions (`content:`, `utf8content:`, `ansicontent:`, `utf16content:`,
+//! `utf16becontent:`) read real files from a temporary folder.
+
+use std::path::{Path, PathBuf};
+
+use keel_query::{parse, DateProp, ErrorKind, Options, Props};
+
+/// One item: a path on disk.
+struct Row {
+    name: String,
+    path: String,
+    dir: bool,
+}
+
+impl Row {
+    fn new(path: &Path) -> Self {
+        Self {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+            dir: path.is_dir(),
+        }
+    }
+}
+
+impl Props for Row {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn path(&self) -> &str {
+        &self.path
+    }
+    fn is_dir(&self) -> bool {
+        self.dir
+    }
+    fn size(&self) -> Option<u64> {
+        None
+    }
+    fn allocated(&self) -> Option<u64> {
+        None
+    }
+    fn date(&self, _: DateProp) -> Option<i64> {
+        None
+    }
+    fn attributes(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// A fresh folder for one test.
+fn dir(test: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("keel-query-content-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn file(dir: &Path, name: &str, bytes: &[u8]) -> Row {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    Row::new(&p)
+}
+
+fn hit(query: &str, row: &Row) -> bool {
+    parse(query, &Options::default())
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+        .matches(row)
+}
+
+fn utf16(s: &str, be: bool) -> Vec<u8> {
+    s.encode_utf16()
+        .flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() })
+        .collect()
+}
+
+#[test]
+fn content_finds_text_in_a_file_ignoring_case() {
+    let d = dir("case");
+    let f = file(&d, "a.txt", b"Hello Invoice 42");
+    assert!(hit("content:invoice", &f));
+    assert!(hit("content:\"invoice 42\"", &f));
+    assert!(hit("utf8content:INVOICE", &f));
+    assert!(hit("content:", &f));
+    assert!(!hit("content:missing", &f));
+    assert!(!hit("!content:invoice", &f));
+    assert!(!hit("case:content:invoice", &f));
+    let o = Options {
+        match_case: true,
+        ..Options::default()
+    };
+    assert!(!parse("content:invoice", &o).unwrap().matches(&f));
+    assert!(hit("case:content:Invoice", &f));
+    // No wildcards: `*` is a character like any other.
+    assert!(!hit("content:hel*42", &f));
+    // Cheaper terms still decide first, and the rest of the query applies.
+    assert!(hit("ext:txt content:hello", &f));
+    assert!(!hit("ext:pdf content:hello", &f));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn content_matches_across_a_chunk_boundary() {
+    let d = dir("chunk");
+    let mut bytes = vec![b'x'; 1_048_576 - 3];
+    bytes.extend_from_slice(b"needle");
+    bytes.extend(std::iter::repeat_n(b'y', 100));
+    let f = file(&d, "big.txt", &bytes);
+    assert!(hit("content:needle", &f));
+    assert!(!hit("content:needles", &f));
+    // A two-byte character split by the boundary still decodes.
+    let mut bytes = vec![b'x'; 1_048_575];
+    bytes.extend_from_slice("é!".as_bytes());
+    let f = file(&d, "split.txt", &bytes);
+    assert!(hit("diacritics:content:xé!", &f));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn utf16_content_reads_little_and_big_endian() {
+    let d = dir("utf16");
+    let le = file(&d, "le.txt", &utf16("Quarterly Report", false));
+    let be = file(&d, "be.txt", &utf16("Quarterly Report", true));
+    assert!(hit("utf16content:report", &le));
+    assert!(!hit("utf16content:report", &be));
+    assert!(hit("utf16becontent:report", &be));
+    assert!(!hit("utf16becontent:report", &le));
+    assert!(!hit("content:report", &le));
+    let mut bom = vec![0xff, 0xfe];
+    bom.extend(utf16("Quarterly Report", false));
+    let bom = file(&d, "bom.txt", &bom);
+    assert!(hit("content:quarterly", &bom));
+    let mut bom_be = vec![0xfe, 0xff];
+    bom_be.extend(utf16("Quarterly Report", true));
+    let bom_be = file(&d, "bom-be.txt", &bom_be);
+    assert!(hit("content:quarterly", &bom_be));
+    // A surrogate pair split by the chunk boundary.
+    let mut big = vec![0xff, 0xfe];
+    big.extend(utf16(&"x".repeat(524_286), false));
+    big.extend(utf16("🙂ok", false));
+    let big = file(&d, "big16.txt", &big);
+    assert!(hit("content:x🙂ok", &big));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn ansicontent_reads_latin1_bytes() {
+    let d = dir("ansi");
+    let f = file(&d, "cafe.txt", b"caf\xe9");
+    assert!(hit("ansicontent:café", &f));
+    assert!(hit("diacritics:ansicontent:café", &f));
+    assert!(!hit("diacritics:utf8content:café", &f));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn content_never_matches_folders_or_unreadable_files() {
+    let d = dir("unreadable");
+    let sub = d.join("invoice");
+    std::fs::create_dir(&sub).unwrap();
+    let folder = Row::new(&sub);
+    assert!(!hit("content:", &folder));
+    assert!(!hit("content:invoice", &folder));
+    let missing = Row {
+        name: "gone.txt".into(),
+        path: d.join("gone.txt").to_string_lossy().into_owned(),
+        dir: false,
+    };
+    assert!(!hit("content:", &missing));
+    assert!(!hit("content:x", &missing));
+    #[cfg(unix)]
+    {
+        let fifo = d.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if made {
+            let row = Row {
+                name: "pipe".into(),
+                path: fifo.to_string_lossy().into_owned(),
+                dir: false,
+            };
+            // Opening a FIFO with no writer would block forever.
+            assert!(!hit("content:", &row));
+            assert!(!hit("content:x", &row));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn textplain_is_still_unsupported() {
+    let e = parse("textplain:x", &Options::default()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+    assert!(e.message.contains("not yet supported"), "{}", e.message);
+}

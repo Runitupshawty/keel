@@ -15,7 +15,7 @@
 //! [`Query::select`], which does both).
 //!
 //! The language reference is `docs/search.md`. Functions this crate does not evaluate yet
-//! (content and media functions) are refused with [`ErrorKind::Unsupported`] and the task
+//! (file, media and document properties) are refused with [`ErrorKind::Unsupported`] and the task
 //! that adds them ([`functions::UNSUPPORTED`]).
 
 use std::collections::BTreeMap;
