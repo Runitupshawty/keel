@@ -1485,8 +1485,12 @@ fn pdf(cmd: PdfCmd) -> i32 {
     };
     match written {
         Ok(lines) => {
+            // writeln!, not println!: a closed pipe (`| head -1`) ends the list, never panics.
+            let mut out = std::io::stdout().lock();
             for line in lines {
-                println!("{line}");
+                if writeln!(out, "{line}").is_err() {
+                    break;
+                }
             }
             OK
         }

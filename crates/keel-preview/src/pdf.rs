@@ -297,6 +297,7 @@ fn merge_child(from_images: bool, args: Vec<std::ffi::OsString>) -> ! {
         std::process::exit(64);
     };
     exit_when_parent_gone(stdin, gone);
+    crate::pdf_edit::REPORT_MADE.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
@@ -334,6 +335,7 @@ fn split_child(dpi: Option<u32>, args: Vec<std::ffi::OsString>) -> ! {
         _ => std::process::exit(64),
     };
     exit_when_parent_gone(std::io::stdin(), gone);
+    crate::pdf_edit::REPORT_MADE.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
@@ -406,6 +408,7 @@ fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
         std::process::exit(64);
     };
     exit_when_parent_gone(std::io::stdin(), gone);
+    crate::pdf_edit::REPORT_MADE.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(dir) = std::env::current_exe()
         .ok()
         .as_deref()
