@@ -37,7 +37,7 @@ use crate::terms::{self, split_terms, strip_ci};
 use crate::{Hit, Query, SearchState, Searcher};
 
 const NONE: u32 = u32::MAX;
-const NO_TIME: i64 = i64::MIN;
+pub(crate) const NO_TIME: i64 = i64::MIN;
 const BATCH: Duration = Duration::from_millis(500);
 /// The home index is walked again when its db is older than this.
 const MAX_AGE_SECS: i64 = 7 * 24 * 3600;
@@ -92,15 +92,15 @@ pub fn home_root() -> Option<PathBuf> {
 // The in-memory table
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Meta {
-    is_dir: bool,
-    size: u64,
+pub(crate) struct Meta {
+    pub(crate) is_dir: bool,
+    pub(crate) size: u64,
     /// Milliseconds since the epoch, `NO_TIME` when unknown.
-    mtime: i64,
+    pub(crate) mtime: i64,
     /// Creation time, milliseconds since the epoch, `NO_TIME` when unknown.
-    created: i64,
+    pub(crate) created: i64,
     /// [`attr`] bits.
-    attrs: u32,
+    pub(crate) attrs: u32,
 }
 
 const DIR_META: Meta = Meta {
@@ -859,7 +859,7 @@ fn attrs_of(md: &std::fs::Metadata, path: &Path) -> u32 {
     a
 }
 
-fn meta_of(md: &std::fs::Metadata, path: &Path) -> Meta {
+pub(crate) fn meta_of(md: &std::fs::Metadata, path: &Path) -> Meta {
     // A link counts as what it points at, like `walk` does.
     let link = md.file_type().is_symlink();
     let followed;
@@ -1241,7 +1241,7 @@ pub struct EntryInfo {
     pub attributes: u32,
 }
 
-fn time_of(ms: i64) -> Option<SystemTime> {
+pub(crate) fn time_of(ms: i64) -> Option<SystemTime> {
     (ms != NO_TIME).then(|| {
         if ms >= 0 {
             UNIX_EPOCH + Duration::from_millis(ms as u64)
@@ -1362,7 +1362,7 @@ impl Drop for WalkIndexSearcher {
 
 /// True when the query uses Everything's language beyond what [`compile`] reads (plain
 /// words, wildcards, quoted phrases, `folder:`, `in:`, `regex:`): functions, `|`, `!`, `< >`.
-fn needs_query(q: &Query) -> bool {
+pub(crate) fn needs_query(q: &Query) -> bool {
     !q.regex
         && split_terms(&q.text).iter().any(|t| {
             t.contains(['|', '!', '<', '>', '"'])
@@ -1425,14 +1425,9 @@ impl keel_query::Props for IndexRow<'_> {
     }
 }
 
-/// Evaluates `q` with keel-query over every live entry of `table`, ranked by path (a query
-/// that needs keel-query is never one plain literal, so exact/prefix ranking never applies).
-/// A typed `in:` replaces the pane folder and is resolved like [`compile`] resolves it.
-// shortcut: single-threaded and walks every entry, parallelise with Table::par if large
-// indexes are slow.
-fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
-    use keel_query::Props as _;
-    let opts = keel_query::Options {
+/// The keel-query options `q`'s switches stand for.
+pub(crate) fn query_options(q: &Query) -> keel_query::Options {
+    keel_query::Options {
         match_case: q.match_case,
         match_diacritics: q.match_diacritics,
         match_whole_words: q.whole_word,
@@ -1440,7 +1435,17 @@ fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
         regex: q.regex,
         whole_filename_wildcards: q.whole_filename_wildcards,
         ..keel_query::Options::default()
-    };
+    }
+}
+
+/// Evaluates `q` with keel-query over every live entry of `table`, ranked by path (a query
+/// that needs keel-query is never one plain literal, so exact/prefix ranking never applies).
+/// A typed `in:` replaces the pane folder and is resolved like [`compile`] resolves it.
+// shortcut: single-threaded and walks every entry, parallelise with Table::par if large
+// indexes are slow.
+fn full_query(table: &Table, q: &Query) -> anyhow::Result<Vec<Hit>> {
+    use keel_query::Props as _;
+    let opts = query_options(q);
     // shortcut: only the first typed `in:` is taken out; a second one stays for keel-query
     // (an unresolved, case-sensitive prefix), loop take_within if that ever matters.
     let (dir, text) = crate::scope(q);
@@ -1538,7 +1543,7 @@ impl Searcher for WalkIndexSearcher {
     fn query(&self, q: &Query) -> anyhow::Result<Vec<Hit>> {
         // A pane's folder outside the roots (another drive, a share): walk it.
         if let Some(dir) = crate::pane_folder(q).filter(|d| !self.covers(d)) {
-            return Ok(crate::walk(dir, q));
+            return crate::try_walk(dir, q);
         }
         anyhow::ensure!(
             self.shared.ready.load(Relaxed),
