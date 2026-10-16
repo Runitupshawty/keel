@@ -63,22 +63,23 @@ impl Column {
         Self::Changed,
     ];
 
+    /// The column's header in the interface language.
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Name => "Name",
-            Self::Subtree => "Subtree %",
-            Self::Percentage => "Percentage",
-            Self::Size => "Size",
-            Self::Allocated => "Size on disk",
-            Self::Items => "Items",
-            Self::Files => "Files",
-            Self::Folders => "Folders",
-            Self::Changed => "Last change",
-            Self::Attributes => "Attributes",
-            Self::Owner => "Owner",
-            Self::Accessed => "Last accessed",
-            Self::Created => "Created",
-        }
+        crate::i18n::tr(match self {
+            Self::Name => "disk_usage.col_name",
+            Self::Subtree => "disk_usage.col_subtree",
+            Self::Percentage => "disk_usage.col_percentage",
+            Self::Size => "disk_usage.col_size",
+            Self::Allocated => "disk_usage.col_allocated",
+            Self::Items => "disk_usage.col_items",
+            Self::Files => "disk_usage.col_files",
+            Self::Folders => "disk_usage.col_folders",
+            Self::Changed => "disk_usage.col_changed",
+            Self::Attributes => "disk_usage.col_attributes",
+            Self::Owner => "disk_usage.col_owner",
+            Self::Accessed => "disk_usage.col_accessed",
+            Self::Created => "disk_usage.col_created",
+        })
     }
 
     /// Read from the file system per visible row (not part of the scan).

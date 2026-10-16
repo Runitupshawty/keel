@@ -304,6 +304,70 @@ fn a_scan_runs_on_a_worker_and_fills_the_window() {
     assert_eq!(du.ranks()[types[0].extensions.iter().next().unwrap()], 0);
 }
 
+/// In Spanish the window's chrome (title, toolbar, column headers, charts, picker, steps)
+/// is Spanish and none of that English is left.
+#[test]
+fn disk_usage_window_is_spanish() {
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+    crate::i18n::set("es");
+    let (dir, _) = fixture();
+    let theme: crate::theme::Theme = toml::from_str(crate::theme::BUILTIN[0].1).unwrap();
+    let mut du = DiskUsage::default();
+    du.start(vec![Root::Path(dir.path().into())]);
+    type State = (DiskUsage, DuSettings, Vec<Action>);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .build_state(
+            move |ctx, (du, settings, out): &mut State| {
+                super::ui::window(ctx, du, settings, &[], &theme, out)
+            },
+            (du, DuSettings::default(), Vec::new()),
+        );
+    for _ in 0..500 {
+        h.step();
+        if h.state().0.model.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(3);
+    for es in [
+        "Uso del disco",
+        "Volver a escanear",
+        "Exportar",
+        "Columnas",
+        "% del subárbol",
+        "Extensión",
+        "Mapa de árbol",
+        "Árbol",
+    ] {
+        h.get_by_label(es);
+    }
+    for en in [
+        "Disk Usage",
+        "Rescan",
+        "Export",
+        "Columns",
+        "Subtree %",
+        "Extension",
+        "Treemap",
+    ] {
+        assert!(h.query_by_label(en).is_none(), "{en} is still English");
+    }
+    // The Select drives dialog.
+    h.state_mut().0.picker = Some(super::picker::Picker::new(&[]));
+    h.run_steps(2);
+    h.get_by_label("Seleccionar unidades");
+    h.get_by_label("Escanear");
+    assert!(h.query_by_label("Scan").is_none());
+    // The steps' lines and status.
+    let ops = vec![delete(&[dir.path()])];
+    let lines = super::steps::describe(&ops);
+    assert!(lines[0].starts_with("Mover 1 elemento(s)"), "{lines:?}");
+    crate::i18n::set("en");
+}
+
 /// The window draws a scan and its keys move the tree's cursor; Esc closes it.
 #[test]
 fn the_window_draws_the_tree_and_takes_its_keys() {
