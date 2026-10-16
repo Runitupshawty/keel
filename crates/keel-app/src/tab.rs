@@ -229,6 +229,8 @@ pub struct Tab {
     pub filelist_path: Option<std::path::PathBuf>,
     /// Rows were removed from the list since it was opened or saved.
     pub filelist_edited: bool,
+    /// Save list is writing this tab's list (a second Save waits until it is done).
+    pub filelist_saving: bool,
     // --- Task 46 ---
     /// Shown in the Sizes view: biggest first, folders mixed with files (set by the pane
     /// before drawing).
@@ -322,6 +324,7 @@ impl Tab {
             filelist: None,
             filelist_path: None,
             filelist_edited: false,
+            filelist_saving: false,
             sizes_view: false,
             totals_key: None,
             totals: Default::default(),
