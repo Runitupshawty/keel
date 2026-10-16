@@ -9,21 +9,23 @@ use std::path::PathBuf;
 
 /// Why the entry is greyed for remote, cloud, archive, library and multi-folder targets.
 #[cfg(windows)]
-pub const NOT_LOCAL: &str = "The Windows menu works on files in one folder on this computer";
+pub fn not_local() -> &'static str {
+    crate::i18n::tr("shell_menu.not_local")
+}
 
 /// The local paths the Windows menu acts on (the targets), or why it cannot.
 #[cfg(windows)]
 pub fn targets(tab: &Tab) -> Result<Vec<PathBuf>, &'static str> {
     let picked = tab.targets();
     if picked.is_empty() {
-        return Err("Select files or folders first");
+        return Err(crate::i18n::tr("shell_menu.select_first"));
     }
     let paths: Vec<PathBuf> = (picked.iter())
         .map(|e| e.path.to_local_path())
         .collect::<Option<_>>()
-        .ok_or(NOT_LOCAL)?;
+        .ok_or_else(not_local)?;
     if paths.iter().any(|p| p.parent() != paths[0].parent()) {
-        return Err(NOT_LOCAL);
+        return Err(not_local());
     }
     Ok(paths)
 }
@@ -72,6 +74,11 @@ pub(crate) mod win {
             .collect()
     }
 
+    /// "More options: …" in the interface language (shown on the UI thread).
+    fn more_options_error(e: &str) -> String {
+        crate::i18n::tr("shell_menu.error").replace("{error}", e)
+    }
+
     impl AppState {
         /// Adds the palette's "Shell: …" entries for pane `p`'s targets (asked for by the
         /// first "shell" typed). Never in tests: a walkthrough runs every palette entry.
@@ -97,7 +104,7 @@ pub(crate) mod win {
                 }
             });
             if let Err(e) = shown {
-                self.toasts.error(format!("More options: {e}"));
+                self.toasts.error(more_options_error(&e));
             }
         }
 
@@ -107,7 +114,7 @@ pub(crate) mod win {
                 return;
             };
             if let Err(e) = menu.invoke(id) {
-                self.toasts.error(format!("More options: {e:#}"));
+                self.toasts.error(more_options_error(&format!("{e:#}")));
             }
         }
     }

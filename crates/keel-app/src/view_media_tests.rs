@@ -602,3 +602,19 @@ fn media_live() {
     run(&mut h, 6.0);
     shot(&mut h, "dates");
 }
+
+/// The gallery's toolbar speaks the interface language, and its Spanish toggle works.
+#[test]
+fn gallery_toolbar_speaks_spanish() {
+    use egui_kittest::kittest::Queryable;
+    crate::i18n::set("es");
+    let mut media = Media::new(egui::Context::default(), Arc::new(Router::new()));
+    let mut tab = Tab::new(VPath::local(std::env::temp_dir()));
+    let mut h = egui_kittest::Harness::new_ui(|ui| header(ui, &mut tab, &mut media));
+    assert!(h.query_by_label("Dates").is_none());
+    h.get_by_label("Fechas").click();
+    h.run();
+    drop(h);
+    crate::i18n::set("en");
+    assert!(media.dates, "Fechas turned the date headers on");
+}

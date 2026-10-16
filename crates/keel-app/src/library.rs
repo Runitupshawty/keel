@@ -1780,7 +1780,7 @@ impl AppState {
                         }
                         if let Some(note) = &opened.note {
                             self.toasts
-                                .error(format!("Library: {note}; opened in this window"));
+                                .error(tr("library_msg.opened_here").replace("{note}", note));
                         }
                         *l.slot.write() = Some(opened.backend.clone());
                         l.events = opened.events;
@@ -1826,7 +1826,8 @@ impl AppState {
                         self.relist_library_tabs();
                     }
                     Err(e) => {
-                        self.toasts.error(format!("Library: {e}"));
+                        self.toasts
+                            .error(tr("library_msg.error").replace("{error}", &e));
                         l.error = Some(e);
                     }
                 }
@@ -2604,7 +2605,7 @@ impl AppState {
                 let Some(docs) =
                     directories::UserDirs::new().and_then(|u| u.document_dir().map(VPath::local))
                 else {
-                    return self.toasts.error("No Documents folder found");
+                    return self.toasts.error(tr("library_msg.no_documents"));
                 };
                 self.library_cmd(
                     p,

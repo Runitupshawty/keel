@@ -864,9 +864,11 @@ pub fn kinds_of(names: &[String]) -> Vec<(String, DriveKind)> {
 /// Ejects drive `name` on a worker; a failure is an error toast. The drive list is read
 /// again either way.
 fn spawn_eject(name: String, tx: crossbeam_channel::Sender<Msg>, ctx: egui::Context) -> bool {
+    // Taken here, on the UI thread: the worker's language is English.
+    let failed = tr("sidebar_collections.eject_error").replace("{name}", &name);
     crate::worker::spawn("keel-eject", move || {
         if let Err(e) = eject(&name) {
-            let text = format!("Could not eject {name}: {e:#}");
+            let text = failed.replace("{error}", &format!("{e:#}"));
             crate::worker::send(&tx, &ctx, Msg::Toast(text));
         }
         let drives = keel_vfs::drives();
@@ -995,7 +997,8 @@ impl AppState {
                 self.settings.sidebar.delete_space();
             }
             SidebarCmd::Eject(name) => {
-                self.toasts.info(format!("Ejecting {name}…"));
+                self.toasts
+                    .info(tr("sidebar_collections.ejecting").replace("{name}", &name));
                 if !spawn_eject(name, self.tx.clone(), self.ctx.clone()) {
                     self.toasts.error(tr("sidebar_collections.eject_failed"));
                 }

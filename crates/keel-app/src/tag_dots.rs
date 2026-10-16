@@ -5,6 +5,7 @@
 //! the dots, and written through when Keel sets or clears a tag on a local file.
 
 use crate::a11y::Named;
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::library::{real_of, LibCmd, LibraryUi};
 use crate::state::Msg;
@@ -77,7 +78,7 @@ pub fn dots(tags: &[Tag], on: &[TagId], native: &[FinderTag]) -> Vec<Dot> {
 /// "Tags: Red, Work" (what the dots say to a screen reader and on hover).
 pub fn describe(dots: &[Dot]) -> String {
     let names: Vec<&str> = dots.iter().map(|d| d.name.as_str()).collect();
-    format!("Tags: {}", names.join(", "))
+    tr("tag_dots.tags_list").replace("{names}", &names.join(", "))
 }
 
 /// Room the dots take after a name (0 for none).
@@ -241,13 +242,33 @@ pub fn color_row(ui: &mut egui::Ui, on: impl Fn(FinderColor) -> bool) -> Option<
                 let ring = Stroke::new(1.5_f32, ui.visuals().text_color());
                 ui.painter().circle_stroke(rect.center(), 8.0, ring);
             }
-            let verb = if set { "Remove the tag" } else { "Tag" };
-            if r.tip(&format!("{verb} {}", color.name())).clicked() {
+            let tip = if set {
+                "tag_dots.untag_color"
+            } else {
+                "tag_dots.tag_color"
+            };
+            if r.tip(&tr(tip).replace("{color}", color_name(color)))
+                .clicked()
+            {
                 clicked = Some(color);
             }
         }
     });
     clicked
+}
+
+/// A Finder color's name in the interface language.
+fn color_name(color: FinderColor) -> &'static str {
+    tr(match color {
+        FinderColor::None => "tag_dots.none",
+        FinderColor::Gray => "tag_dots.gray",
+        FinderColor::Green => "tag_dots.green",
+        FinderColor::Purple => "tag_dots.purple",
+        FinderColor::Blue => "tag_dots.blue",
+        FinderColor::Yellow => "tag_dots.yellow",
+        FinderColor::Red => "tag_dots.red",
+        FinderColor::Orange => "tag_dots.orange",
+    })
 }
 
 /// The context menu's row of color dots: a click toggles that color's tag on the
@@ -269,7 +290,7 @@ pub fn menu_row(ui: &mut egui::Ui, targets: &[&Entry], out: &mut Vec<Action>) {
         out.push(Action::Library(LibCmd::ToggleColor { color, paths: None }));
         ui.close_menu();
     }
-    if ui.button("Tags…").clicked() {
+    if ui.button(tr("tag_dots.tags_button")).clicked() {
         out.push(Action::Library(LibCmd::TagPicker));
         ui.close_menu();
     }
@@ -321,6 +342,8 @@ pub fn write_through(
             return;
         }
         let (tx, ctx) = (tx.clone(), ctx.clone());
+        // Taken here, on the UI thread: the worker's language is English.
+        let error_text = tr("tag_dots.finder_error").to_owned();
         crate::worker::spawn("keel-finder-tags", move || {
             use keel_core::finder_tags::{read_native, toggled, write_native};
             let mut done = Vec::new();
@@ -338,7 +361,7 @@ pub fn write_through(
             let msg = crate::library::LibMsg::Native(done);
             crate::worker::send(&tx, &ctx, Msg::Library(msg));
             if let Some(e) = failed {
-                crate::worker::send(&tx, &ctx, Msg::Toast(format!("Finder tags: {e}")));
+                crate::worker::send(&tx, &ctx, Msg::Toast(error_text.replace("{error}", &e)));
             }
         });
     }

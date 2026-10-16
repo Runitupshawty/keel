@@ -258,4 +258,66 @@ mod tests {
             assert_ne!(en, es, "{key} not translated");
         }
     }
+
+    /// The gallery view's controls, the tag dots and collection menu, the size chart, the
+    /// search chips, the details view, More options and the eject and library toasts.
+    #[test]
+    fn es_gallery_tags_and_menus() {
+        let keys = [
+            "view_media.tile_size_tip",
+            "view_media.dates",
+            "view_media.dates_tip",
+            "view_media.other_files",
+            "tag_dots.tags_button",
+            "tag_dots.tag_color",
+            "tag_dots.untag_color",
+            "tag_dots.tags_list",
+            "tag_dots.finder_error",
+            "tag_dots.red",
+            "treemap_chart.empty",
+            "treemap_chart.share_of",
+            "treemap_chart.shown_folder",
+            "treemap_chart.share_of_all",
+            "treemap_chart.besides",
+            "treemap_chart.file_type",
+            "chip_row.contents_on_tip",
+            "chip_row.contents_off_tip",
+            "chip_row.ext_name",
+            "chip_row.ext_tip",
+            "pane.add_to_collection",
+            "pane.remove_from_collection",
+            "view_details.collapse",
+            "view_details.expand",
+            "view_details.password_protected",
+            "view_details.sorted_ascending",
+            "view_details.offline_tip",
+            "view_details.favorite_tip",
+            "shell_menu.not_local",
+            "shell_menu.select_first",
+            "shell_menu.error",
+            "sidebar_collections.ejecting",
+            "sidebar_collections.eject_error",
+            "library_msg.error",
+            "library_msg.opened_here",
+            "library_msg.no_documents",
+            "cloud_toasts.copy_link_error",
+        ];
+        for key in keys {
+            set("en");
+            let en = tr(key).to_owned();
+            set("es");
+            let es = tr(key).to_owned();
+            set("en");
+            assert_ne!(en, key, "{key} missing");
+            assert_ne!(en, es, "{key} not translated");
+            assert_eq!(placeholders(&en), placeholders(&es), "{key} placeholders");
+        }
+        set("es");
+        let eject = tr("sidebar_collections.eject_error").replace("{name}", "USB");
+        assert_eq!(
+            eject.replace("{error}", "busy"),
+            "No se pudo expulsar USB: busy"
+        );
+        set("en");
+    }
 }

@@ -3,6 +3,7 @@
 //! within two screens of it are prefetched. Selection, keys, drag and the context menu are
 //! the grid view's.
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::media::{self, Media, MediaType, Req, Row, Tex, TileSize};
 use crate::pane::{context_menu, drag_and_drop, handle_click, ViewCx};
@@ -54,7 +55,7 @@ fn header(ui: &mut egui::Ui, tab: &mut Tab, m: &mut Media) {
         for s in TileSize::ALL {
             if ui
                 .selectable_label(m.tile == s, s.label())
-                .on_hover_text("Tile size (Ctrl+wheel)")
+                .on_hover_text(tr("view_media.tile_size_tip"))
                 .clicked()
             {
                 m.tile = s;
@@ -62,8 +63,8 @@ fn header(ui: &mut egui::Ui, tab: &mut Tab, m: &mut Media) {
         }
         ui.separator();
         if ui
-            .selectable_label(m.dates, "Dates")
-            .on_hover_text("Group photos by the day they were taken")
+            .selectable_label(m.dates, tr("view_media.dates"))
+            .on_hover_text(tr("view_media.dates_tip"))
             .clicked()
         {
             m.dates = !m.dates;
@@ -252,7 +253,7 @@ pub fn ui(
                 Row::Header(day) => {
                     let label = match day {
                         Some(d) => media::day_label(d),
-                        None => "Folders and other files".into(),
+                        None => tr("view_media.other_files").into(),
                     };
                     ui.painter().text(
                         pos2(origin.x + GAP, top + HEADER_H / 2.0 + 2.0),

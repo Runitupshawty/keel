@@ -173,6 +173,8 @@ library_crumb = "Library › {name}"
 filter = "Filter"
 filter_hint = "type to filter"
 clear_filter = "Clear filter (Esc)"
+add_to_collection = "Add to collection"
+remove_from_collection = "Remove from collection"
 
 # Tab titles.
 [tab]
@@ -2166,6 +2168,14 @@ copies_tip = "Copies of the content and the failure domains they span (hashed fi
 tags = "Tags"
 alt_click_tip = "Alt+click: every folder inside too"
 listing_tip = "Listing this folder"
+collapse = "Collapse {name}"
+expand = "Expand {name}"
+password_protected = "Password-protected"
+sorted_ascending = "{name}, sorted ascending"
+sorted_descending = "{name}, sorted descending"
+offline = "offline"
+offline_tip = "{name} is {state}: listed from the library index"
+favorite_tip = "Favorite (Ctrl+D)"
 
 # Undo: the toasts, the palette entry and the questions (undo.rs).
 [undo]
@@ -2446,6 +2456,9 @@ restore_title = "Restore library"
 backup_filter = "Keel backup"
 tag_outside_mac = "Add the folder's drive to the library to tag items that are not on this Mac"
 tag_outside = "Add the folder's drive to the library to tag it"
+error = "Library: {error}"
+opened_here = "Library: {note}; opened in this window"
+no_documents = "No Documents folder found"
 
 [library_text]
 offline = "offline (last seen {seen})"
@@ -2861,6 +2874,8 @@ clear_temporary = "Clear Temporary (this process)"
 new = "New collection…"
 eject_failed = "Could not start ejecting"
 only_folders = "Only folders can be added to the sidebar"
+ejecting = "Ejecting {name}…"
+eject_error = "Could not eject {name}: {error}"
 
 [palette_collections]
 add_to = "Add to collection: {name}"
@@ -2881,6 +2896,7 @@ sign_in = "Sign in"
 gone = "That cloud account is no longer configured"
 link_cloud_only = "Copy link works on cloud files"
 link_busy = "Copy link: answer the open question first, then ask again for {name}"
+copy_link_error = "Copy link: {error}"
 
 # The file list's Export results dialog, pickers and toasts (filelist_ui.rs).
 [filelist_ui]
@@ -2902,3 +2918,48 @@ load_failed = "File list: {error}"
 exported_one = "Exported 1 row to {path}"
 exported = "Exported {n} rows to {path}"
 export_failed = "Export: {error}"
+
+# Gallery view: the size buttons, the date toggle and its headers (view_media.rs).
+[view_media]
+tile_size_tip = "Tile size (Ctrl+wheel)"
+dates = "Dates"
+dates_tip = "Group photos by the day they were taken"
+other_files = "Folders and other files"
+
+# The context menu's tag color dots and the Tags… button (tag_dots.rs).
+[tag_dots]
+tags_button = "Tags…"
+tag_color = "Tag {color}"
+untag_color = "Remove the tag {color}"
+tags_list = "Tags: {names}"
+finder_error = "Finder tags: {error}"
+gray = "Gray"
+green = "Green"
+purple = "Purple"
+blue = "Blue"
+yellow = "Yellow"
+red = "Red"
+orange = "Orange"
+none = "None"
+
+# The size chart's empty state and hover tip (treemap/widget.rs).
+[treemap_chart]
+empty = "Nothing to show: no sizes known here yet"
+share_of = "{size}, {pct} % of {name}"
+shown_folder = "the shown folder"
+share_of_all = "{pct} % of everything shown"
+besides = "What the folder holds besides the items shown"
+file_type = "Type: .{ext}"
+
+# The library search's filter chips (chip_row.rs; keel-web keeps the English).
+[chip_row]
+contents_on_tip = "Words also match the text inside documents. Off adds contents:off"
+contents_off_tip = "Names only (contents:off). On searches the text inside documents too"
+ext_name = "Type: another extension"
+ext_tip = "Type an extension and press Enter: ext:<extension>"
+
+# Windows: More options, the shell's own menu (shell_menu.rs).
+[shell_menu]
+not_local = "The Windows menu works on files in one folder on this computer"
+select_first = "Select files or folders first"
+error = "More options: {error}"

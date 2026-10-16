@@ -1463,7 +1463,7 @@ fn more_options_only_on_local_files() {
     assert!(wait(&mut h, 10, &listed));
     right_click_row(&mut h, "bread.md");
     assert_eq!(disabled(&h), [true], "greyed inside an archive");
-    assert!(has(&h, crate::shell_menu::NOT_LOCAL), "with its reason");
+    assert!(has(&h, crate::shell_menu::not_local()), "with its reason");
     shot(&mut h, "more-options-greyed");
 }
 

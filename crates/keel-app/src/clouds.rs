@@ -1571,7 +1571,8 @@ impl AppState {
                     .info(tr("cloud_toasts.link_busy").replace("{name}", path.name()));
             }
             Ok(ShareLink::Confirm { question }) => self.clouds.link_ask = Some((path, question)),
-            Err(e) => self.toasts.error(format!("Copy link: {e:#}")),
+            Err(e) => (self.toasts)
+                .error(tr("cloud_toasts.copy_link_error").replace("{error}", &format!("{e:#}"))),
         }
     }
 
