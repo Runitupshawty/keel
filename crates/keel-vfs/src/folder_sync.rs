@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileType, Metadata};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -170,8 +171,9 @@ pub fn preview_excluding(
 
 /// [`preview_excluding`]; with `checksum`, a file whose size and time match on both sides is
 /// also read on both sides, and differing bytes make it an update (SRC wins; in two-way it is
-/// a [`BOTH_SIDES`] skip, as neither side is newer). A file that cannot be opened for the
-/// check is skipped. Cancel during the reads is an error.
+/// a [`BOTH_SIDES`] skip, as neither side is newer). A file that cannot be opened or read for
+/// the check is skipped, each file read once even in two-way. Cancel during the reads is an
+/// error.
 pub fn preview_checked(
     src: &Path,
     dst: &Path,
@@ -181,10 +183,27 @@ pub fn preview_checked(
     cancel: &AtomicBool,
 ) -> anyhow::Result<Preview> {
     if mode == Mode::TwoWay {
-        let a = preview_checked(src, dst, Mode::Copy, exclude, checksum, cancel)?;
-        let b = preview_checked(dst, src, Mode::Copy, exclude, checksum, cancel)?;
+        let none = BTreeSet::new();
+        let (a, differ) = walk(src, dst, Mode::Copy, exclude, checksum, &none, cancel)?;
+        // The bytes were read once already; the way back only needs to know which differ.
+        let (b, _) = walk(dst, src, Mode::Copy, exclude, false, &differ, cancel)?;
         return Ok(two_way(a, b));
     }
+    Ok(walk(src, dst, mode, exclude, checksum, &BTreeSet::new(), cancel)?.0)
+}
+
+/// [`preview_checked`] for one mode other than two-way. A file in `known_different` whose
+/// size and time match is an update without being read. Also returns the files whose only
+/// difference was their bytes.
+fn walk(
+    src: &Path,
+    dst: &Path,
+    mode: Mode,
+    exclude: &[String],
+    checksum: bool,
+    known_different: &BTreeSet<PathBuf>,
+    cancel: &AtomicBool,
+) -> anyhow::Result<(Preview, BTreeSet<PathBuf>)> {
     let mut patterns = Vec::new();
     for x in exclude.iter().filter(|x| !x.is_empty()) {
         if x.contains(['/', '\\']) {
@@ -213,13 +232,15 @@ pub fn preview_checked(
         cancel,
         exclude: patterns,
         checksum,
+        known_different,
+        differ: BTreeSet::new(),
         out: Preview::default(),
         archive: Vec::new(),
     };
     w.both(&s, &d, Path::new(""))?;
     w.out.steps.sort_by(|a, b| a.rel().cmp(b.rel()));
     w.out.steps.append(&mut w.archive);
-    Ok(w.out)
+    Ok((w.out, w.differ))
 }
 
 const BOTH_SIDES: &str = "changed on both sides";
@@ -392,6 +413,10 @@ struct Walk<'a> {
     exclude: Vec<Vec<char>>,
     /// Read both copies of a file whose size and time match ([`preview_checked`]).
     checksum: bool,
+    /// Files already found to differ by their bytes: an update without being read.
+    known_different: &'a BTreeSet<PathBuf>,
+    /// Files whose size and time match but whose bytes differ.
+    differ: BTreeSet<PathBuf>,
     out: Preview,
     /// Archive mode: the SRC files to move out after the copy, in walk order.
     archive: Vec<Step>,
@@ -660,16 +685,35 @@ impl Walk<'_> {
                 return Ok(());
             }
         };
+        // Swapped for a FIFO, device or link since the listing.
+        if !sm.is_file() || !dm.is_file() {
+            self.skip(rel, SPECIAL);
+            return Ok(());
+        }
         let dst_newer = dt.duration_since(st).is_ok_and(|d| d > SLACK);
         let src_newer = st.duration_since(dt).is_ok_and(|d| d > SLACK);
         let mut same = sm.len() == dm.len() && !dst_newer && !src_newer;
-        if same && self.checksum {
-            // same_bytes counts an open error as a difference; here it is a skip instead.
-            if let Err(e) = fs::File::open(src).and_then(|_| fs::File::open(dst)) {
-                self.skip(rel, e.to_string());
-                return Ok(());
+        if same && self.known_different.contains(&rel) {
+            same = false;
+        } else if same && self.checksum {
+            let (mut a, mut b) = match (open_file(src), open_file(dst)) {
+                (Ok(Some(a)), Ok(Some(b))) => (a, b),
+                (Err(e), _) | (_, Err(e)) => {
+                    self.skip(rel, e.to_string());
+                    return Ok(());
+                }
+                _ => {
+                    self.skip(rel, SPECIAL);
+                    return Ok(());
+                }
+            };
+            match self.bytes_match(&rel, &mut a, &mut b)? {
+                Some(s) => same = s,
+                None => return Ok(()),
             }
-            same = same_bytes(src, dst, self.cancel)?;
+            if !same {
+                self.differ.insert(rel.clone());
+            }
         }
         if same {
             self.out.same += 1;
@@ -687,6 +731,23 @@ impl Walk<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Whether `a` and `b` hold the same bytes; `None` (and a skip for `rel`) when a read
+    /// failed, as the files may still be identical.
+    fn bytes_match(
+        &mut self,
+        rel: &Path,
+        a: &mut impl Read,
+        b: &mut impl Read,
+    ) -> anyhow::Result<Option<bool>> {
+        match same_bytes(a, b, self.cancel)? {
+            Ok(same) => Ok(Some(same)),
+            Err(e) => {
+                self.skip(rel.to_owned(), e.to_string());
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -965,20 +1026,48 @@ fn archive_one(
             && m.modified()
                 .is_ok_and(|t| t.duration_since(modified).unwrap_or_else(|e| e.duration()) <= SLACK)
     });
-    if !matches || !same_bytes(&sp, &dst.join(rel), cancel)? {
+    // A read error, like any other doubt, means the copy does not match.
+    let same = matches
+        && match (open_file(&sp), open_file(&dst.join(rel))) {
+            (Ok(Some(mut a)), Ok(Some(mut b))) => {
+                matches!(same_bytes(&mut a, &mut b, cancel)?, Ok(true))
+            }
+            _ => false,
+        };
+    if !same {
         return Err(anyhow!("the destination copy does not match"));
     }
     // shortcut: empty SRC folders are kept; remove them in a later slice.
     remove(&sp)
 }
 
-/// Whether `a` and `b` hold the same bytes; a read error counts as a difference. `Err` only
-/// on cancel.
-fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> anyhow::Result<bool> {
-    use std::io::Read;
-    let (Ok(mut a), Ok(mut b)) = (fs::File::open(a), fs::File::open(b)) else {
-        return Ok(false);
-    };
+/// Opens `p` for reading if it is a regular file (`None` if not), never following a link and
+/// never waiting on a FIFO or device.
+fn open_file(p: &Path) -> std::io::Result<Option<fs::File>> {
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let f = o.open(p)?;
+    Ok(f.metadata()?.is_file().then_some(f))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`same_bytes`] ran on this thread.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `a` and `b` hold the same bytes; the inner `Err` is a read error (a short `b` is a
+/// difference, not an error). The outer `Err` is cancel.
+fn same_bytes(
+    a: &mut (impl Read + ?Sized),
+    b: &mut (impl Read + ?Sized),
+    cancel: &AtomicBool,
+) -> anyhow::Result<std::io::Result<bool>> {
+    use std::io::ErrorKind;
+    #[cfg(test)]
+    READS.with(|r| r.set(r.get() + 1));
     let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -986,15 +1075,20 @@ fn same_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> anyhow::Result<bool> {
         }
         let n = match a.read(&mut x) {
             Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Ok(Err(e)),
         };
         // b must give exactly the same n bytes (or end with a too when n == 0).
-        if b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
-            return Ok(false);
+        match b.read_exact(&mut y[..n]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(Ok(false)),
+            Err(e) => return Ok(Err(e)),
+        }
+        if x[..n] != y[..n] {
+            return Ok(Ok(false));
         }
         if n == 0 {
-            return Ok(b.read(&mut y[..1]).is_ok_and(|m| m == 0));
+            return Ok(b.read(&mut y[..1]).map(|m| m == 0));
         }
     }
 }
@@ -2151,6 +2245,108 @@ mod tests {
         let (_t, s, d) = same_time_pair("aaaa", "aaaa");
         let r = preview_checked(&s, &d, Mode::Copy, &[], true, &AtomicBool::new(true));
         assert!(r.is_err());
+    }
+
+    /// Gives `left` bytes of `a`, then fails.
+    struct Failing(usize);
+
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("disk gone"));
+            }
+            let n = self.0.min(buf.len());
+            buf[..n].fill(b'a');
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+
+    fn walker<'a>(cancel: &'a AtomicBool, none: &'a BTreeSet<PathBuf>) -> Walk<'a> {
+        Walk {
+            mode: Mode::Copy,
+            cancel,
+            exclude: Vec::new(),
+            checksum: true,
+            known_different: none,
+            differ: BTreeSet::new(),
+            out: Preview::default(),
+            archive: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn checksum_read_error_is_a_skip_not_an_update() {
+        let no = AtomicBool::new(false);
+        let r = |a: &mut dyn Read, b: &mut dyn Read| same_bytes(a, b, &no).unwrap();
+        assert!(r(&mut Failing(2), &mut &b"aaaa"[..]).is_err());
+        assert!(r(&mut &b"aaaa"[..], &mut Failing(2)).is_err());
+        // A short file is a difference, not an error.
+        assert!(!r(&mut &b"aaaa"[..], &mut &b"aa"[..]).unwrap());
+        assert!(!r(&mut &b"aa"[..], &mut &b"aaaa"[..]).unwrap());
+        assert!(r(&mut &b"aaaa"[..], &mut &b"aaaa"[..]).unwrap());
+        let none = BTreeSet::new();
+        let mut w = walker(&no, &none);
+        let got = w.bytes_match(Path::new("a.txt"), &mut Failing(2), &mut &b"aaaa"[..]);
+        assert_eq!(got.unwrap(), None);
+        assert_eq!(
+            w.out.steps,
+            vec![Step::Skip {
+                rel: p("a.txt"),
+                why: "disk gone".into()
+            }]
+        );
+        assert_eq!(w.out.copy_bytes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_skips_an_entry_that_is_not_a_regular_file() {
+        let (_t, s, d) = same_time_pair("aaaa", "aaaa");
+        let fifo = d.join("pipe");
+        let ok = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(ok.unwrap().success());
+        let (no, none) = (AtomicBool::new(false), BTreeSet::new());
+        let mut w = walker(&no, &none);
+        w.compare(&s.join("a.txt"), &fifo, p("a.txt")).unwrap();
+        assert_eq!(
+            w.out.steps,
+            vec![Step::Skip {
+                rel: p("a.txt"),
+                why: SPECIAL.into()
+            }]
+        );
+        // Opening a FIFO with no writer must not block, and a link is never followed.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(open_file(&fifo).map(|f| f.is_some())).unwrap());
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open blocked");
+        assert!(!got.unwrap());
+        let link = d.join("link");
+        std::os::unix::fs::symlink(d.join("a.txt"), &link).unwrap();
+        assert!(open_file(&link).is_err());
+        assert!(open_file(&d.join("a.txt")).unwrap().is_some());
+    }
+
+    #[test]
+    fn checksum_two_way_reads_each_file_once() {
+        let (_t, s, d) = same_time_pair("aaaa", "aaaa");
+        let when = mtime(&s.join("a.txt"));
+        for dir in [&s, &d] {
+            fs::write(dir.join("b.txt"), "bbbb").unwrap();
+            let f = fs::File::options().write(true).open(dir.join("b.txt"));
+            f.unwrap().set_modified(when).unwrap();
+        }
+        READS.with(|r| r.set(0));
+        let two = checked(&s, &d, Mode::TwoWay, true).unwrap();
+        assert!(two.steps.is_empty(), "{:?}", two.steps);
+        assert_eq!(READS.with(|r| r.get()), 2);
+        let (_t, s, d) = same_time_pair("aaaa", "bbbb");
+        READS.with(|r| r.set(0));
+        let two = checked(&s, &d, Mode::TwoWay, true).unwrap();
+        assert_eq!(READS.with(|r| r.get()), 1);
+        assert!(matches!(&two.steps[..], [Step::Skip { why, .. }] if why == BOTH_SIDES));
     }
 
     #[test]
