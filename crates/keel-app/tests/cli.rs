@@ -1792,3 +1792,79 @@ fn keel_image_convert_writes_beside_the_source() {
     let usage = env.run(&["image", "convert", &s(&png), "--to", "png", "--max", "0"]);
     assert_eq!(usage.status.code(), Some(2));
 }
+
+#[test]
+fn video_convert_refuses_options_the_format_ignores() {
+    let env = env();
+    let clip = env.files.path().join("clip.mp4");
+    std::fs::write(&clip, b"not checked: refused first").unwrap();
+    for args in [
+        &["--to", "mp3", "--crop", "square"][..],
+        &["--to", "mkv", "--even-volume"],
+        &["--to", "m4a", "--mute"],
+        &["--to", "mkv", "--turn", "right"],
+        &["--to", "png", "--size", "480"],
+        &["--to", "png", "--end", "2"],
+        &["--to", "mp4", "--start", "5", "--end", "2"],
+        &["--to", "mp4", "--start", "soon"],
+        &["--to", "mp4", "--mute", "--even-volume"],
+    ] {
+        let mut all = vec!["video", "convert"];
+        let path = s(&clip);
+        all.push(&path);
+        all.extend_from_slice(args);
+        let out = env.run(&all);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(!out.stderr.is_empty(), "{args:?}");
+    }
+    let mut left: Vec<_> = std::fs::read_dir(env.files.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["clip.mp4", "docs", "notes.txt"]);
+}
+
+#[test]
+fn video_convert_writes_beside_each_file() {
+    let Some(ffmpeg) = keel_core::find_tool("ffmpeg") else {
+        eprintln!("skipped: ffmpeg is not installed");
+        return;
+    };
+    let env = env();
+    let dir = env.files.path();
+    let clip = dir.join("clip.mkv");
+    let status = Command::new(ffmpeg)
+        .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=1:size=1280x720:rate=25")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-c:v", "mpeg4", "-c:a", "aac", "-shortest"])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg could not make the test clip");
+    let m4a = dir.join("clip.m4a");
+    let text = env.ok(&["video", "convert", &s(&clip), "--to", "m4a"]);
+    assert_eq!(text.trim(), format!("Wrote {}", m4a.display()));
+    assert!(std::fs::metadata(&m4a).unwrap().len() > 0);
+    // A file that is not media fails and is named; the clip after it still converts.
+    let notes = dir.join("notes.txt");
+    let mp4 = dir.join("clip.mp4");
+    let out = env.run(&[
+        "video",
+        "convert",
+        &s(&notes),
+        &s(&clip),
+        "--to",
+        "mp4",
+        "--size",
+        "480",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("Wrote {}", mp4.display())
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&s(&notes)));
+    assert!(std::fs::metadata(&mp4).unwrap().len() > 0);
+}

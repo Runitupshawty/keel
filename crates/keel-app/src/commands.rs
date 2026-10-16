@@ -6,7 +6,7 @@
 
 use crate::cli::{
     Command, Conflict, DaemonCmd, DuArgs, ImageCmd, LibraryCmd, LinkKind, OrganizeBy, PdfCmd,
-    PlanCmd, SourcesCmd, TagCmd,
+    PlanCmd, SourcesCmd, TagCmd, VideoCmd,
 };
 use keel_api::client::Client;
 use keel_api::config::HostConfig;
@@ -213,6 +213,7 @@ pub fn run(cmd: Command, profile: &str, json: bool) -> i32 {
         // keel, after which the child removes its own `.keel-partial-` file and exits.
         Command::Pdf(p) => return pdf(p),
         Command::Image(i) => return image(i, json),
+        Command::Video(v) => return video(v, json),
         cmd => cmd,
     };
     let cfg = match HostConfig::load(profile) {
@@ -1397,6 +1398,7 @@ fn command(
         | Command::Recover(_)
         | Command::Pdf(_)
         | Command::Image(_)
+        | Command::Video(_)
         | Command::FolderSync(_) => {
             unreachable!("handled by run")
         }
@@ -1418,11 +1420,8 @@ fn image(cmd: ImageCmd, json: bool) -> i32 {
     } = cmd;
     // Never set: Ctrl-C ends the process (see `ImageCmd::Convert`).
     let never = std::sync::atomic::AtomicBool::new(false);
-    let (mut written, mut failed) = (Vec::new(), Vec::new());
-    // writeln!, not println!: a closed pipe (`| head -1`) never panics.
-    let mut out = std::io::stdout().lock();
-    for file in &files {
-        match crate::image_convert::run(
+    convert_each(&files, json, |file| {
+        crate::image_convert::run(
             std::slice::from_ref(file),
             to,
             quality,
@@ -1433,7 +1432,95 @@ fn image(cmd: ImageCmd, json: bool) -> i32 {
             black_and_white,
             &|_| {},
             &never,
-        ) {
+        )
+    })
+}
+
+/// `keel video convert`: options the format ignores are refused before anything is
+/// written, then each file is converted on its own, as `keel image convert` does.
+fn video(cmd: VideoCmd, json: bool) -> i32 {
+    use crate::video_convert::{takes_crop, takes_even_volume, Edit, Format, Trim};
+    let VideoCmd::Convert {
+        files,
+        to,
+        size,
+        start,
+        end,
+        turn,
+        quality,
+        crop,
+        mute,
+        even_volume,
+    } = cmd;
+    let format = to.format();
+    let name = format.extension();
+    let picture = matches!(
+        format,
+        Format::Mp4 | Format::Webm | Format::Gif | Format::Png
+    );
+    let refused = [
+        (end.is_some() && format == Format::Png, "--end"),
+        (crop.is_some() && !takes_crop(format), "--crop"),
+        (even_volume && !takes_even_volume(format), "--even-volume"),
+        (
+            mute && !matches!(format, Format::Mp4 | Format::Webm | Format::Mkv),
+            "--mute",
+        ),
+        (turn.is_some() && !picture, "--turn"),
+        (
+            size.max_height().is_some() && (!picture || format == Format::Png),
+            "--size",
+        ),
+    ];
+    if let Some((_, flag)) = refused.iter().find(|(r, _)| *r) {
+        eprintln!("keel: {flag} does not apply to --to {name}");
+        return USAGE;
+    }
+    if mute && even_volume {
+        eprintln!("keel: --even-volume has no sound to work on with --mute");
+        return USAGE;
+    }
+    let trim = match Trim::parse(start.as_deref().unwrap_or(""), end.as_deref().unwrap_or("")) {
+        Ok(trim) => trim,
+        Err(e) => {
+            eprintln!("keel: --start/--end: {e}");
+            return USAGE;
+        }
+    };
+    let edit = Edit {
+        turn: turn.unwrap_or_default(),
+        quality,
+        mute,
+        even_volume,
+        crop: crop.unwrap_or_default(),
+    };
+    // Never set: Ctrl-C ends the process (see `VideoCmd::Convert`).
+    let never = std::sync::atomic::AtomicBool::new(false);
+    convert_each(&files, json, |file| {
+        crate::video_convert::run(
+            std::slice::from_ref(file),
+            format,
+            size.max_height(),
+            trim,
+            edit,
+            &|_| {},
+            &never,
+        )
+    })
+}
+
+/// Runs `convert` on each file on its own, so one that fails does not stop the rest:
+/// `Wrote <path>` per output, or one `{"written", "failed"}` document with `json`.
+fn convert_each(
+    files: &[std::path::PathBuf],
+    json: bool,
+    convert: impl Fn(&std::path::PathBuf) -> anyhow::Result<Vec<std::path::PathBuf>>,
+) -> i32 {
+    let (mut written, mut failed) = (Vec::new(), Vec::new());
+    // writeln!, not println!: a closed pipe (`| head -1`) never panics.
+    let mut out = std::io::stdout().lock();
+    for file in files {
+        match convert(file) {
             Ok(paths) => {
                 for path in paths {
                     // As text: a path that is not UTF-8 cannot be a JSON string.
