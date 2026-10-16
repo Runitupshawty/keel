@@ -46,7 +46,7 @@ pub struct SyncDialog {
     /// The running preview's cancel flag.
     running: Option<Arc<AtomicBool>>,
     pub preview: Option<Result<Ready, String>>,
-    /// Mirror: Sync was pressed once and asks about the Trash.
+    /// Mirror or archive: Sync was pressed once and asks about the Trash.
     pub confirm: bool,
     tx: Sender<Msg>,
     ctx: egui::Context,
@@ -125,12 +125,17 @@ impl SyncDialog {
         self.preview.as_ref()?.as_ref().ok()
     }
 
-    /// The Sync button: the job's action, or (mirror with deletes, first press) the Trash
-    /// question.
+    /// The Sync button: the job's action, or (mirror with deletes or archive with source
+    /// files to move, first press) the Trash question.
     pub fn sync(&mut self) -> Option<Action> {
         let r = self.ready().filter(|r| r.work)?;
         let p = r.plan.clone();
-        if self.mode == Mode::Mirror && r.totals.delete > 0 && !self.confirm {
+        let trashes = match self.mode {
+            Mode::Mirror => r.totals.delete,
+            Mode::Archive => r.totals.archive,
+            _ => 0,
+        };
+        if trashes > 0 && !self.confirm {
             self.confirm = true;
             return None;
         }
@@ -158,7 +163,8 @@ pub fn preview(
     folder_sync::preview_excluding(src, dst, mode, &exclude, cancel).map_err(|e| format!("{e:#}"))
 }
 
-/// What the job runs: the preview the user saw, mirror deletes to the Trash.
+/// What the job runs: the preview the user saw; mirror deletes and archived source files
+/// go to the Trash.
 pub fn run(
     src: &Path,
     dst: &Path,
@@ -172,7 +178,9 @@ pub fn run(
             keel_vfs::local::trash_local(p).map(|_| ())
         }),
         Mode::TwoWay => folder_sync::apply_two_way(src, dst, preview, cancel),
-        Mode::Archive => Err(anyhow::anyhow!("archive runs from the command line only")),
+        Mode::Archive => folder_sync::apply_archive(src, dst, preview, cancel, &|p| {
+            keel_vfs::local::trash_local(p).map(|_| ())
+        }),
     }
 }
 
@@ -186,6 +194,9 @@ pub fn summary(a: &Applied) -> String {
         a.deleted,
         format_size(a.bytes, DECIMAL)
     );
+    if a.archived > 0 {
+        text.push_str(&format!(", {} source files moved to the Trash", a.archived));
+    }
     if let Some(first) = a.failed.first() {
         text.push_str(&format!(
             "; {} failed, first: {}: {}",
@@ -202,6 +213,7 @@ pub struct Totals {
     pub copy: usize,
     pub update: usize,
     pub delete: usize,
+    pub archive: usize,
     pub back: usize,
     pub skip: usize,
 }
@@ -213,10 +225,10 @@ pub fn totals(p: &Preview) -> Totals {
             Step::Copy { .. } => t.copy += 1,
             Step::Update { .. } => t.update += 1,
             Step::Delete { .. } => t.delete += 1,
+            Step::Archive { .. } => t.archive += 1,
             Step::CopyBack { .. } | Step::UpdateBack { .. } => t.back += 1,
             Step::KeepNewer { .. } | Step::Skip { .. } => t.skip += 1,
-            // The window never makes an archive preview (command line only).
-            Step::MakeFolder { .. } | Step::MakeFolderBack { .. } | Step::Archive { .. } => {}
+            Step::MakeFolder { .. } | Step::MakeFolderBack { .. } => {}
         }
     }
     t
@@ -237,7 +249,8 @@ fn kind(s: &Step) -> &'static str {
         Step::Copy { .. } => "folder_sync.step_copy",
         Step::Update { .. } => "folder_sync.step_update",
         Step::MakeFolder { .. } => "folder_sync.step_mkdir",
-        Step::Delete { .. } | Step::Archive { .. } => "folder_sync.step_trash",
+        Step::Delete { .. } => "folder_sync.step_trash",
+        Step::Archive { .. } => "folder_sync.step_archive",
         Step::KeepNewer { .. } => "folder_sync.step_keep_newer",
         Step::Skip { .. } => "folder_sync.step_skip",
         Step::CopyBack { .. } => "folder_sync.step_copy_back",
@@ -266,6 +279,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut SyncDialog, cancel: &mut bool) -> Option<Ac
         (Mode::Copy, "folder_sync.mode_copy"),
         (Mode::Mirror, "folder_sync.mode_mirror"),
         (Mode::TwoWay, "folder_sync.mode_two_way"),
+        (Mode::Archive, "folder_sync.mode_archive"),
     ] {
         if ui.radio(d.mode == mode, tr(key)).clicked() {
             d.set_mode(mode);
@@ -300,6 +314,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut SyncDialog, cancel: &mut bool) -> Option<Ac
             .replace("{bytes}", &format_size(p.copy_bytes, DECIMAL))
             .replace("{update}", &t.update.to_string())
             .replace("{delete}", &t.delete.to_string())
+            .replace("{archive}", &t.archive.to_string())
             .replace("{back}", &t.back.to_string())
             .replace("{skip}", &t.skip.to_string());
         ui.label(text);
@@ -317,8 +332,12 @@ pub fn ui(ui: &mut egui::Ui, d: &mut SyncDialog, cancel: &mut bool) -> Option<Ac
             ui.weak(tr("folder_sync.more").replace("{n}", &more.to_string()));
         }
         if d.confirm {
-            let n = t.delete.to_string();
-            ui.strong(tr("folder_sync.confirm_trash").replace("{n}", &n));
+            let (key, n) = if d.mode == Mode::Archive {
+                ("folder_sync.confirm_archive", t.archive)
+            } else {
+                ("folder_sync.confirm_trash", t.delete)
+            };
+            ui.strong(tr(key).replace("{n}", &n.to_string()));
         }
     }
     ui.add_space(8.0);
@@ -524,5 +543,39 @@ mod tests {
             ..Preview::default()
         })));
         assert!(d.sync().is_none());
+    }
+
+    #[test]
+    fn archive_mode_counts_sources_and_asks_before_trashing() {
+        let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(src.path().join("a.txt"), "a").unwrap();
+        std::fs::write(src.path().join("b.txt"), "b").unwrap();
+        let mut d = dialog(src.path(), dst.path());
+        d.set_mode(Mode::Archive);
+        request(&mut d);
+        let no = AtomicBool::new(false);
+        let p = preview(src.path(), dst.path(), d.mode, "", &no);
+        d.answered(d.req, p);
+        let t = &d.ready().expect("answer kept").totals;
+        assert_eq!((t.copy, t.archive), (2, 2));
+        assert!(d.sync().is_none(), "asks first");
+        assert!(d.confirm);
+        assert!(matches!(
+            d.sync(),
+            Some(Action::SyncFoldersRun {
+                mode: Mode::Archive,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn archive_summary_names_trashed_sources() {
+        let a = Applied {
+            archived: 3,
+            ..Applied::default()
+        };
+        assert!(summary(&a).contains("3 source files moved to the Trash"));
+        assert!(!summary(&Applied::default()).contains("source files"));
     }
 }
