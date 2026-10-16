@@ -1759,3 +1759,36 @@ fn keel_pdf_number_runs_in_the_child() {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("past the end"));
     assert!(!bad.exists());
 }
+
+#[test]
+fn keel_image_convert_writes_beside_the_source() {
+    let env = env();
+    let dir = env.files.path();
+    let png = dir.join("a.png");
+    image::RgbImage::from_pixel(32, 16, image::Rgb([200, 30, 30]))
+        .save(&png)
+        .unwrap();
+    let jpg = dir.join("a.jpg");
+    let text = env.ok(&["image", "convert", &s(&png), "--to", "jpeg", "--max", "8"]);
+    assert_eq!(text.trim(), format!("Wrote {}", jpg.display()));
+    let made = image::open(&jpg).unwrap();
+    assert!(made.width() <= 8 && made.height() <= 8, "{made:?}");
+    // Again: a new name, the first copy untouched.
+    let before = std::fs::read(&jpg).unwrap();
+    let again = env.run(&["image", "convert", &s(&png), "--to", "jpg", "--json"]);
+    assert!(again.status.success(), "{again:?}");
+    let doc: Value = serde_json::from_slice(&again.stdout).unwrap();
+    let second = dir.join("a - converted 1.jpg");
+    assert_eq!(doc, json!({ "written": [s(&second)], "failed": [] }));
+    assert_eq!(image::open(&second).unwrap().width(), 32);
+    assert_eq!(std::fs::read(&jpg).unwrap(), before);
+    // A file that is not a picture fails and is named; the picture after it still converts.
+    let notes = dir.join("notes.txt");
+    let failed = env.run(&["image", "convert", &s(&notes), &s(&png), "--to", "png"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains(&s(&notes)));
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("a - converted 1.png"));
+    // --max 0 is a usage error.
+    let usage = env.run(&["image", "convert", &s(&png), "--to", "png", "--max", "0"]);
+    assert_eq!(usage.status.code(), Some(2));
+}

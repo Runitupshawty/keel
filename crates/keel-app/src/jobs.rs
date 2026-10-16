@@ -597,6 +597,7 @@ impl Jobs {
                     report,
                     cancel,
                 )
+                .map(|_| ())
             },
         );
         self.mark_stop_on_exit(id)

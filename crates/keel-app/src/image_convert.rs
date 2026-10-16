@@ -15,10 +15,13 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `keel image convert --to` takes these names (`jpg` for JPEG too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
     Png,
+    #[value(alias = "jpg")]
     Jpeg,
+    #[value(name = "webp")]
     WebP,
     Tiff,
     Bmp,
@@ -56,7 +59,7 @@ impl Format {
 }
 
 /// JPEG and AVIF compression: a smaller file or a better picture. Other formats ignore it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
 pub enum JpegQuality {
     Smaller,
     /// The image crate's own default, so these files match earlier conversions.
@@ -92,18 +95,21 @@ impl JpegQuality {
 }
 
 /// How to turn the picture: 90° clockwise, 90° counter-clockwise or 180°.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
 pub enum Turn {
     #[default]
+    #[value(skip)]
     None,
     Right,
     Left,
+    #[value(name = "180")]
     Half,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
 pub enum Flip {
     #[default]
+    #[value(skip)]
     None,
     Horizontal,
     Vertical,
@@ -132,13 +138,17 @@ fn orientation(turn: Turn, flip: Flip) -> Orientation {
 }
 
 /// A centred cut to a shape. The shape's long side follows the picture's long side.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
 pub enum Crop {
     #[default]
+    #[value(skip)]
     None,
     Square,
+    #[value(name = "4:3")]
     FourThree,
+    #[value(name = "3:2")]
     ThreeTwo,
+    #[value(name = "16:9")]
     SixteenNine,
 }
 
@@ -334,8 +344,9 @@ pub fn run(
     black_and_white: bool,
     report: &dyn Fn(Progress),
     cancel: &AtomicBool,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     anyhow::ensure!(max != Some(0), "maximum dimension must be positive");
+    let mut written = Vec::new();
     let mut progress = Progress {
         total_items: src.len(),
         ..Progress::default()
@@ -517,10 +528,11 @@ pub fn run(
         if let Err(e) = result {
             return Err(discard(&[&partial, &output], e));
         }
+        written.push(output);
         progress.done_items += 1;
         report(progress.clone());
     }
-    Ok(())
+    Ok(written)
 }
 
 /// Removes the unfinished files of a failed conversion, reporting `e` (or the removal failure).
