@@ -172,6 +172,13 @@ pub struct DuSettings {
     pub exclude_hidden: bool,
     /// Windows only.
     pub exclude_system: bool,
+    /// Folders to leave out, separated by `;` or new lines (`~` starts the home folder);
+    /// one regular expression on the full path; files older or newer than this many
+    /// days (empty is none).
+    pub exclude_paths: String,
+    pub exclude_path_regex: String,
+    pub older_than_days: String,
+    pub newer_than_days: String,
 }
 
 impl Default for DuSettings {
@@ -201,6 +208,10 @@ impl Default for DuSettings {
             min_size: String::new(),
             exclude_hidden: false,
             exclude_system: false,
+            exclude_paths: String::new(),
+            exclude_path_regex: String::new(),
+            older_than_days: String::new(),
+            newer_than_days: String::new(),
         }
     }
 }
@@ -240,12 +251,50 @@ impl DuSettings {
         if let Some(n) = exclude_names.iter().find(path) {
             return Err(tr("settings.disk_usage_page.bad_name").replace("{text}", n));
         }
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_owned());
+        let mut exclude_paths = Vec::new();
+        for p in self.exclude_paths.split([';', '\n']).map(str::trim) {
+            if p.is_empty() {
+                continue;
+            }
+            let path = match (p.strip_prefix('~'), &home) {
+                (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                    h.join(rest.trim_start_matches(['/', '\\']))
+                }
+                _ => std::path::PathBuf::from(p),
+            };
+            if !path.is_absolute() {
+                return Err(tr("settings.disk_usage_page.bad_path").replace("{text}", p));
+            }
+            exclude_paths.push(path);
+        }
+        let regex = self.exclude_path_regex.trim();
+        let days = |d: &str| -> Result<Option<u64>, String> {
+            let d = d.trim();
+            if d.is_empty() {
+                return Ok(None);
+            }
+            match d.parse::<f64>() {
+                Ok(n) if n.is_finite() && n >= 0.0 => Ok(Some((n * 86400.0) as u64)),
+                _ => Err(tr("settings.disk_usage_page.bad_days").replace("{text}", d)),
+            }
+        };
+        let (older, newer) = (days(&self.older_than_days)?, days(&self.newer_than_days)?);
+        // Older-than cuts from below, newer-than from above: nothing is left between them.
+        if let (Some(o), Some(n)) = (older, newer) {
+            if o <= n {
+                return Err(tr("settings.disk_usage_page.bad_age_range").into());
+            }
+        }
         let f = du::Filters {
+            exclude_paths,
             exclude_names,
+            exclude_path_regex: (!regex.is_empty()).then(|| regex.to_owned()),
             min_size,
+            exclude_older_than: older,
+            exclude_newer_than: newer,
             exclude_hidden: self.exclude_hidden,
             exclude_system: self.exclude_system,
-            ..du::Filters::default()
         };
         f.check().map_err(|e| format!("{e:#}"))?;
         Ok(f)
