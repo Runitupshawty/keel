@@ -593,6 +593,31 @@ impl Jobs {
         self.mark_stop_on_exit(id)
     }
 
+    /// Make a PDF from images: a toast names the new file and its folder is refreshed.
+    pub fn images_to_pdf(&mut self, src: Vec<PathBuf>, name: String, tx: Sender<Msg>) -> u64 {
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let id = self.spawn(
+            format!("Making a PDF from {}", items(src.len())),
+            tx,
+            move |report, cancel| {
+                let out = crate::pdf_from_images::run(&src, &name, report, cancel)?;
+                let file = out.file_name().unwrap_or_default().to_string_lossy();
+                let n = src.len();
+                let note = format!(
+                    "Made {file} from {n} image{}",
+                    if n == 1 { "" } else { "s" }
+                );
+                send(&ntx, &ctx, Msg::Note(note));
+                if let Some(dir) = out.parent() {
+                    let dir = VPath::local(dir);
+                    send(&ntx, &ctx, Msg::Changed { dir });
+                }
+                Ok(())
+            },
+        );
+        self.mark_stop_on_exit(id)
+    }
+
     /// Split a PDF: a toast names the new folder and the PDF's folder is refreshed.
     pub fn split_pdf(&mut self, src: PathBuf, ranges: Option<String>, tx: Sender<Msg>) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());

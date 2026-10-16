@@ -259,6 +259,13 @@ pub enum Action {
         src: Vec<PathBuf>,
         name: String,
     },
+    ImagesToPdf,
+    /// The Make PDF from images dialog's answer: `src` in page order, `name` the new file's
+    /// name.
+    ImagesToPdfInto {
+        src: Vec<PathBuf>,
+        name: String,
+    },
     SplitPdf,
     /// The Split PDF dialog's answer: `ranges` like `1-3,5,7-`, `None` for one file per page.
     SplitPdfInto {

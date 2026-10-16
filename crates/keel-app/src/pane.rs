@@ -773,6 +773,15 @@ pub fn context_menu(
         }
         if entry.is_some() && {
             let targets = tab.targets();
+            !targets.is_empty()
+                && targets.iter().all(|e| {
+                    e.kind != keel_vfs::Kind::Dir && crate::image_convert::supported(&e.path)
+                })
+        } {
+            item(ui, tr("menu.images_to_pdf"), "", Action::ImagesToPdf);
+        }
+        if entry.is_some() && {
+            let targets = tab.targets();
             targets.len() == 1 && crate::pdf_merge::is_pdf(&targets[0].path)
         } {
             item(ui, tr("menu.split_pdf"), "", Action::SplitPdf);

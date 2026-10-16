@@ -17,6 +17,8 @@ pub(crate) static CHILD: RwLock<Option<PathBuf>> = RwLock::new(None);
 const CHILD_ARG: &str = "--pdf-text-child";
 /// The merge child's argument: `--pdf-merge-child <out> <in1> <in2>...`.
 pub(crate) const MERGE_ARG: &str = "--pdf-merge-child";
+/// The images-to-PDF child's argument: `--pdf-from-images-child <out> <in1> <in2>...`.
+pub(crate) const FROM_IMAGES_ARG: &str = "--pdf-from-images-child";
 /// The split child's argument: `--pdf-split-child <input> <out_dir> [ranges]`.
 pub(crate) const SPLIT_ARG: &str = "--pdf-split-child";
 /// The images child's argument: `--pdf-images-child <input> <out_dir> <dpi> [ranges]`.
@@ -155,7 +157,8 @@ pub fn isolate_pdf_text(program: PathBuf) {
 /// The child's side of `isolate_pdf_text`: when this process was started as
 /// `--pdf-text-child ...`, binds pdfium beside the executable, reads the PDF, writes the
 /// result to stdout and exits; as `--pdf-merge-child <out> <inputs>...` it merges the inputs
-/// into `out` for `merge_pdfs_cancellable` instead, as `--pdf-split-child <input> <out_dir>
+/// into `out` for `merge_pdfs_cancellable` instead, as `--pdf-from-images-child <out>
+/// <inputs>...` it makes a PDF from images for `images_to_pdf_cancellable`, as `--pdf-split-child <input> <out_dir>
 /// [ranges]` it splits for `split_pdf_cancellable`, as `--pdf-images-child <input> <out_dir>
 /// <dpi> [ranges]` it renders pages for `pdf_to_images_cancellable`, as `--pdf-rotate-child <input> <out>
 /// <degrees> [pages]` it rotates for `rotate_pdf_cancellable`, as `--pdf-remove-pages-child
@@ -166,7 +169,10 @@ pub fn pdf_text_child() {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref() == Some(MERGE_ARG.as_ref()) {
-        merge_child(args.map(PathBuf::from).collect());
+        merge_child(false, args.map(PathBuf::from).collect());
+    }
+    if first.as_deref() == Some(FROM_IMAGES_ARG.as_ref()) {
+        merge_child(true, args.map(PathBuf::from).collect());
     }
     if first.as_deref() == Some(SPLIT_ARG.as_ref()) {
         split_child(None, args.collect());
@@ -252,10 +258,11 @@ fn exit_when_parent_gone(
     });
 }
 
-/// The merge child: `args` is `<out> <inputs>...`. Exit codes: 0 merged (the page count on
-/// stdout), 2 failed (the reason), 6 the parent is gone, 64 bad arguments. No watchdog: a
-/// merge may run long, and the parent kills it on cancel.
-fn merge_child(args: Vec<PathBuf>) -> ! {
+/// The merge child, or the images-to-PDF child when `from_images`: `args` is `<out>
+/// <inputs>...`. Exit codes: 0 made (the page count on stdout), 2 failed (the reason), 6 the
+/// parent is gone, 64 bad arguments. No watchdog: a merge may run long, and the parent kills
+/// it on cancel.
+fn merge_child(from_images: bool, args: Vec<PathBuf>) -> ! {
     use std::io::Write;
     let Some((out, inputs)) = args.split_first().filter(|(_, inputs)| !inputs.is_empty()) else {
         std::process::exit(64);
@@ -268,7 +275,12 @@ fn merge_child(args: Vec<PathBuf>) -> ! {
     {
         init(dir);
     }
-    let (code, text) = match crate::pdf_edit::merge_pdfs(inputs, out) {
+    let made = if from_images {
+        crate::images_to_pdf(inputs, out)
+    } else {
+        crate::pdf_edit::merge_pdfs(inputs, out)
+    };
+    let (code, text) = match made {
         Ok(pages) => (0, pages.to_string()),
         Err(why) => (2, why),
     };

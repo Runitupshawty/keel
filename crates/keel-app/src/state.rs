@@ -2868,6 +2868,24 @@ impl AppState {
                 self.undo.refuse("PDF merge");
                 self.jobs.merge_pdfs(src, name, self.tx.clone());
             }
+            Action::ImagesToPdf => {
+                let paths = self.target_paths(p);
+                let images = |p: &VPath| {
+                    crate::image_convert::supported(p)
+                        && p.to_local_path().is_some_and(|p| !p.is_dir())
+                };
+                if paths.is_empty() || !paths.iter().all(images) {
+                    return self.toasts.error("Select one or more local images");
+                }
+                let src = paths.iter().filter_map(VPath::to_local_path).collect();
+                self.dialog = Some(Dialog::ImagesToPdf(
+                    crate::pdf_from_images::ImagesPdfDialog::new(src),
+                ));
+            }
+            Action::ImagesToPdfInto { src, name } => {
+                self.undo.refuse("PDF from images");
+                self.jobs.images_to_pdf(src, name, self.tx.clone());
+            }
             a @ (Action::SplitPdf
             | Action::PdfToImages
             | Action::RotatePdfPages
