@@ -529,6 +529,150 @@ fn a_refreshed_branch_keeps_hard_links_counted_once() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn refresh_of_a_folder_swapped_for_a_symlink_does_not_walk_through_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    write(&root.join("d/x.txt"), 5);
+    write(&tmp.path().join("outside/big.bin"), 1000);
+    let mut t = scan_default(&root);
+    let d = id_of(&t, &root.join("d"));
+    fs::remove_dir_all(root.join("d")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside"), root.join("d")).unwrap();
+    t.refresh(d, &ScanHandle::new()).unwrap();
+    let n = t.node(d);
+    assert_eq!(n.kind, NodeKind::Link);
+    assert!(n.has(flag::SYMLINK) && !n.has(flag::FOLLOWED));
+    assert_eq!(t.children(d).count(), 0);
+    assert_eq!(t.node(TOP).size, 0);
+}
+
+#[test]
+fn refresh_of_a_folder_replaced_by_a_file_makes_it_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("d/x.txt"), 5);
+    let mut t = scan_default(root);
+    let d = id_of(&t, &root.join("d"));
+    fs::remove_dir_all(root.join("d")).unwrap();
+    write(&root.join("d"), 7);
+    t.refresh(d, &ScanHandle::new()).unwrap();
+    let n = t.node(d);
+    assert_eq!(n.kind, NodeKind::File);
+    assert_eq!(n.size, 7);
+    assert!(!n.has(flag::UNREADABLE));
+    assert_eq!(t.children(d).count(), 0);
+    assert_eq!((t.node(TOP).size, t.node(TOP).files), (7, 1));
+    assert_eq!(t.info.unreadable, 0);
+}
+
+/// Scans `root/c` (with a file in it), then makes `c` look as the scan leaves an item
+/// flagged `f`: no children.
+fn unwalked(root: &Path, f: u16) -> (Tree, NodeId) {
+    write(&root.join("c/x.txt"), 5);
+    let mut t = scan_default(root);
+    let c = id_of(&t, &root.join("c"));
+    let x = id_of(&t, &root.join("c/x.txt"));
+    t.nodes[x as usize].kind = NodeKind::Dead;
+    let n = &mut t.nodes[c as usize];
+    n.flags |= f;
+    n.first_child = NONE;
+    n.child_count = 0;
+    t.recompute();
+    (t, c)
+}
+
+#[test]
+fn refresh_never_enters_a_cloud_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut t, c) = unwalked(tmp.path(), flag::CLOUD);
+    t.refresh(c, &ScanHandle::new()).unwrap();
+    assert!(t.node(c).has(flag::CLOUD));
+    assert_eq!(t.children(c).count(), 0);
+    assert_eq!(t.node(TOP).size, 0);
+}
+
+#[test]
+fn refresh_never_walks_past_max_depth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut t, c) = unwalked(tmp.path(), flag::TOO_DEEP);
+    t.refresh(c, &ScanHandle::new()).unwrap();
+    assert!(t.node(c).has(flag::TOO_DEEP));
+    assert_eq!(t.children(c).count(), 0);
+    assert_eq!(t.node(TOP).size, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hard_link_left_unread_at_scan_time_is_counted_once_after_refresh() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("f"), 1000);
+    fs::create_dir(root.join("b")).unwrap();
+    fs::hard_link(root.join("f"), root.join("b/g")).unwrap();
+    let mode = |m| fs::set_permissions(root.join("b"), fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if fs::read_dir(root.join("b")).is_ok() {
+        mode(0o755);
+        return eprintln!("skipped: running as root");
+    }
+    let mut t = scan_default(root);
+    mode(0o755);
+    assert_eq!(t.node(TOP).size, 1000);
+    let b = id_of(&t, &root.join("b"));
+    assert!(t.node(b).has(flag::UNREADABLE));
+    t.refresh(b, &ScanHandle::new()).unwrap();
+    assert!(t.find(&root.join("b/g")).is_some());
+    assert_eq!(t.node(TOP).size, 1000);
+    assert_eq!(t.node(TOP).files, 2);
+    // The ids it keeps survive a compaction.
+    t.compact();
+    let b = id_of(&t, &root.join("b"));
+    t.refresh(b, &ScanHandle::new()).unwrap();
+    assert_eq!(t.node(TOP).size, 1000);
+}
+
+#[test]
+fn compact_if_sparse_keeps_paths_and_maps_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for i in 0..4 {
+        write(&root.join(format!("a/{i}.txt")), i + 1);
+    }
+    write(&root.join("b/2.txt"), 20);
+    let mut t = scan_default(root);
+    assert_eq!(t.compact_if_sparse(), None);
+    let b = id_of(&t, &root.join("b"));
+    let mut remap = None;
+    for _ in 0..10 {
+        let a = id_of(&t, &root.join("a"));
+        t.refresh(a, &ScanHandle::new()).unwrap();
+        let before = t.clone();
+        remap = t.compact_if_sparse();
+        if let Some(remap) = &remap {
+            assert!(before.dead_count() * 2 > before.len());
+            assert_eq!(t.dead_count(), 0);
+            assert_eq!(remap.len(), before.len());
+            let paths = |t: &Tree| {
+                let mut v: Vec<_> = (t.nodes()).map(|(id, n)| (t.path(id), n.size)).collect();
+                v.sort();
+                v
+            };
+            assert_eq!(paths(&t), paths(&before));
+            for (old, n) in before.nodes() {
+                assert_eq!(t.node(remap[old as usize]).name, n.name);
+            }
+            break;
+        }
+        assert!(t.dead_count() * 2 <= t.len());
+    }
+    let remap = remap.expect("refreshes left the tree sparse");
+    assert_eq!(remap[b as usize], id_of(&t, &root.join("b")));
+    assert_eq!(t.node(TOP).size, 30);
+}
+
 #[test]
 fn save_and_load_round_trip() {
     let tmp = tempfile::tempdir().unwrap();

@@ -973,6 +973,45 @@ fn refresh_of_a_removed_folder_moves_the_cursor_to_its_parent() {
 }
 
 #[test]
+fn refresh_compaction_keeps_open_folders() {
+    let (dir, _) = fixture();
+    std::fs::create_dir_all(dir.path().join("side/inner")).unwrap();
+    std::fs::write(dir.path().join("side/inner/s.txt"), b"x").unwrap();
+    let mut du = scanned_at(dir.path(), "side");
+    // side's items get new ids at the end of the arena.
+    du.refresh_selected();
+    wait(&mut du);
+    let m = du.model.as_mut().unwrap();
+    let inner = id(m, dir.path(), "side/inner");
+    m.toggle(id(m, dir.path(), "side"));
+    m.toggle(inner);
+    let nested = id(m, dir.path(), "nested");
+    m.reveal(nested);
+    let mut compacted = false;
+    for _ in 0..20 {
+        du.refresh_selected();
+        wait(&mut du);
+        assert_eq!(du.error, None);
+        let t = &du.model.as_ref().unwrap().tree;
+        if t.dead_count() == 0 {
+            compacted = true;
+            break;
+        }
+    }
+    assert!(compacted, "refreshes compact a sparse tree");
+    let m = du.model.as_ref().unwrap();
+    let now = id(m, dir.path(), "side/inner");
+    assert_ne!(now, inner, "the compaction moved it");
+    assert!(m.expanded.contains(&now));
+    assert!(m.expanded.iter().all(|&e| m.tree.node(e).is_container()));
+    assert!(m
+        .rows
+        .iter()
+        .any(|r| r.0 == id(m, dir.path(), "side/inner/s.txt")));
+    assert_eq!(m.cursor, Some(id(m, dir.path(), "nested")));
+}
+
+#[test]
 fn refresh_is_ignored_while_a_scan_runs() {
     let (dir, _) = fixture();
     let mut du = scanned_at(dir.path(), "nested");

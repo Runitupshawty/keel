@@ -323,6 +323,9 @@ fn build(doc: DocIn) -> Result<Tree> {
         nodes,
         exts: doc.exts.into_iter().map(String::into_boxed_str).collect(),
         links,
+        // shortcut: a loaded scan does not know its lone hard-link names, so a refresh may
+        // count one twice; save them in the file format if that matters.
+        singles: Vec::new(),
         roots,
         options: doc.options,
         info: ScanInfo {
