@@ -1563,6 +1563,60 @@ fn folder_sync_exclude_leaves_names_out() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+/// Ctrl-C (SIGINT to keel's whole process group) during `keel pdf text`, at several moments:
+/// the child, in a group of its own, removes its partial once keel is gone, so a rerun with
+/// the same `-o` is never refused.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_keel_pdf_leaves_no_partial_file() {
+    use std::os::unix::process::CommandExt;
+    let exe = Path::new(env!("CARGO_BIN_EXE_keel"));
+    let lib = ["libpdfium.dylib", "libpdfium.so", "pdfium.dll"];
+    if !lib.iter().any(|l| exe.with_file_name(l).exists()) {
+        return eprintln!("skipped: no pdfium next to keel (run scripts/fetch-deps)");
+    }
+    let env = env();
+    let sample =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../keel-preview/tests/fixtures/sample.pdf");
+    // A complete run first: the text an interrupted run may only ever leave whole.
+    let full = env.files.path().join("full.txt");
+    env.ok(&["pdf", "text", &s(&sample), "-o", &s(&full)]);
+    let full = std::fs::read_to_string(&full).unwrap();
+    assert!(full.ends_with('\x0c'), "{full:?}");
+    for delay in [0, 10, 25, 50, 75, 100, 150] {
+        let dir = env.files.path().join(format!("run-{delay}"));
+        std::fs::create_dir(&dir).unwrap();
+        let out = dir.join("out.txt");
+        let mut keel = env.keel(&["pdf", "text", &s(&sample), "-o", &s(&out)]);
+        let mut keel = keel
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        let group = format!("-{}", keel.id());
+        let _ = Command::new("kill").args(["-INT", &group]).status();
+        keel.wait().unwrap();
+        let partial_left = || {
+            std::fs::read_dir(&dir).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".keel-partial")
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while partial_left() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!partial_left(), "a partial file is left after {delay} ms");
+        if let Ok(text) = std::fs::read_to_string(&out) {
+            assert_eq!(text, full, "out.txt is not whole after {delay} ms");
+        }
+    }
+}
+
 #[test]
 fn keel_pdf_extract_writes_the_pages() {
     let exe = Path::new(env!("CARGO_BIN_EXE_keel"));

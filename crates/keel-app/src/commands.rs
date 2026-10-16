@@ -208,8 +208,9 @@ pub fn run(cmd: Command, profile: &str, json: bool) -> i32 {
     let cmd = match cmd {
         Command::Recover(r) => return crate::recover_cli::run(r, json),
         Command::FolderSync(f) => return crate::folder_sync_cli::run(f, json),
-        // PDFs are read in this process (pdfium was bound by main): a pdfium crash on a
-        // document ends only this command.
+        // Each `keel pdf` command runs in a child of this program (`isolate_pdf_text`, set by
+        // main) in its own process group: a pdfium crash ends only the child, and Ctrl-C ends
+        // keel, after which the child removes its own `.keel-partial-` file and exits.
         Command::Pdf(p) => return pdf(p),
         cmd => cmd,
     };
@@ -1409,52 +1410,62 @@ fn pdf(cmd: PdfCmd) -> i32 {
             return USAGE;
         }
     }
+    // Never set: the CLI has no cancel; the wrappers are for their child process.
+    let never = std::sync::atomic::AtomicBool::new(false);
     let written = match cmd {
-        PdfCmd::Merge { inputs, output } => keel_preview::merge_pdfs(&inputs, &output)
-            .map(|pages| vec![format!("{} ({pages} pages)", output.display())]),
-        PdfCmd::FromImages { images, output } => keel_preview::images_to_pdf(&images, &output)
-            .map(|pages| vec![format!("Wrote {pages} pages to {}", output.display())]),
+        PdfCmd::Merge { inputs, output } => {
+            keel_preview::merge_pdfs_cancellable(&inputs, &output, &never)
+                .map(|pages| vec![format!("{} ({pages} pages)", output.display())])
+        }
+        PdfCmd::FromImages { images, output } => {
+            keel_preview::images_to_pdf_cancellable(&images, &output, &never)
+                .map(|pages| vec![format!("Wrote {pages} pages to {}", output.display())])
+        }
         PdfCmd::Split {
             input,
             pages,
             output,
-        } => keel_preview::split_pdf(&input, pages.as_deref(), &output)
+        } => keel_preview::split_pdf_cancellable(&input, pages.as_deref(), &output, &never)
             .map(|files| files.iter().map(|f| f.display().to_string()).collect()),
         PdfCmd::Images {
             input,
             pages,
             dpi,
             output,
-        } => keel_preview::pdf_to_images(&input, pages.as_deref(), &output, dpi)
-            .map(|files| files.iter().map(|f| f.display().to_string()).collect()),
+        } => {
+            keel_preview::pdf_to_images_cancellable(&input, pages.as_deref(), &output, dpi, &never)
+                .map(|files| files.iter().map(|f| f.display().to_string()).collect())
+        }
         PdfCmd::Text {
             input,
             pages,
             output,
-        } => keel_preview::pdf_to_text(&input, pages.as_deref(), &output).map(|n| {
-            vec![format!(
-                "Wrote the text of {n} pages to {}",
-                output.display()
-            )]
-        }),
+        } => keel_preview::pdf_to_text_cancellable(&input, pages.as_deref(), &output, &never).map(
+            |n| {
+                vec![format!(
+                    "Wrote the text of {n} pages to {}",
+                    output.display()
+                )]
+            },
+        ),
         PdfCmd::Rotate {
             input,
             by,
             pages,
             output,
-        } => keel_preview::rotate_pdf(&input, pages.as_deref(), by, &output)
+        } => keel_preview::rotate_pdf_cancellable(&input, pages.as_deref(), by, &output, &never)
             .map(|n| vec![format!("{} ({n} pages rotated)", output.display())]),
         PdfCmd::RemovePages {
             input,
             pages,
             output,
-        } => keel_preview::remove_pages(&input, &pages, &output)
+        } => keel_preview::remove_pages_cancellable(&input, &pages, &output, &never)
             .map(|n| vec![format!("{} ({n} pages left)", output.display())]),
         PdfCmd::Extract {
             input,
             pages,
             output,
-        } => keel_preview::extract_pages(&input, &pages, &output)
+        } => keel_preview::extract_pages_cancellable(&input, &pages, &output, &never)
             .map(|n| vec![format!("{} ({n} pages)", output.display())]),
     };
     match written {
