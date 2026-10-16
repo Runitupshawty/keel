@@ -165,6 +165,13 @@ pub struct DuSettings {
     pub follow_mount_points: bool,
     /// Leave links out of the tree (`ScanOptions::exclude_reparse_points`).
     pub exclude_links: bool,
+    /// Scan filters (see [`DuSettings::scan_filters`]), kept as typed: name globs
+    /// separated by `;` or `,`, and the smallest file size (`10MB`; empty is none).
+    pub exclude_names: String,
+    pub min_size: String,
+    pub exclude_hidden: bool,
+    /// Windows only.
+    pub exclude_system: bool,
 }
 
 impl Default for DuSettings {
@@ -190,6 +197,10 @@ impl Default for DuSettings {
             follow_junctions: false,
             follow_mount_points: false,
             exclude_links: false,
+            exclude_names: String::new(),
+            min_size: String::new(),
+            exclude_hidden: false,
+            exclude_system: false,
         }
     }
 }
@@ -203,8 +214,34 @@ impl DuSettings {
             follow_junctions: self.follow_junctions,
             follow_mount_points: self.follow_mount_points,
             exclude_reparse_points: self.exclude_links,
+            filters: self.scan_filters().unwrap_or_default(),
             ..ScanOptions::default()
         }
+    }
+
+    /// The filters the window's scans leave items out with, or what is wrong with them
+    /// (the window then refuses to scan).
+    pub fn scan_filters(&self) -> Result<du::Filters, String> {
+        let min = self.min_size.trim();
+        let min_size = if min.is_empty() {
+            None
+        } else {
+            let bad = || tr("settings.disk_usage_page.bad_min_size").replace("{text}", min);
+            Some(du::analysis::parse_size(min).ok_or_else(bad)?)
+        };
+        let f = du::Filters {
+            exclude_names: (self.exclude_names.split([';', ',']))
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(String::from)
+                .collect(),
+            min_size,
+            exclude_hidden: self.exclude_hidden,
+            exclude_system: self.exclude_system,
+            ..du::Filters::default()
+        };
+        f.check().map_err(|e| format!("{e:#}"))?;
+        Ok(f)
     }
 
     /// The columns to draw: Name first, each once, in the order chosen.
@@ -367,6 +404,8 @@ pub struct DiskUsage {
     pub message: Option<String>,
     /// How the next scan walks: Settings → Disk usage, taken in by [`poll`](Self::poll).
     options: ScanOptions,
+    /// What is wrong with Settings → Disk usage's filters: no scan starts while set.
+    bad_filters: Option<String>,
 }
 
 impl DiskUsage {
@@ -393,6 +432,10 @@ impl DiskUsage {
         self.raise = true;
         self.picker = None;
         if roots.is_empty() {
+            return;
+        }
+        if let Some(e) = &self.bad_filters {
+            self.error = Some(e.clone());
             return;
         }
         if let Some(old) = self.scan.take() {
@@ -469,6 +512,7 @@ impl DiskUsage {
     /// every frame; repaints while a scan runs.
     pub fn poll(&mut self, ctx: &egui::Context, settings: &DuSettings) {
         self.options = settings.scan_options();
+        self.bad_filters = settings.scan_filters().err();
         if let Some(s) = &self.scan {
             match s.rx.try_recv() {
                 Ok(result) => {
