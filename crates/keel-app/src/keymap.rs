@@ -422,6 +422,13 @@ pub fn commands() -> Vec<Command> {
         )
         .ctx(),
         cmd(
+            "file.pdf_to_images",
+            "Save PDF pages as images…",
+            PdfToImages,
+            &[],
+        )
+        .ctx(),
+        cmd(
             "library.tag",
             "Tag…",
             Library(LibCmd::TagPicker),

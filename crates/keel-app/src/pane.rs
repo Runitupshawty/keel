@@ -758,26 +758,27 @@ pub fn context_menu(
         if entry.is_some_and(|e| {
             e.kind != keel_vfs::Kind::Dir && crate::image_convert::supported(&e.path)
         }) {
-            item(ui, "Convert image…", "", Action::ConvertImage);
+            item(ui, tr("menu.convert_image"), "", Action::ConvertImage);
         }
         if entry.is_some_and(|e| {
             e.kind != keel_vfs::Kind::Dir && crate::video_convert::supported(&e.path)
         }) {
-            item(ui, "Convert video or audio…", "", Action::ConvertVideo);
+            item(ui, tr("menu.convert_media"), "", Action::ConvertVideo);
         }
         if entry.is_some() && {
             let targets = tab.targets();
             targets.len() >= 2 && targets.iter().all(|e| crate::pdf_merge::is_pdf(&e.path))
         } {
-            item(ui, "Merge PDFs…", "", Action::MergePdfs);
+            item(ui, tr("menu.merge_pdfs"), "", Action::MergePdfs);
         }
         if entry.is_some() && {
             let targets = tab.targets();
             targets.len() == 1 && crate::pdf_merge::is_pdf(&targets[0].path)
         } {
-            item(ui, "Split PDF…", "", Action::SplitPdf);
-            item(ui, "Rotate pages…", "", Action::RotatePdfPages);
-            item(ui, "Remove pages…", "", Action::RemovePdfPages);
+            item(ui, tr("menu.split_pdf"), "", Action::SplitPdf);
+            item(ui, tr("menu.rotate_pages"), "", Action::RotatePdfPages);
+            item(ui, tr("menu.remove_pages"), "", Action::RemovePdfPages);
+            item(ui, tr("menu.pdf_to_images"), "", Action::PdfToImages);
         }
         ui.separator();
         item(ui, tr("menu.copy"), "Ctrl+C", Action::Copy);

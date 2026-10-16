@@ -612,6 +612,37 @@ impl Jobs {
         self.mark_stop_on_exit(id)
     }
 
+    /// Save a PDF's pages as images: a toast names the new folder and the PDF's folder is
+    /// refreshed.
+    pub fn pdf_images(
+        &mut self,
+        src: PathBuf,
+        ranges: Option<String>,
+        dpi: u32,
+        tx: Sender<Msg>,
+    ) -> u64 {
+        let (ntx, ctx) = (tx.clone(), self.ctx.clone());
+        let name = src.file_name().unwrap_or_default().to_string_lossy();
+        let id = self.spawn(
+            format!("Saving pages of {name}"),
+            tx,
+            move |report, cancel| {
+                let (folder, count) =
+                    crate::pdf_images::run(&src, ranges.as_deref(), dpi, report, cancel)?;
+                let name = src.file_name().unwrap_or_default().to_string_lossy();
+                let into = folder.file_name().unwrap_or_default().to_string_lossy();
+                let note = format!("Saved {count} pages of {name} as images in {into}");
+                send(&ntx, &ctx, Msg::Note(note));
+                if let Some(dir) = folder.parent() {
+                    let dir = VPath::local(dir);
+                    send(&ntx, &ctx, Msg::Changed { dir });
+                }
+                Ok(())
+            },
+        );
+        self.mark_stop_on_exit(id)
+    }
+
     /// Rotate or remove a PDF's pages: a toast names the new file and its folder is refreshed.
     pub fn pdf_pages(
         &mut self,

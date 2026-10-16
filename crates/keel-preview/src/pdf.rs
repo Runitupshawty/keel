@@ -19,6 +19,8 @@ const CHILD_ARG: &str = "--pdf-text-child";
 pub(crate) const MERGE_ARG: &str = "--pdf-merge-child";
 /// The split child's argument: `--pdf-split-child <input> <out_dir> [ranges]`.
 pub(crate) const SPLIT_ARG: &str = "--pdf-split-child";
+/// The images child's argument: `--pdf-images-child <input> <out_dir> <dpi> [ranges]`.
+pub(crate) const IMAGES_ARG: &str = "--pdf-images-child";
 /// The rotate child's argument: `--pdf-rotate-child <input> <out> <degrees> [pages]`.
 pub(crate) const ROTATE_ARG: &str = "--pdf-rotate-child";
 /// The remove-pages child's argument: `--pdf-remove-pages-child <input> <out> <pages>`.
@@ -154,7 +156,8 @@ pub fn isolate_pdf_text(program: PathBuf) {
 /// `--pdf-text-child ...`, binds pdfium beside the executable, reads the PDF, writes the
 /// result to stdout and exits; as `--pdf-merge-child <out> <inputs>...` it merges the inputs
 /// into `out` for `merge_pdfs_cancellable` instead, as `--pdf-split-child <input> <out_dir>
-/// [ranges]` it splits for `split_pdf_cancellable`, as `--pdf-rotate-child <input> <out>
+/// [ranges]` it splits for `split_pdf_cancellable`, as `--pdf-images-child <input> <out_dir>
+/// <dpi> [ranges]` it renders pages for `pdf_to_images_cancellable`, as `--pdf-rotate-child <input> <out>
 /// <degrees> [pages]` it rotates for `rotate_pdf_cancellable`, as `--pdf-remove-pages-child
 /// <input> <out> <pages>` it removes pages for `remove_pages_cancellable`; otherwise returns
 /// at once.
@@ -166,7 +169,16 @@ pub fn pdf_text_child() {
         merge_child(args.map(PathBuf::from).collect());
     }
     if first.as_deref() == Some(SPLIT_ARG.as_ref()) {
-        split_child(args.collect());
+        split_child(None, args.collect());
+    }
+    if first.as_deref() == Some(IMAGES_ARG.as_ref()) {
+        // `<input> <out_dir> <dpi> [ranges]`: take the dpi out, the rest is split's shape.
+        let mut args: Vec<std::ffi::OsString> = args.collect();
+        let Some(dpi) = args.get(2).and_then(|a| a.to_str()?.parse().ok()) else {
+            std::process::exit(64);
+        };
+        args.remove(2);
+        split_child(Some(dpi), args);
     }
     if first.as_deref() == Some(ROTATE_ARG.as_ref()) {
         pages_child(true, args.collect());
@@ -267,10 +279,10 @@ fn merge_child(args: Vec<PathBuf>) -> ! {
     std::process::exit(if written.is_ok() { code } else { 1 });
 }
 
-/// The split child: `args` is `<input> <out_dir> [ranges]`. Exit codes: 0 split (each
-/// written path on its own line), 2 failed (the reason), 6 the parent is gone, 64 bad
-/// arguments.
-fn split_child(args: Vec<std::ffi::OsString>) -> ! {
+/// The split child (`dpi` None) or the images child (`dpi` Some, renders pages to PNGs at
+/// it): `args` is `<input> <out_dir> [ranges]`. Exit codes: 0 done (each written path on its
+/// own line), 2 failed (the reason), 6 the parent is gone, 64 bad arguments.
+fn split_child(dpi: Option<u32>, args: Vec<std::ffi::OsString>) -> ! {
     use std::io::Write;
     let (input, out_dir, ranges) = match &args[..] {
         [input, out_dir] => (input, out_dir, None),
@@ -290,14 +302,18 @@ fn split_child(args: Vec<std::ffi::OsString>) -> ! {
     }
     // shortcut: paths go back as lossy UTF-8 lines, so a name with a newline or invalid
     // UTF-8 comes back wrong; the files are still written. Upgrade to NUL-separated bytes then.
-    let (code, text) =
-        match crate::pdf_edit::split_pdf(Path::new(input), ranges, Path::new(out_dir)) {
-            Ok(paths) => (
-                0,
-                paths.iter().map(|p| format!("{}\n", p.display())).collect(),
-            ),
-            Err(why) => (2, why),
-        };
+    let (input, out_dir) = (Path::new(input), Path::new(out_dir));
+    let result = match dpi {
+        None => crate::pdf_edit::split_pdf(input, ranges, out_dir),
+        Some(dpi) => crate::pdf_edit::pdf_to_images(input, ranges, out_dir, dpi),
+    };
+    let (code, text) = match result {
+        Ok(paths) => (
+            0,
+            paths.iter().map(|p| format!("{}\n", p.display())).collect(),
+        ),
+        Err(why) => (2, why),
+    };
     let mut stdout = std::io::stdout().lock();
     let written = stdout
         .write_all(text.as_bytes())
