@@ -12,7 +12,9 @@ use crate::commands::{FAILED, OK, USAGE};
 use crate::recover_cli::shown;
 use humansize::{format_size, DECIMAL};
 use keel_vfs::folder_sync::{self, Applied, Mode, Preview, Refused, Step};
+use std::collections::BTreeSet;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
@@ -174,8 +176,21 @@ fn text(out: &mut impl Write, p: &Preview, mode: Mode) -> io::Result<()> {
 
 /// One line per folder made, file written and entry moved to the Trash, then the totals.
 fn written(out: &mut impl Write, p: &Preview, a: &Applied) -> io::Result<()> {
+    fn rels(f: &[folder_sync::Failure]) -> BTreeSet<&Path> {
+        f.iter().map(|f| f.rel.as_path()).collect()
+    }
+    let from = a.archive_failures_from.unwrap_or(a.failed.len());
+    let (copy_failed, failed) = (rels(&a.failed[..from]), rels(&a.failed));
     for step in &p.steps {
-        if a.failed.iter().any(|f| f.rel == step.rel()) {
+        let rel = step.rel();
+        // An archive step under a failed copy was never tried; one that failed itself stays.
+        let skip = match step {
+            Step::Archive { .. } => {
+                failed.contains(rel) || rel.ancestors().any(|r| copy_failed.contains(r))
+            }
+            _ => copy_failed.contains(rel),
+        };
+        if skip {
             continue;
         }
         let verb = match step {
@@ -292,6 +307,39 @@ mod tests {
             "copied  a.txt\nmkdir   x\ncopied  x/b\\u{a}c.txt\nto Trash a.txt\nto Trash x/b\\u{a}c.txt\n\
              moved 2 source files to the Trash\n2 copied, 0 updated (5 B written), 0 failed\n"
         );
+    }
+
+    #[test]
+    fn archive_report_keeps_the_copied_line_when_only_the_trash_move_failed() {
+        let p = Preview {
+            steps: vec![
+                Step::Copy {
+                    rel: "a".into(),
+                    bytes: 1,
+                },
+                Step::Archive {
+                    rel: "a".into(),
+                    bytes: 1,
+                    src_modified: std::time::SystemTime::UNIX_EPOCH,
+                },
+            ],
+            ..Default::default()
+        };
+        let a = Applied {
+            copied: 1,
+            bytes: 1,
+            failed: vec![folder_sync::Failure {
+                rel: "a".into(),
+                error: "the destination copy does not match".into(),
+            }],
+            archive_failures_from: Some(0),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        written(&mut out, &p, &a).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("copied  a\n"), "{out}");
+        assert!(!out.contains("to Trash a"), "{out}");
     }
 
     #[test]
