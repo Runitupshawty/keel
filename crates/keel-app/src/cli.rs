@@ -241,6 +241,11 @@ pub enum Command {
     /// (some file could not be converted; the others still are), 2 usage.
     #[command(subcommand)]
     Image(ImageCmd),
+    /// Convert videos and audio with ffmpeg, as Convert video or audio… does in the window.
+    /// Exit codes: 0 ok, 1 failed (some file could not be converted; the others still are),
+    /// 2 usage.
+    #[command(subcommand)]
+    Video(VideoCmd),
     /// Folder sync between two local folders. `preview` lists what a one-way copy, mirror,
     /// two-way sync or archive would do and writes nothing; `run` carries one out. Exit codes: 0 ok, 1 failed, 2 usage (unusable folders).
     #[command(subcommand)]
@@ -553,6 +558,101 @@ pub enum ImageCmd {
         #[arg(long)]
         black_and_white: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum VideoCmd {
+    /// Write a converted copy beside each file: `<name>.<ext>`, or
+    /// `<name> - converted 1.<ext>` and so on when that name is taken, so no existing file
+    /// is replaced. Needs ffmpeg on the PATH. Prints `Wrote <path>` per file (with --json one
+    /// `{"written": [...], "failed": [{"path", "error"}]}`). Ctrl-C ends keel at once: a
+    /// file being written may then be left unfinished under its new name.
+    Convert {
+        /// The videos and audio files to convert.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The new format (png is one frame, at --start; mkv copies the streams as they are).
+        #[arg(long, value_enum)]
+        to: VideoFormat,
+        /// Scale taller videos down to this height, keeping their shape (mp4, webm, gif).
+        #[arg(long, value_enum, default_value = "original")]
+        size: VideoSize,
+        /// Keep from this time: SS, MM:SS or HH:MM:SS, seconds with up to three decimals.
+        #[arg(long, value_name = "TIME")]
+        start: Option<String>,
+        /// Keep up to this time (not for png).
+        #[arg(long, value_name = "TIME")]
+        end: Option<String>,
+        /// Turn the picture 90° right (clockwise), 90° left or half way round (mp4, webm, gif, png).
+        #[arg(long, value_enum)]
+        turn: Option<crate::video_convert::Turn>,
+        /// Smaller file, standard, or better picture and sound (mp4, webm, m4a, mp3).
+        #[arg(long, value_enum, default_value = "standard")]
+        quality: crate::video_convert::Quality,
+        /// Cut the centre of the picture to this shape (mp4, webm, gif, png).
+        #[arg(long, value_enum)]
+        crop: Option<crate::image_convert::Crop>,
+        /// Leave out the sound (mp4, webm, mkv).
+        #[arg(long)]
+        mute: bool,
+        /// Bring the sound to a common loudness (mp4, m4a, mp3, flac, wav, webm).
+        #[arg(long)]
+        even_volume: bool,
+    },
+}
+
+/// `keel video convert --to`: the formats the window offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum VideoFormat {
+    Mp4,
+    M4a,
+    Mp3,
+    Flac,
+    Wav,
+    Webm,
+    Gif,
+    Png,
+    Mkv,
+}
+
+impl VideoFormat {
+    pub fn format(self) -> crate::video_convert::Format {
+        use crate::video_convert::Format;
+        match self {
+            Self::Mp4 => Format::Mp4,
+            Self::M4a => Format::M4a,
+            Self::Mp3 => Format::Mp3,
+            Self::Flac => Format::Flac,
+            Self::Wav => Format::Wav,
+            Self::Webm => Format::Webm,
+            Self::Gif => Format::Gif,
+            Self::Png => Format::Png,
+            Self::Mkv => Format::Mkv,
+        }
+    }
+}
+
+/// `keel video convert --size`: the window's Size choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum VideoSize {
+    Original,
+    #[value(name = "1080")]
+    P1080,
+    #[value(name = "720")]
+    P720,
+    #[value(name = "480")]
+    P480,
+}
+
+impl VideoSize {
+    pub fn max_height(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+            Self::P480 => Some(480),
+        }
+    }
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -2526,6 +2626,70 @@ mod tests {
         assert!(parse(&["image", "convert", "a.png", "--to", "png", "--max", "0"]).is_err());
         assert!(parse(&["image", "convert", "a.png", "--to", "png", "--turn", "none"]).is_err());
         assert!(parse(&["image", "convert", "--to", "png"]).is_err());
+    }
+
+    #[test]
+    fn video_convert_parses() {
+        use crate::image_convert::Crop;
+        use crate::video_convert::{Quality, Turn};
+        let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
+        assert_eq!(
+            cmd(&[
+                "video",
+                "convert",
+                "a.mov",
+                "b.mkv",
+                "--to",
+                "mp4",
+                "--size",
+                "720",
+                "--start",
+                "1:05",
+                "--end",
+                "2:00",
+                "--turn",
+                "half",
+                "--quality",
+                "better",
+                "--crop",
+                "16:9",
+                "--mute",
+                "--even-volume",
+            ]),
+            Command::Video(VideoCmd::Convert {
+                files: vec!["a.mov".into(), "b.mkv".into()],
+                to: VideoFormat::Mp4,
+                size: VideoSize::P720,
+                start: Some("1:05".into()),
+                end: Some("2:00".into()),
+                turn: Some(Turn::Half),
+                quality: Quality::Better,
+                crop: Some(Crop::SixteenNine),
+                mute: true,
+                even_volume: true,
+            })
+        );
+        assert_eq!(
+            cmd(&["video", "convert", "a.mov", "--to", "m4a"]),
+            Command::Video(VideoCmd::Convert {
+                files: vec!["a.mov".into()],
+                to: VideoFormat::M4a,
+                size: VideoSize::Original,
+                start: None,
+                end: None,
+                turn: None,
+                quality: Quality::Standard,
+                crop: None,
+                mute: false,
+                even_volume: false,
+            })
+        );
+        assert_eq!(VideoSize::Original.max_height(), None);
+        assert_eq!(VideoSize::P480.max_height(), Some(480));
+        assert!(parse(&["video", "convert", "a.mov", "--to", "avi"]).is_err());
+        assert!(parse(&["video", "convert", "--to", "mp4"]).is_err());
+        assert!(parse(&["video", "convert", "a.mov", "--to", "mp4", "--size", "900"]).is_err());
+        assert!(parse(&["video", "convert", "a.mov", "--to", "mp4", "--turn", "none"]).is_err());
     }
 
     #[test]

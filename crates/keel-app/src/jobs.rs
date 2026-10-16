@@ -620,6 +620,7 @@ impl Jobs {
             tx,
             move |report, cancel| {
                 crate::video_convert::run(&src, format, max_height, trim, edit, report, cancel)
+                    .map(drop)
             },
         )
     }

@@ -160,9 +160,10 @@ pub fn parse_time(text: &str) -> Result<Option<u64>, String> {
 }
 
 /// How to turn the picture: 90° clockwise, 90° counter-clockwise or 180°.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Turn {
     #[default]
+    #[value(skip)]
     None,
     Right,
     Left,
@@ -193,7 +194,7 @@ impl Turn {
 
 /// File size against picture and sound quality for MP4 and WebM, and against sound for M4A
 /// and MP3; FLAC, WAV, GIF, PNG and MKV ignore it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Quality {
     Smaller,
     #[default]
@@ -855,6 +856,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
     out
 }
 
+/// Converts each of `src`; returns the files written, in order.
 pub fn run(
     src: &[PathBuf],
     format: Format,
@@ -863,7 +865,7 @@ pub fn run(
     edit: Edit,
     report: &dyn Fn(Progress),
     cancel: &AtomicBool,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let cancelled = || cancel.load(Ordering::Relaxed);
     anyhow::ensure!(!cancelled(), "operation cancelled");
     // A PNG is the one frame at the start; the end does not apply.
@@ -892,7 +894,7 @@ pub fn run(
         total_items: src.len(),
         ..Progress::default()
     };
-    let mut failures = Vec::new();
+    let (mut failures, mut written) = (Vec::new(), Vec::new());
     for path in src {
         anyhow::ensure!(!cancelled(), "operation cancelled");
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -988,6 +990,7 @@ pub fn run(
             failures.push(format!("{name}: {e:#}"));
             continue;
         }
+        written.extend(output);
         progress.done_items += 1;
         progress.current = tr("tool_jobs.converted").replace("{name}", &name);
         report(progress.clone());
@@ -1005,7 +1008,7 @@ pub fn run(
                 .replace("{list}", &shown)
         );
     }
-    Ok(())
+    Ok(written)
 }
 
 /// A trim that starts somewhere ffmpeg never got to: it wrote no media at all.
@@ -1879,7 +1882,7 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "ffmpeg could not make the test clip");
-            run(
+            let written = run(
                 std::slice::from_ref(&src),
                 Format::Mp4,
                 Some(720),
@@ -1889,6 +1892,7 @@ mod tests {
                 &AtomicBool::new(false),
             )
             .unwrap();
+            assert_eq!(written, [src.with_extension("mp4")]);
             let out = Command::new(&ffprobe)
                 .args(["-v", "error", "-show_entries", "stream=width,height"])
                 .args(["-of", "csv=p=0"])
@@ -3196,6 +3200,7 @@ mod tests {
             &|_| {},
             &AtomicBool::new(false),
         )
+        .map(drop)
     }
 
     #[test]
