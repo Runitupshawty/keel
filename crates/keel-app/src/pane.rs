@@ -929,6 +929,21 @@ pub fn context_menu(
                     item(ui, name, "", Action::FileList(cmd));
                 }
             });
+            if columns.len() >= 2 {
+                for (key, right) in [
+                    ("menu.move_column_left", false),
+                    ("menu.move_column_right", true),
+                ] {
+                    ui.menu_button(tr(key), |ui| {
+                        for (i, name) in columns.iter().enumerate() {
+                            if (right && i + 1 < columns.len()) || (!right && i > 0) {
+                                let cmd = crate::filelist_ui::FileListCmd::MoveColumn(i, right);
+                                item(ui, name, "", Action::FileList(cmd));
+                            }
+                        }
+                    });
+                }
+            }
         }
         let add_column = Action::FileList(crate::filelist_ui::FileListCmd::AddColumn);
         item(ui, tr("menu.add_column"), "", add_column);
