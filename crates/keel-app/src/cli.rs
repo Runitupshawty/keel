@@ -575,6 +575,10 @@ pub enum FolderSyncCmd {
         /// Mirror: also replace newer files in DST and delete what SRC lacks.
         #[arg(long)]
         mirror: bool,
+        /// Leave out entries whose name matches (`*` any run, `?` one character), on
+        /// either side and at any depth; repeatable. Mirror mode never deletes them.
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
     },
     /// Copy new and changed files from SRC into DST; without --mirror it never deletes and
     /// never overwrites a newer DST file.
@@ -587,6 +591,10 @@ pub enum FolderSyncCmd {
         /// (never deleted for good).
         #[arg(long)]
         mirror: bool,
+        /// Leave out entries whose name matches (`*` any run, `?` one character), on
+        /// either side and at any depth; repeatable. Mirror mode never deletes them.
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
     },
 }
 
@@ -2145,7 +2153,8 @@ mod tests {
             Command::FolderSync(FolderSyncCmd::Preview {
                 src: "a".into(),
                 dst: "b".into(),
-                mirror: true
+                mirror: true,
+                exclude: vec![],
             })
         );
         assert_eq!(
@@ -2153,7 +2162,8 @@ mod tests {
             Command::FolderSync(FolderSyncCmd::Preview {
                 src: "a".into(),
                 dst: "b".into(),
-                mirror: false
+                mirror: false,
+                exclude: vec![],
             })
         );
         assert!(parse(&["folder-sync", "preview", "a"]).is_err());
@@ -2163,6 +2173,44 @@ mod tests {
                 src: "a".into(),
                 dst: "b".into(),
                 mirror: false,
+                exclude: vec![],
+            })
+        );
+        let x = vec!["a".to_string(), "*.b".to_string()];
+        assert_eq!(
+            cmd(&[
+                "folder-sync",
+                "preview",
+                "a",
+                "b",
+                "--exclude",
+                "a",
+                "--exclude",
+                "*.b"
+            ]),
+            Command::FolderSync(FolderSyncCmd::Preview {
+                src: "a".into(),
+                dst: "b".into(),
+                mirror: false,
+                exclude: x.clone(),
+            })
+        );
+        assert_eq!(
+            cmd(&[
+                "folder-sync",
+                "run",
+                "a",
+                "b",
+                "--exclude",
+                "a",
+                "--exclude",
+                "*.b"
+            ]),
+            Command::FolderSync(FolderSyncCmd::Run {
+                src: "a".into(),
+                dst: "b".into(),
+                mirror: false,
+                exclude: x,
             })
         );
     }
@@ -2178,6 +2226,7 @@ mod tests {
                 src: "a".into(),
                 dst: "b".into(),
                 mirror: true,
+                exclude: vec![],
             })
         );
     }

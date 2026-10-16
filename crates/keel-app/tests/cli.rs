@@ -1491,3 +1491,39 @@ fn folder_sync_run_copies_and_reports() {
     let out = env.run(&["folder-sync", "run", &src, &env.file("docs")]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn folder_sync_exclude_leaves_names_out() {
+    let env = env();
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s(env.files.path());
+    let text = env.ok(&[
+        "folder-sync",
+        "run",
+        &src,
+        &s(one.path()),
+        "--exclude",
+        "*.pdf",
+    ]);
+    assert!(text.contains("1 copied"), "{text}");
+    assert!(one.path().join("notes.txt").exists());
+    assert!(!one.path().join("docs/invoice-2026.pdf").exists());
+    env.ok(&[
+        "folder-sync",
+        "run",
+        &src,
+        &s(two.path()),
+        "--exclude",
+        "docs",
+    ]);
+    assert!(!two.path().join("docs").exists());
+    let out = env.run(&[
+        "folder-sync",
+        "preview",
+        &src,
+        &s(two.path()),
+        "--exclude",
+        "docs/x",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}

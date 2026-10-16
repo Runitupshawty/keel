@@ -12,6 +12,7 @@ keel folder-sync preview <SRC> <DST> --mirror   # mirror mode
 keel --json folder-sync preview <SRC> <DST>     # the preview as one JSON document
 keel folder-sync run <SRC> <DST>                # copy new and changed files
 keel folder-sync run <SRC> <DST> --mirror       # mirror; what SRC lacks goes to the Trash
+keel folder-sync run <SRC> <DST> --exclude node_modules --exclude '*.tmp'
 ```
 
 ## Output
@@ -60,6 +61,18 @@ are shown with replacement characters.
   that ignores case or Unicode normalization, so `Read.txt` and `read.txt` are one file),
   it is skipped with the reason `the destination has this name in another spelling`:
   nothing is copied, and mirror mode never deletes the DST entry.
+
+## Excluding names
+
+`--exclude PATTERN` (on `preview` and `run`, repeatable) leaves out every entry whose name
+matches, on either side and at any depth: it gets no step at all, a matching folder is not
+walked, nothing is copied to or over it, and mirror mode never deletes it from DST even
+when SRC lacks it.
+
+- A pattern matches a name, not a path: `*` matches any run of characters, `?` one, and
+  everything else itself. A pattern with `/` or `\` is a usage error (exit code 2).
+- Case is ignored on Windows and macOS, and matters elsewhere.
+- An empty pattern is ignored.
 
 ## Running
 
@@ -116,4 +129,4 @@ Failures go to standard error with the path and the reason. With `--json` the ou
 |---|---|
 | 0 | The preview was listed, or every step of the run was done. |
 | 1 | The preview or run failed, or at least one step of the run failed. |
-| 2 | Usage error, including folders that cannot be synced (missing, not folders, the same, or nested). |
+| 2 | Usage error, including folders that cannot be synced (missing, not folders, the same, or nested) and an `--exclude` pattern with a path separator. |
