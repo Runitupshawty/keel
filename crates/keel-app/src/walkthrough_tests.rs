@@ -4310,3 +4310,30 @@ fn cloud_wizard_gcs_preset_prefills_the_s3_form() {
     click(&mut h, "Cancel");
     assert!(s(&h).clouds.wizard.is_none());
 }
+
+/// Save pages as images… opens its dialog for one PDF; nothing is written.
+#[test]
+fn pdf_to_images_opens_its_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.pdf", "notes.txt"] {
+        std::fs::write(dir.path().join(name), b"not really a pdf").unwrap();
+    }
+    let mut h = app(dir.path(), dir.path());
+    right_click_row(&mut h, "notes.txt");
+    assert!(!has(&h, "Save pages as images…"), "not a PDF");
+    key(&mut h, NONE, Key::Escape);
+    sm(&mut h).tab_mut(0).click("a.pdf", false, false);
+    sm(&mut h).run(0, Action::PdfToImages);
+    assert!(matches!(
+        s(&h).dialog,
+        Some(crate::dialogs::Dialog::PdfImages(_))
+    ));
+    h.run();
+    click(&mut h, "Cancel");
+    assert!(s(&h).dialog.is_none());
+    right_click_row(&mut h, "a.pdf");
+    assert!(has(&h, "Save pages as images…"));
+    key(&mut h, NONE, Key::Escape);
+    let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(names.len(), 2, "nothing written");
+}

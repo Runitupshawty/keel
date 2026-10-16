@@ -222,7 +222,9 @@ To keep only part of each file, fill in **Start** and **End** (seconds such as `
 
 **Rotate pages…** and **Remove pages…** (right-click one PDF in a local folder) write a copy of the PDF beside it: `report - rotated.pdf` or `report - pages removed.pdf`, or `report - rotated 2.pdf` and so on when that name is taken, so nothing existing is touched, the PDF included. Rotate turns the listed pages clockwise by 90, 180 or 270 degrees on top of their current rotation; its **Pages** field takes the same ranges as split, and left empty it turns every page. Remove needs **Pages** filled in and refuses to remove every page. Each runs as a job in a separate process and a note names the new file when it is done; **Cancel**, a bad page range or any other failure leaves nothing behind.
 
-Quitting Keel while a merge, split, rotate or remove-pages job runs cancels it (Keel waits up to 3 seconds for it to stop), so it leaves no half-written or empty output behind; a PDF process that loses Keel unexpectedly stops by itself.
+**Save pages as images…** (right-click one PDF in a local folder) saves its pages as PNG pictures in a new folder beside it: `report images`, or `report images 2`, `report images 3` and so on when that name is taken, so nothing existing is touched. **Pages** takes the same ranges as split (a page listed twice is saved once); left empty, it saves every page. **Resolution** is in dpi, 36 to 600 (default 150); anything else keeps **Save** greyed out. The pictures are named `report - page 5.png`. It runs as a job in a separate process and a note names the folder when it is done; **Cancel** or a failure removes the pictures written so far and the new folder.
+
+Quitting Keel while a merge, split, rotate, remove-pages or images job runs cancels it (Keel waits up to 3 seconds for it to stop), so it leaves no half-written or empty output behind; a PDF process that loses Keel unexpectedly stops by itself.
 
 Merge and split also work from the command line, with the pdfium that PDF previews use:
 

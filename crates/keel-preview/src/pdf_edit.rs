@@ -35,6 +35,20 @@ fn taken(path: &Path) -> Result<(), String> {
     }
 }
 
+/// `taken`, and also refused when `out`'s hidden partial is left from an earlier run, so a
+/// multi-file job fails before writing its first file rather than halfway.
+fn free(out: &Path) -> Result<(), String> {
+    taken(out)?;
+    let partial = partial_of(out)?;
+    match partial.symlink_metadata() {
+        Ok(_) => Err(format!(
+            "{} already exists (left from an earlier run?)",
+            partial.display()
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
 /// The page count, read raw: pdfium-render's `pages().len()` is a u16 that wraps past
 /// 65535.
 fn page_count(doc: &PdfDocument, path: &Path) -> Result<u32, String> {
@@ -291,6 +305,49 @@ fn split_in_child(
     Ok(text.lines().map(PathBuf::from).collect())
 }
 
+/// `pdf_to_images` in the `isolate_pdf_text` child when there is one, so `cancel` kills it
+/// and pdfium's lock stays free for previews; in this process otherwise (the CLI, tests). A
+/// cancelled child may leave written PNGs and a `.keel-partial-` file in `out_dir`.
+pub fn pdf_to_images_cancellable(
+    input: &Path,
+    ranges: Option<&str>,
+    out_dir: &Path,
+    dpi: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => images_in_child(&program, input, ranges, out_dir, dpi, cancel),
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => pdf_to_images(input, ranges, out_dir, dpi),
+    }
+}
+
+/// Runs `program --pdf-images-child input out_dir dpi [ranges]` until it exits or `cancel`
+/// is set.
+fn images_in_child(
+    program: &Path,
+    input: &Path,
+    ranges: Option<&str>,
+    out_dir: &Path,
+    dpi: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>, String> {
+    let dpi = dpi.to_string();
+    let mut args = vec![
+        crate::pdf::IMAGES_ARG.as_ref(),
+        input.as_os_str(),
+        out_dir.as_os_str(),
+        dpi.as_ref(),
+    ];
+    args.extend(ranges.map(std::ffi::OsStr::new));
+    let text = run_child(program, &args, "the PDF page renderer", cancel, || {})?;
+    Ok(text.lines().map(PathBuf::from).collect())
+}
+
 /// Runs `program args` until it exits or `cancel` is set (then kills it); stdout on exit 0,
 /// the error stdout names on exit 2. `cleanup` runs on every other end (cancel, a signal, an
 /// unknown exit code, a wait error): the child cleans up after itself only on 0 and 2.
@@ -411,7 +468,7 @@ pub fn split_pdf(
         if outs[..i].contains(out) {
             return Err(format!("{} is listed twice", out.display()));
         }
-        taken(out)?;
+        free(out)?;
     }
     let mut written = Vec::new();
     for (range, out) in ranges.iter().zip(&outs) {
@@ -470,7 +527,7 @@ pub fn pdf_to_images(
         .map(|page| out_dir.join(format!("{stem} - page {page}.png")))
         .collect();
     for out in &outs {
-        taken(out)?;
+        free(out)?;
     }
     let mut written = Vec::new();
     for (page, out) in numbers.iter().zip(&outs) {
@@ -797,6 +854,71 @@ mod tests {
         let fails = fake_child(dir.path(), "echo 'in.pdf: bad page range'; exit 2");
         let result = super::split_in_child(&fails, &input, None, &out, &cancel);
         assert_eq!(result, Err("in.pdf: bad page range".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn images_child_args_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = fake_child(dir.path(), r#"printf '%s\n' "$@""#);
+        let (input, out) = (dir.path().join("in.pdf"), dir.path().join("images"));
+        let cancel = Default::default();
+        let lines = super::images_in_child(&child, &input, Some("2-"), &out, 150, &cancel).unwrap();
+        let expect: Vec<PathBuf> = vec![
+            crate::pdf::IMAGES_ARG.into(),
+            input.clone(),
+            out.clone(),
+            "150".into(),
+            "2-".into(),
+        ];
+        assert_eq!(lines, expect);
+        let lines = super::images_in_child(&child, &input, None, &out, 72, &cancel).unwrap();
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn images_cancelled_before_they_start_write_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let result = super::pdf_to_images_cancellable(&sample(), None, dir.path(), 150, &cancel);
+        assert_eq!(result, Err("operation cancelled".into()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn images_refuse_a_leftover_partial_before_writing() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let two = dir.path().join("two.pdf");
+        merge_pdfs(&[sample(), sample()], &two).unwrap();
+        let out = dir.path().join("images");
+        std::fs::create_dir(&out).unwrap();
+        let partial = out.join(".keel-partial-two - page 2.png");
+        std::fs::write(&partial, b"keep").unwrap();
+        let error = pdf_to_images(&two, Some("1-2"), &out, 72).unwrap_err();
+        assert!(error.contains("earlier run"), "{error}");
+        assert!(!out.join("two - page 1.png").exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn split_refuses_a_leftover_partial_before_writing() {
+        if !ready() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let two = dir.path().join("two.pdf");
+        merge_pdfs(&[sample(), sample()], &two).unwrap();
+        let out = dir.path().join("parts");
+        std::fs::create_dir(&out).unwrap();
+        let partial = out.join(".keel-partial-two - page 2.pdf");
+        std::fs::write(&partial, b"keep").unwrap();
+        let error = super::split_pdf(&two, Some("1,2"), &out).unwrap_err();
+        assert!(error.contains("earlier run"), "{error}");
+        assert!(!out.join("two - page 1.pdf").exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"keep");
     }
 
     #[test]

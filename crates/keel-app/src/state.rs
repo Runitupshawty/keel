@@ -2868,7 +2868,10 @@ impl AppState {
                 self.undo.refuse("PDF merge");
                 self.jobs.merge_pdfs(src, name, self.tx.clone());
             }
-            a @ (Action::SplitPdf | Action::RotatePdfPages | Action::RemovePdfPages) => {
+            a @ (Action::SplitPdf
+            | Action::PdfToImages
+            | Action::RotatePdfPages
+            | Action::RemovePdfPages) => {
                 let paths = self.target_paths(p);
                 let [path] = &paths[..] else {
                     return self.toasts.error("Select one local PDF");
@@ -2882,6 +2885,9 @@ impl AppState {
                 use crate::pdf_pages::{PageOp, PagesDialog};
                 self.dialog = Some(match a {
                     Action::SplitPdf => Dialog::SplitPdf(crate::pdf_split::SplitDialog::new(src)),
+                    Action::PdfToImages => {
+                        Dialog::PdfImages(crate::pdf_images::ImagesDialog::new(src))
+                    }
                     Action::RotatePdfPages => {
                         Dialog::PdfPages(PagesDialog::new(src, PageOp::Rotate(90)))
                     }
@@ -2891,6 +2897,10 @@ impl AppState {
             Action::SplitPdfInto { src, ranges } => {
                 self.undo.refuse("PDF split");
                 self.jobs.split_pdf(src, ranges, self.tx.clone());
+            }
+            Action::PdfToImagesInto { src, ranges, dpi } => {
+                self.undo.refuse("PDF to images");
+                self.jobs.pdf_images(src, ranges, dpi, self.tx.clone());
             }
             Action::PdfPagesInto { src, op, pages } => {
                 self.undo.refuse("PDF page edit");

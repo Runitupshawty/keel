@@ -267,6 +267,14 @@ pub enum Action {
     },
     RotatePdfPages,
     RemovePdfPages,
+    PdfToImages,
+    /// The Save pages as images dialog's answer: `ranges` like `1-3,5,7-`, `None` for every
+    /// page; `dpi` 36 to 600.
+    PdfToImagesInto {
+        src: PathBuf,
+        ranges: Option<String>,
+        dpi: u32,
+    },
     /// The PDF pages dialog's answer: `pages` like `1-3,5,7-`, `None` for every page.
     PdfPagesInto {
         src: PathBuf,
