@@ -81,6 +81,11 @@ fn pdf_with_image(path: &Path, tag: &str, pages: usize, side: usize) {
             pixels.len()
         ));
     }
+    write_pdf(path, &objects);
+}
+
+/// Writes `objects` (object 1 the catalog) as a PDF with a correct xref.
+fn write_pdf(path: &Path, objects: &[String]) {
     let mut out = String::from("%PDF-1.4\n");
     let mut offsets = Vec::new();
     for (i, obj) in objects.iter().enumerate() {
@@ -730,4 +735,149 @@ fn number_pages_never_replaces_an_existing_output() {
         Err("page 5 is past the end (the PDF has 3 pages)".into())
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+/// A one-page PDF with nothing drawn, its page dictionary holding `boxes` (a /MediaBox and
+/// optionally /CropBox and /Rotate).
+fn blank_page(path: &Path, boxes: &str) {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        format!("<< /Type /Page /Parent 2 0 R {boxes} /Contents 4 0 R >>"),
+        "<< /Length 0 >>\nstream\n\nendstream".to_owned(),
+    ];
+    write_pdf(path, &objects);
+}
+
+/// Numbers page 1 of a [`blank_page`] with `boxes` as 47 and renders it at 72 dpi (a point a
+/// pixel), as a viewer shows it: /Rotate and the CropBox applied.
+fn numbered_render(dir: &Path, name: &str, boxes: &str) -> image::GrayImage {
+    let (input, out) = (
+        dir.join(format!("{name}.pdf")),
+        dir.join(format!("{name} n.pdf")),
+    );
+    blank_page(&input, boxes);
+    assert_eq!(number_pages(&input, None, 47, &out), Ok(1));
+    let pngs = dir.join(name);
+    std::fs::create_dir(&pngs).unwrap();
+    let png = &keel_preview::pdf_to_images(&out, Some("1"), &pngs, 72).unwrap()[0];
+    image::open(png).unwrap().to_luma8()
+}
+
+/// Asserts `page` has ink, all of it in the bottom 15% and centred within 10% of the width.
+fn assert_inked_bottom_centre(page: &image::GrayImage, what: &str) {
+    let (w, h) = page.dimensions();
+    let ink: Vec<(u32, u32)> = page
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p[0] < 128)
+        .map(|(x, y, _)| (x, y))
+        .collect();
+    assert!(!ink.is_empty(), "{what}: no number drawn");
+    assert!(
+        ink.iter().all(|&(_, y)| y as f32 >= h as f32 * 0.85),
+        "{what}: ink above the bottom band of {w}x{h}: {:?}",
+        ink.iter().map(|p| p.1).min()
+    );
+    let (lo, hi) = (
+        ink.iter().map(|p| p.0).min().unwrap(),
+        ink.iter().map(|p| p.0).max().unwrap(),
+    );
+    let centre = (lo + hi) as f32 / 2.0;
+    assert!(
+        (centre - w as f32 / 2.0).abs() <= w as f32 * 0.1,
+        "{what}: ink centred at x {centre} of {w}"
+    );
+}
+
+#[test]
+fn number_pages_reads_on_the_shown_bottom_of_rotated_pages() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // A tall page for the band and centre checks, a square one to compare the drawn number.
+    let mut upright = None;
+    for rotate in [0, 90, 180, 270] {
+        let tall = numbered_render(
+            dir.path(),
+            &format!("tall {rotate}"),
+            &format!("/MediaBox [0 0 300 500] /Rotate {rotate}"),
+        );
+        let expected = if rotate % 180 == 0 {
+            (300, 500)
+        } else {
+            (500, 300)
+        };
+        assert_eq!(tall.dimensions(), expected, "rotate {rotate}");
+        assert_inked_bottom_centre(&tall, &format!("rotate {rotate}"));
+        let square = numbered_render(
+            dir.path(),
+            &format!("square {rotate}"),
+            &format!("/MediaBox [0 0 300 300] /Rotate {rotate}"),
+        );
+        assert_inked_bottom_centre(&square, &format!("square rotate {rotate}"));
+        let ink: Vec<bool> = square.pixels().map(|p| p[0] < 128).collect();
+        let upright = upright.get_or_insert_with(|| ink.clone());
+        // Sideways or upside down, "47" would ink other pixels; allow rounding at the edges.
+        let differ = ink
+            .iter()
+            .zip(upright.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let inked = upright.iter().filter(|&&a| a).count();
+        assert!(
+            differ * 5 <= inked,
+            "rotate {rotate}: {differ} of {inked} pixels differ"
+        );
+    }
+}
+
+#[test]
+fn number_pages_follow_an_offset_crop_box() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cropped = numbered_render(
+        dir.path(),
+        "cropped",
+        "/MediaBox [0 0 612 792] /CropBox [0 400 612 792]",
+    );
+    assert_eq!(cropped.dimensions(), (612, 392));
+    assert_inked_bottom_centre(&cropped, "CropBox [0 400 612 792]");
+    let centred = numbered_render(dir.path(), "centred", "/MediaBox [-306 -396 306 396]");
+    assert_eq!(centred.dimensions(), (612, 792));
+    assert_inked_bottom_centre(&centred, "MediaBox [-306 -396 306 396]");
+}
+
+#[test]
+fn number_pages_fit_a_tiny_page() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tiny = numbered_render(dir.path(), "tiny", "/MediaBox [0 0 200 30]");
+    assert_eq!(tiny.dimensions(), (200, 30));
+    assert!(
+        tiny.pixels().any(|p| p[0] < 128),
+        "no number on a 30pt page"
+    );
+}
+
+#[test]
+fn number_pages_start_checks_only_listed_pages() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (input, out) = (dir.path().join("in.pdf"), dir.path().join("out.pdf"));
+    pdf(&input, "Kilo", 3);
+    assert_eq!(number_pages(&input, Some("1"), u32::MAX, &out), Ok(1));
+    assert!(page_words(&out, 1).contains(&u32::MAX.to_string()));
+    let past = dir.path().join("past.pdf");
+    assert_eq!(
+        number_pages(&input, Some("2"), u32::MAX, &past),
+        Err(format!("numbers from {} would pass {}", u32::MAX, u32::MAX))
+    );
+    assert!(!past.exists());
 }
