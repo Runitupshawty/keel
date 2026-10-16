@@ -8,6 +8,7 @@ use crate::commands::{FAILED, OK, USAGE};
 use crate::recover_cli::shown;
 use humansize::{format_size, DECIMAL};
 use keel_vfs::folder_sync::{self, Applied, Mode, Preview, Refused, Step};
+use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 
 pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
@@ -37,22 +38,27 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             };
         }
     };
-    if json {
-        let doc = match &applied {
-            Some(a) => serde_json::to_string_pretty(a),
-            None => serde_json::to_string_pretty(&p),
-        };
-        match doc {
-            Ok(doc) => println!("{doc}"),
-            Err(e) => {
-                eprintln!("keel: {e}");
-                return FAILED;
-            }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let wrote = if json {
+        match &applied {
+            Some(a) => serde_json::to_writer_pretty(&mut out, a),
+            None => serde_json::to_writer_pretty(&mut out, &p),
         }
+        .map_err(io::Error::from)
+        .and_then(|()| writeln!(out))
     } else if let Some(a) = &applied {
-        print!("{}", written(&p, a));
+        written(&mut out, &p, a)
     } else {
-        print!("{}", text(&p));
+        text(&mut out, &p)
+    };
+    match wrote.and_then(|()| out.flush()) {
+        // The reader closed the pipe early (`| head`): stop printing, end as usual.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(e) => {
+            eprintln!("keel: {e}");
+            return FAILED;
+        }
+        Ok(()) => {}
     }
     match applied {
         Some(a) if !a.failed.is_empty() => {
@@ -67,10 +73,9 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
 }
 
 /// One line per step, then the totals.
-fn text(p: &Preview) -> String {
+fn text(out: &mut impl Write, p: &Preview) -> io::Result<()> {
     let size = |b: u64| format_size(b, DECIMAL);
     let (mut copy, mut update, mut delete) = (0, 0, 0);
-    let mut out = String::new();
     for step in &p.steps {
         let rel = step.rel().to_string_lossy();
         let rel = shown(&rel);
@@ -94,20 +99,18 @@ fn text(p: &Preview) -> String {
             Step::KeepNewer { .. } => format!("keep newer  {rel}"),
             Step::Skip { why, .. } => format!("skip        {rel}: {}", shown(why)),
         };
-        out.push_str(&line);
-        out.push('\n');
+        writeln!(out, "{line}")?;
     }
-    out.push_str(&format!(
-        "{copy} to copy, {update} to update ({} to write), {delete} to delete, {} the same\n",
+    writeln!(
+        out,
+        "{copy} to copy, {update} to update ({} to write), {delete} to delete, {} the same",
         size(p.copy_bytes),
         p.same
-    ));
-    out
+    )
 }
 
 /// One line per folder made and file written, then the totals.
-fn written(p: &Preview, a: &Applied) -> String {
-    let mut out = String::new();
+fn written(out: &mut impl Write, p: &Preview, a: &Applied) -> io::Result<()> {
     for step in &p.steps {
         if a.failed.iter().any(|f| f.rel == step.rel()) {
             continue;
@@ -118,19 +121,16 @@ fn written(p: &Preview, a: &Applied) -> String {
             Step::MakeFolder { .. } => "mkdir  ",
             _ => continue,
         };
-        out.push_str(&format!(
-            "{verb} {}\n",
-            shown(&step.rel().to_string_lossy())
-        ));
+        writeln!(out, "{verb} {}", shown(&step.rel().to_string_lossy()))?;
     }
-    out.push_str(&format!(
-        "{} copied, {} updated ({} written), {} failed\n",
+    writeln!(
+        out,
+        "{} copied, {} updated ({} written), {} failed",
         a.copied,
         a.updated,
         format_size(a.bytes, DECIMAL),
         a.failed.len()
-    ));
-    out
+    )
 }
 
 #[cfg(test)]
@@ -157,8 +157,10 @@ mod tests {
             copy_bytes: 3,
             same: 2,
         };
+        let mut out = Vec::new();
+        text(&mut out, &p).unwrap();
         assert_eq!(
-            text(&p),
+            String::from_utf8(out).unwrap(),
             "copy        a.txt (3 B)\ndelete      old (folder)\nskip        l: link\n\
              1 to copy, 0 to update (3 B to write), 1 to delete, 2 the same\n"
         );
