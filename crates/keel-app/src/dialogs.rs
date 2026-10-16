@@ -90,6 +90,8 @@ pub enum Dialog {
     SplitPdf(crate::pdf_split::SplitDialog),
     PdfImages(crate::pdf_images::ImagesDialog),
     PdfPages(crate::pdf_pages::PagesDialog),
+    /// Backlog 8: Sync folders… (`folder_sync_ui`).
+    FolderSync(Box<crate::folder_sync_ui::SyncDialog>),
     /// Task 53: Restore library…: what the backup holds and the new library's name.
     RestoreLibrary {
         file: PathBuf,
@@ -386,6 +388,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
             Dialog::SplitPdf(d) => out = crate::pdf_split::ui(ui, d, &mut cancel),
             Dialog::PdfImages(d) => out = crate::pdf_images::ui(ui, d, &mut cancel),
             Dialog::PdfPages(d) => out = crate::pdf_pages::ui(ui, d, &mut cancel),
+            Dialog::FolderSync(d) => out = crate::folder_sync_ui::ui(ui, d, &mut cancel),
             Dialog::FolderOp(d) => out = crate::folder_ops::ui(ui, d, &mut cancel),
             Dialog::System(d) => out = crate::system_cleanup::dialog_ui(ui, d, &mut cancel),
             Dialog::Compress(d) => out = crate::compress_ui::ui(ui, d, &mut cancel),

@@ -275,6 +275,15 @@ pub enum Action {
     RotatePdfPages,
     RemovePdfPages,
     PdfToImages,
+    /// Sync folders…: the active pane's folder against the other pane's (`folder_sync_ui`).
+    SyncFolders,
+    /// The Sync folders dialog's answer: run `preview` (the plan the user saw) as a job.
+    SyncFoldersRun {
+        src: PathBuf,
+        dst: PathBuf,
+        mode: keel_vfs::folder_sync::Mode,
+        preview: std::sync::Arc<keel_vfs::folder_sync::Preview>,
+    },
     /// The Save pages as images dialog's answer: `ranges` like `1-3,5,7-`, `None` for every
     /// page; `dpi` 36 to 600.
     PdfToImagesInto {
