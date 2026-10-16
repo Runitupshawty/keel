@@ -172,6 +172,7 @@ pub fn run(
             keel_vfs::local::trash_local(p).map(|_| ())
         }),
         Mode::TwoWay => folder_sync::apply_two_way(src, dst, preview, cancel),
+        Mode::Archive => Err(anyhow::anyhow!("archive runs from the command line only")),
     }
 }
 
@@ -214,7 +215,8 @@ pub fn totals(p: &Preview) -> Totals {
             Step::Delete { .. } => t.delete += 1,
             Step::CopyBack { .. } | Step::UpdateBack { .. } => t.back += 1,
             Step::KeepNewer { .. } | Step::Skip { .. } => t.skip += 1,
-            Step::MakeFolder { .. } | Step::MakeFolderBack { .. } => {}
+            // The window never makes an archive preview (command line only).
+            Step::MakeFolder { .. } | Step::MakeFolderBack { .. } | Step::Archive { .. } => {}
         }
     }
     t
@@ -235,7 +237,7 @@ fn kind(s: &Step) -> &'static str {
         Step::Copy { .. } => "folder_sync.step_copy",
         Step::Update { .. } => "folder_sync.step_update",
         Step::MakeFolder { .. } => "folder_sync.step_mkdir",
-        Step::Delete { .. } => "folder_sync.step_trash",
+        Step::Delete { .. } | Step::Archive { .. } => "folder_sync.step_trash",
         Step::KeepNewer { .. } => "folder_sync.step_keep_newer",
         Step::Skip { .. } => "folder_sync.step_skip",
         Step::CopyBack { .. } => "folder_sync.step_copy_back",

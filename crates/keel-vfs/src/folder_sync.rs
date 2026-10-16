@@ -1,8 +1,9 @@
 //! Folder sync (Backlog 8): a read-only preview of what a one-way copy or mirror from one
 //! local folder to another, or a two-way sync between them, would do; [`apply`], which runs a copy-mode preview (new and
 //! changed files only, never a delete); and [`apply_with`], which also runs a mirror
-//! preview's deletes through a caller-given remove (the app passes the Trash). See
-//! docs/folder-sync.md.
+//! preview's deletes through a caller-given remove (the app passes the Trash); and
+//! [`apply_archive`], which runs a copy and then hands each source file whose copy matches
+//! to the same kind of remove. See docs/folder-sync.md.
 
 use anyhow::{anyhow, Context};
 use serde::Serialize;
@@ -26,6 +27,9 @@ pub enum Mode {
     /// New and changed files go both ways; the newer side wins; nothing is deleted; a file
     /// changed on both sides with the same time is a conflict. Run with [`apply_two_way`].
     TwoWay,
+    /// Copy mode's steps, then each source file whose destination copy matches is moved out
+    /// of the source (the app passes the Trash). Run with [`apply_archive`].
+    Archive,
 }
 
 /// One thing the sync would do, `rel` relative to both folders.
@@ -89,6 +93,16 @@ pub enum Step {
         #[serde(serialize_with = "crate::du::lossy_path")]
         rel: PathBuf,
     },
+    /// Archive only: move SRC's `rel` to the Trash after the copy. `bytes` and
+    /// `src_modified` are the SRC file at the preview: [`apply_archive`] keeps a file that
+    /// changed since.
+    Archive {
+        #[serde(serialize_with = "crate::du::lossy_path")]
+        rel: PathBuf,
+        bytes: u64,
+        #[serde(skip)]
+        src_modified: SystemTime,
+    },
 }
 
 impl Step {
@@ -102,14 +116,15 @@ impl Step {
             | Step::Skip { rel, .. }
             | Step::CopyBack { rel, .. }
             | Step::UpdateBack { rel, .. }
-            | Step::MakeFolderBack { rel } => rel,
+            | Step::MakeFolderBack { rel }
+            | Step::Archive { rel, .. } => rel,
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Preview {
-    /// Sorted by `rel`.
+    /// Sorted by `rel`, except archive steps, which come last (in walk order).
     pub steps: Vec<Step>,
     /// Bytes the copies and updates would write.
     pub copy_bytes: u64,
@@ -182,9 +197,11 @@ pub fn preview_excluding(
         cancel,
         exclude: patterns,
         out: Preview::default(),
+        archive: Vec::new(),
     };
     w.both(&s, &d, Path::new(""))?;
     w.out.steps.sort_by(|a, b| a.rel().cmp(b.rel()));
+    w.out.steps.append(&mut w.archive);
     Ok(w.out)
 }
 
@@ -380,6 +397,8 @@ struct Walk<'a> {
     cancel: &'a AtomicBool,
     exclude: Vec<Vec<char>>,
     out: Preview,
+    /// Archive mode: the SRC files to move out after the copy, in walk order.
+    archive: Vec<Step>,
 }
 
 type Listing = BTreeMap<OsString, std::io::Result<FileType>>;
@@ -608,12 +627,26 @@ impl Walk<'_> {
         match fs::symlink_metadata(src) {
             Ok(m) => {
                 self.out.copy_bytes += m.len();
+                if let Ok(t) = m.modified() {
+                    self.archive(&rel, m.len(), t);
+                }
                 self.out.steps.push(Step::Copy {
                     rel,
                     bytes: m.len(),
                 });
             }
             Err(e) => self.skip(rel, e.to_string()),
+        }
+    }
+
+    /// In archive mode, notes SRC's `rel` (a regular file that will match DST) to move out.
+    fn archive(&mut self, rel: &Path, bytes: u64, src_modified: SystemTime) {
+        if self.mode == Mode::Archive {
+            self.archive.push(Step::Archive {
+                rel: rel.to_owned(),
+                bytes,
+                src_modified,
+            });
         }
     }
 
@@ -632,10 +665,12 @@ impl Walk<'_> {
         let src_newer = st.duration_since(dt).is_ok_and(|d| d > SLACK);
         if sm.len() == dm.len() && !dst_newer && !src_newer {
             self.out.same += 1;
-        } else if dst_newer && self.mode == Mode::Copy {
+            self.archive(&rel, sm.len(), st);
+        } else if dst_newer && matches!(self.mode, Mode::Copy | Mode::Archive) {
             self.out.steps.push(Step::KeepNewer { rel });
         } else {
             self.out.copy_bytes += sm.len();
+            self.archive(&rel, sm.len(), st);
             self.out.steps.push(Step::Update {
                 rel,
                 bytes: sm.len(),
@@ -654,6 +689,8 @@ pub struct Applied {
     pub folders: u64,
     /// Entries handed to the remove of [`apply_with`] (mirror deletes).
     pub deleted: usize,
+    /// Source files handed to the remove of [`apply_archive`].
+    pub archived: usize,
     /// Bytes written by the copies and updates.
     pub bytes: u64,
     pub failed: Vec<Failure>,
@@ -775,6 +812,13 @@ pub fn apply_with(
     remove: &dyn Fn(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<Applied> {
     refuse_two_way(preview)?;
+    if preview
+        .steps
+        .iter()
+        .any(|s| matches!(s, Step::Archive { .. }))
+    {
+        return Err(anyhow!("an archive preview runs through apply_archive"));
+    }
     let mut out = Applied::default();
     // Folders that could not be made: nothing under them is written.
     let mut bad: Vec<&Path> = Vec::new();
@@ -821,6 +865,95 @@ pub fn apply_with(
         }
     }
     Ok(out)
+}
+
+/// Runs an archive `preview`: its copy steps as [`apply`] does, then, unless cancelled, each
+/// archive step whose copy did not fail hands SRC's file to `remove` when it is still the
+/// regular file the preview saw and DST's copy matches it (same size, time within
+/// [`SLACK`]). Anything else is a failure and the file stays. A preview with deletes or
+/// two-way steps is refused.
+pub fn apply_archive(
+    src: &Path,
+    dst: &Path,
+    preview: &Preview,
+    cancel: &AtomicBool,
+    remove: &dyn Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<Applied> {
+    refuse_two_way(preview)?;
+    if preview
+        .steps
+        .iter()
+        .any(|s| matches!(s, Step::Delete { .. }))
+    {
+        return Err(anyhow!(
+            "this preview deletes files (mirror mode); an archive run never deletes from the destination"
+        ));
+    }
+    let copy = Preview {
+        steps: preview
+            .steps
+            .iter()
+            .filter(|s| !matches!(s, Step::Archive { .. }))
+            .cloned()
+            .collect(),
+        ..preview.clone()
+    };
+    let mut out = apply(src, dst, &copy, cancel)?;
+    let failed: BTreeSet<PathBuf> = out.failed.iter().map(|f| f.rel.clone()).collect();
+    for step in &preview.steps {
+        let Step::Archive {
+            rel,
+            bytes,
+            src_modified,
+        } = step
+        else {
+            continue;
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("operation cancelled"));
+        }
+        if failed.iter().any(|f| rel.starts_with(f)) {
+            continue;
+        }
+        match archive_one(src, dst, rel, *bytes, *src_modified, remove) {
+            Ok(()) => out.archived += 1,
+            Err(e) => out.failed.push(Failure {
+                rel: rel.clone(),
+                error: format!("{e:#}"),
+            }),
+        }
+    }
+    Ok(out)
+}
+
+/// Hands SRC's `rel` to `remove` if it is still the preview's regular file (`bytes`,
+/// `modified`) and DST's `rel` is a regular file of that size and time.
+fn archive_one(
+    src: &Path,
+    dst: &Path,
+    rel: &Path,
+    bytes: u64,
+    modified: SystemTime,
+    remove: &dyn Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    real_dirs(src, rel)?;
+    real_dirs(dst, rel)?;
+    let sp = src.join(rel);
+    match fs::symlink_metadata(&sp) {
+        Ok(m) if m.is_file() && m.len() == bytes && m.modified().ok() == Some(modified) => {}
+        _ => return Err(anyhow!("the source changed since the preview")),
+    }
+    let matches = fs::symlink_metadata(dst.join(rel)).is_ok_and(|m| {
+        m.is_file()
+            && m.len() == bytes
+            && m.modified()
+                .is_ok_and(|t| t.duration_since(modified).unwrap_or_else(|e| e.duration()) <= SLACK)
+    });
+    if !matches {
+        return Err(anyhow!("the destination copy does not match"));
+    }
+    // shortcut: empty SRC folders are kept; remove them in a later slice.
+    remove(&sp)
 }
 
 /// Hands DST's `rel` to `remove` if it is still what the preview saw: a folder when
@@ -1353,6 +1486,7 @@ mod tests {
                 updated: 1,
                 folders: 1,
                 deleted: 0,
+                archived: 0,
                 bytes: 14,
                 failed: vec![]
             }
@@ -2121,5 +2255,188 @@ mod tests {
         let e = apply_two_way(&s, &d, &plan, &AtomicBool::new(true)).unwrap_err();
         assert_eq!(e.to_string(), "operation cancelled");
         assert!(!s.join("b.txt").exists());
+    }
+
+    fn archive_steps(p: &Preview) -> Vec<PathBuf> {
+        p.steps
+            .iter()
+            .filter(|s| matches!(s, Step::Archive { .. }))
+            .map(|s| s.rel().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn archive_preview_lists_copies_then_source_files() {
+        let (_t, s, d) = pair();
+        put(&s, "new.txt", "new", 100);
+        put(&s, "changed.txt", "fresh!", 100);
+        put(&d, "changed.txt", "old", 1000);
+        put(&s, "same.txt", "same", 500);
+        put(&d, "same.txt", "same", 500);
+        put(&s, "kept.txt", "old", 1000);
+        put(&d, "kept.txt", "newer", 100);
+        let got = run(&s, &d, Mode::Archive);
+        let kinds: Vec<(&str, PathBuf)> = got
+            .steps
+            .iter()
+            .map(|s| {
+                let k = match s {
+                    Step::Copy { .. } => "copy",
+                    Step::Update { .. } => "update",
+                    Step::KeepNewer { .. } => "keep",
+                    Step::Archive { .. } => "archive",
+                    _ => "other",
+                };
+                (k, s.rel().to_owned())
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("update", p("changed.txt")),
+                ("keep", p("kept.txt")),
+                ("copy", p("new.txt")),
+                ("archive", p("changed.txt")),
+                ("archive", p("new.txt")),
+                ("archive", p("same.txt")),
+            ]
+        );
+        assert!(got.steps.contains(&Step::Archive {
+            rel: p("same.txt"),
+            bytes: 4,
+            src_modified: mtime(&s.join("same.txt")),
+        }));
+        // The copy steps are exactly copy mode's.
+        let copy = run(&s, &d, Mode::Copy);
+        assert_eq!(&got.steps[..3], &copy.steps[..]);
+        assert_eq!((got.copy_bytes, got.same), (copy.copy_bytes, copy.same));
+    }
+
+    fn archive_run(s: &Path, d: &Path, plan: &Preview, bin: &Path) -> (Applied, Vec<PathBuf>) {
+        let got = std::cell::RefCell::new(Vec::new());
+        let a = apply_archive(s, d, plan, &AtomicBool::new(false), &binned(bin, &got)).unwrap();
+        (a, got.into_inner())
+    }
+
+    #[test]
+    fn archive_run_trashes_only_files_that_match() {
+        let (t, s, d) = pair();
+        put(&s, "new.txt", "new", 100);
+        put(&s, "sub/inner.txt", "inner", 100);
+        put(&s, "changed.txt", "fresh!", 100);
+        put(&d, "changed.txt", "old", 1000);
+        put(&s, "same.txt", "same", 500);
+        put(&d, "same.txt", "same", 500);
+        put(&s, "kept.txt", "old", 1000);
+        put(&d, "kept.txt", "newer", 100);
+        let plan = run(&s, &d, Mode::Archive);
+        let bin = t.path().join("bin");
+        let (a, trashed) = archive_run(&s, &d, &plan, &bin);
+        assert_eq!(a.failed, vec![]);
+        assert_eq!((a.copied, a.updated, a.archived), (2, 1, 4), "{a:?}");
+        assert_eq!(
+            trashed,
+            ["changed.txt", "new.txt", "same.txt", "sub/inner.txt"]
+                .map(|r| s.join(p(r)))
+                .to_vec()
+        );
+        // Only the file whose DST copy is newer stays; the emptied folder stays too.
+        assert_eq!(names(&s), vec!["kept.txt", "sub"]);
+        assert_eq!(fs::read_to_string(d.join("changed.txt")).unwrap(), "fresh!");
+        assert_eq!(
+            fs::read_to_string(d.join("sub/inner.txt")).unwrap(),
+            "inner"
+        );
+        assert_eq!(fs::read_to_string(d.join("kept.txt")).unwrap(), "newer");
+        assert_eq!(fs::read_to_string(bin.join("same.txt")).unwrap(), "same");
+    }
+
+    #[test]
+    fn archive_never_trashes_a_source_changed_since_the_preview() {
+        let (t, s, d) = pair();
+        put(&s, "a.txt", "aa", 100);
+        put(&s, "b.txt", "bb", 100);
+        let plan = run(&s, &d, Mode::Archive);
+        put(&s, "a.txt", "changed", 50);
+        let (a, trashed) = archive_run(&s, &d, &plan, &t.path().join("bin"));
+        assert_eq!(trashed, vec![s.join("b.txt")]);
+        assert_eq!(a.archived, 1);
+        assert_eq!(
+            errors(&a),
+            vec![(
+                "a.txt".to_string(),
+                "the source changed since the preview".to_string()
+            )]
+        );
+        assert_eq!(fs::read_to_string(s.join("a.txt")).unwrap(), "changed");
+    }
+
+    #[test]
+    fn archive_never_trashes_a_file_whose_destination_copy_differs() {
+        let (t, s, d) = pair();
+        put(&s, "a.txt", "aa", 500);
+        put(&d, "a.txt", "aa", 500);
+        let plan = run(&s, &d, Mode::Archive);
+        put(&d, "a.txt", "other", 500);
+        let (a, trashed) = archive_run(&s, &d, &plan, &t.path().join("bin"));
+        assert_eq!(trashed, Vec::<PathBuf>::new());
+        assert_eq!(
+            errors(&a),
+            vec![(
+                "a.txt".to_string(),
+                "the destination copy does not match".to_string()
+            )]
+        );
+        assert!(s.join("a.txt").exists());
+    }
+
+    #[test]
+    fn archive_never_trashes_excluded_names() {
+        let (t, s, d) = pair();
+        put(&s, "a.txt", "a", 100);
+        put(&s, "x.tmp", "x", 100);
+        put(&d, "y.tmp", "y", 500);
+        put(&s, "y.tmp", "y", 500);
+        let x = vec!["*.tmp".to_string()];
+        let plan = preview_excluding(&s, &d, Mode::Archive, &x, &AtomicBool::new(false)).unwrap();
+        assert_eq!(archive_steps(&plan), vec![p("a.txt")]);
+        let (a, _) = archive_run(&s, &d, &plan, &t.path().join("bin"));
+        assert_eq!(a.archived, 1);
+        assert_eq!(names(&s), vec!["x.tmp", "y.tmp"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_never_lists_links_or_skips() {
+        let (_t, s, d) = pair();
+        put(&s, "target.txt", "t", 100);
+        put(&d, "target.txt", "t", 100);
+        std::os::unix::fs::symlink(s.join("target.txt"), s.join("l")).unwrap();
+        let plan = run(&s, &d, Mode::Archive);
+        assert_eq!(archive_steps(&plan), vec![p("target.txt")]);
+    }
+
+    #[test]
+    fn copy_and_mirror_runs_refuse_an_archive_preview() {
+        let (_t, s, d) = pair();
+        put(&s, "a.txt", "a", 100);
+        let plan = run(&s, &d, Mode::Archive);
+        let no = AtomicBool::new(false);
+        let e = apply(&s, &d, &plan, &no).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "an archive preview runs through apply_archive"
+        );
+        let e = apply_with(&s, &d, &plan, &no, &|_| Ok(())).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "an archive preview runs through apply_archive"
+        );
+        assert!(!d.join("a.txt").exists());
+        assert!(s.join("a.txt").exists());
+        // And an archive run refuses a mirror preview.
+        put(&d, "extra.txt", "x", 100);
+        let mirror = run(&s, &d, Mode::Mirror);
+        assert!(apply_archive(&s, &d, &mirror, &no, &|_| Ok(())).is_err());
     }
 }
