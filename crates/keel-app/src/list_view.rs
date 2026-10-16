@@ -4,6 +4,7 @@
 //! (Ctrl+J). Disclosure triangles live in `Tab` (`tab::Tree`); their child listings come
 //! back through the usual listing worker (`fill_trees`).
 
+use crate::i18n::tr;
 use crate::pane::{Pane, ViewCx, ViewMode};
 use crate::tab::{Listing, Tab};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
@@ -46,12 +47,12 @@ impl ListColumn {
     /// The name in the column menu and the View Options panel.
     pub fn label(self) -> &'static str {
         match self {
-            ListColumn::Ext => "Extension",
-            ListColumn::Kind => "Kind",
-            ListColumn::Size => "Size",
-            ListColumn::Modified => "Date Modified",
-            ListColumn::Created => "Date Created",
-            ListColumn::Opened => "Date Last Opened",
+            ListColumn::Ext => tr("view_options.col_ext"),
+            ListColumn::Kind => tr("view_options.col_kind"),
+            ListColumn::Size => tr("view_options.col_size"),
+            ListColumn::Modified => tr("view_options.col_modified"),
+            ListColumn::Created => tr("view_options.col_created"),
+            ListColumn::Opened => tr("view_options.col_opened"),
         }
     }
 }
@@ -82,12 +83,12 @@ impl GroupBy {
 
     pub fn label(self) -> &'static str {
         match self {
-            GroupBy::None => "None",
-            GroupBy::Kind => "Kind",
-            GroupBy::Modified => "Date Modified",
-            GroupBy::Created => "Date Created",
-            GroupBy::Size => "Size",
-            GroupBy::Tags => "Tags",
+            GroupBy::None => tr("view_options.group_none"),
+            GroupBy::Kind => tr("view_options.group_kind"),
+            GroupBy::Modified => tr("view_options.group_modified"),
+            GroupBy::Created => tr("view_options.group_created"),
+            GroupBy::Size => tr("view_options.group_size"),
+            GroupBy::Tags => tr("view_options.group_tags"),
         }
     }
 }
@@ -306,8 +307,14 @@ pub fn date_label(t: Option<SystemTime>, relative: bool, now: DateTime<Local>) -
     let d = DateTime::<Local>::from(t);
     if relative {
         match (now.date_naive() - d.date_naive()).num_days() {
-            0 => return format!("Today at {}", d.format("%H:%M")),
-            1 => return format!("Yesterday at {}", d.format("%H:%M")),
+            0 => {
+                return tr("view_options.today_at")
+                    .replace("{time}", &d.format("%H:%M").to_string())
+            }
+            1 => {
+                let time = d.format("%H:%M").to_string();
+                return tr("view_options.yesterday_at").replace("{time}", &time);
+            }
             _ => {}
         }
     }
@@ -355,16 +362,16 @@ pub struct GroupInputs<'a> {
 /// Days, the months of this year, then years.
 pub fn date_group(t: Option<SystemTime>, today: NaiveDate) -> (i64, Cow<'static, str>) {
     let Some(t) = t else {
-        return (i64::MAX, Cow::Borrowed("Unknown date"));
+        return (i64::MAX, Cow::Borrowed(tr("view_options.unknown_date")));
     };
     let d = DateTime::<Local>::from(t).date_naive();
     let days = (today - d).num_days();
     match days {
-        i64::MIN..=-1 => (-1, Cow::Borrowed("Future")),
-        0 => (0, Cow::Borrowed("Today")),
-        1 => (1, Cow::Borrowed("Yesterday")),
-        2..=7 => (2, Cow::Borrowed("Previous 7 Days")),
-        8..=30 => (3, Cow::Borrowed("Previous 30 Days")),
+        i64::MIN..=-1 => (-1, Cow::Borrowed(tr("view_options.future"))),
+        0 => (0, Cow::Borrowed(tr("view_options.today"))),
+        1 => (1, Cow::Borrowed(tr("view_options.yesterday"))),
+        2..=7 => (2, Cow::Borrowed(tr("view_options.previous_7"))),
+        8..=30 => (3, Cow::Borrowed(tr("view_options.previous_30"))),
         _ if d.year() == today.year() => (
             100 - i64::from(d.month()),
             Cow::Owned(d.format("%B").to_string()),
@@ -382,18 +389,18 @@ pub fn size_group(bytes: Option<u64>) -> (i64, Cow<'static, str>) {
     const MB: u64 = 1000 * KB;
     const GB: u64 = 1000 * MB;
     let Some(b) = bytes else {
-        return (10, Cow::Borrowed("Size unknown"));
+        return (10, Cow::Borrowed(tr("view_options.size_unknown")));
     };
     let (order, label) = match b {
-        _ if b >= GB => (0, "Larger than 1 GB"),
-        _ if b >= 100 * MB => (1, "100 MB to 1 GB"),
-        _ if b >= 10 * MB => (2, "10 MB to 100 MB"),
-        _ if b >= MB => (3, "1 MB to 10 MB"),
-        _ if b >= 100 * KB => (4, "100 KB to 1 MB"),
-        _ if b > 0 => (5, "Less than 100 KB"),
-        _ => (6, "Zero bytes"),
+        _ if b >= GB => (0, "view_options.size_gb"),
+        _ if b >= 100 * MB => (1, "view_options.size_100mb"),
+        _ if b >= 10 * MB => (2, "view_options.size_10mb"),
+        _ if b >= MB => (3, "view_options.size_1mb"),
+        _ if b >= 100 * KB => (4, "view_options.size_100kb"),
+        _ if b > 0 => (5, "view_options.size_small"),
+        _ => (6, "view_options.size_zero"),
     };
-    (order, Cow::Borrowed(label))
+    (order, Cow::Borrowed(tr(label)))
 }
 
 /// The group key of `e` for `by` (`by` is never `None` here).
@@ -406,7 +413,7 @@ pub fn group_key(by: GroupBy, e: &Entry, inp: &GroupInputs<'_>) -> (i64, Cow<'st
         GroupBy::Size => size_group((inp.bytes)(e)),
         GroupBy::Tags => match (inp.tags)(e) {
             Some(t) => (0, Cow::Owned(t)),
-            None => (1, Cow::Borrowed("No tags")),
+            None => (1, Cow::Borrowed(tr("view_options.no_tags"))),
         },
     }
 }
@@ -595,7 +602,8 @@ pub fn prepare(ctx: &egui::Context, tab: &mut Tab, view: ViewMode, search: bool,
     let today = Local::now().date_naive();
     let lib = cx.library;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (by, tab.generation(), today).hash(&mut h);
+    // The language too: group headings are translated.
+    (by, tab.generation(), today, tr("language.name")).hash(&mut h);
     match by {
         GroupBy::Created => tab.meta.created_gen.hash(&mut h),
         GroupBy::Size => (lib.sizes_gen, cx.sizes.gen).hash(&mut h),
@@ -663,9 +671,12 @@ pub fn options_open(ctx: &egui::Context) -> bool {
 /// The column checkboxes, Group by and relative dates: the header's right-click menu
 /// and the View Options panel share them.
 pub fn options_ui(ui: &mut egui::Ui, list: &mut ListOptions, tags: Option<&mut bool>, menu: bool) {
-    ui.label(egui::RichText::new("Show columns").strong());
+    ui.label(egui::RichText::new(tr("view_options.show_columns")).strong());
     let mut name = true;
-    ui.add_enabled(false, egui::Checkbox::new(&mut name, "Name"));
+    ui.add_enabled(
+        false,
+        egui::Checkbox::new(&mut name, tr("view_options.name")),
+    );
     for c in ListColumn::ALL {
         let mut on = list.shows(c);
         if ui.checkbox(&mut on, c.label()).changed() {
@@ -673,24 +684,27 @@ pub fn options_ui(ui: &mut egui::Ui, list: &mut ListOptions, tags: Option<&mut b
         }
     }
     if let Some(tags) = tags {
-        ui.checkbox(tags, "Tags");
+        ui.checkbox(tags, tr("view_options.tags"));
     }
     ui.separator();
-    ui.checkbox(&mut list.relative_dates, "Use relative dates");
+    ui.checkbox(&mut list.relative_dates, tr("view_options.relative_dates"));
     ui.separator();
     if menu {
         // A combo box inside a context menu closes the menu: a submenu instead.
-        ui.menu_button(format!("Group by: {}", list.group_by.label()), |ui| {
-            for g in GroupBy::ALL {
-                if ui.radio_value(&mut list.group_by, g, g.label()).clicked() {
-                    ui.close_menu();
+        ui.menu_button(
+            tr("view_options.group_by_value").replace("{group}", list.group_by.label()),
+            |ui| {
+                for g in GroupBy::ALL {
+                    if ui.radio_value(&mut list.group_by, g, g.label()).clicked() {
+                        ui.close_menu();
+                    }
                 }
-            }
-        });
+            },
+        );
         return;
     }
     ui.horizontal(|ui| {
-        ui.label("Group by");
+        ui.label(tr("view_options.group_by"));
         egui::ComboBox::from_id_salt("keel-group-by")
             .selected_text(list.group_by.label())
             .show_ui(ui, |ui| {
@@ -705,7 +719,7 @@ pub fn options_ui(ui: &mut egui::Ui, list: &mut ListOptions, tags: Option<&mut b
 pub fn header_menu(ui: &mut egui::Ui, list: &mut ListOptions, tags: Option<&mut bool>) {
     options_ui(ui, list, tags, true);
     ui.separator();
-    let text = format!("View Options… ({})", crate::keys::shortcut_label("Ctrl+J"));
+    let text = tr("view_options.open").replace("{key}", &crate::keys::shortcut_label("Ctrl+J"));
     if ui.button(text).clicked() {
         toggle_options(ui.ctx());
         ui.memory_mut(|m| m.close_popup());
@@ -718,14 +732,14 @@ pub fn options_window(ctx: &egui::Context, list: &mut ListOptions, tags: Option<
     if !open {
         return;
     }
-    egui::Window::new("View Options")
+    egui::Window::new(tr("view_options.title"))
         .open(&mut open)
         .resizable(false)
         .collapsible(false)
         .default_width(220.0)
         .show(ctx, |ui| {
             options_ui(ui, list, tags, false);
-            ui.weak("Columns apply to the Details view, Group by to Details and Grid.");
+            ui.weak(tr("view_options.applies"));
         });
     if !open {
         ctx.data_mut(|d| d.insert_temp(options_id(), false));
@@ -794,6 +808,28 @@ mod tests {
         let mut e = entry("movie.mkv", Kind::File);
         e.ext.clear();
         assert_eq!(kind_text(&e), "Matroska video", "falls back to the name");
+    }
+
+    /// The View options panel's words, the group headings and the library's messages
+    /// follow the language (every key's presence in each file: `every_language_has_every_key`).
+    #[test]
+    fn es_view_options_and_library_messages() {
+        crate::i18n::set("es");
+        let now = Local::now();
+        let today = date_label(Some(SystemTime::from(now)), true, now);
+        assert!(today.starts_with("Hoy a las "), "{today}");
+        assert_eq!(GroupBy::Size.label(), "Tamaño");
+        assert_eq!(ListColumn::Opened.label(), "Fecha de última apertura");
+        assert_eq!(date_group(None, now.date_naive()).1, "Fecha desconocida");
+        assert_eq!(size_group(Some(0)).1, "Cero bytes");
+        let (_, hint) = crate::library::assign_labels(&[], false);
+        assert!(hint.starts_with("Todavía no hay etiquetas"), "{hint}");
+        assert_eq!(
+            crate::i18n::tr("library_msg.off"),
+            "La biblioteca está desactivada (Ajustes → Biblioteca)"
+        );
+        crate::i18n::set("en");
+        assert_eq!(size_group(Some(0)).1, "Zero bytes");
     }
 
     #[test]

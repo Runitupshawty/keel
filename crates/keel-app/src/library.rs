@@ -10,6 +10,7 @@
 use crate::backend::{
     Attach, CollectionEdit, Event, Executed, LibraryBackend, Planned, Remote, VolumeChange,
 };
+use crate::i18n::tr;
 use crate::keys::Action;
 use crate::state::{AppState, Msg};
 use crate::tab::TabKind;
@@ -907,7 +908,7 @@ pub fn assign_labels(tags: &[(&str, usize)], shift: bool) -> (Vec<String>, Strin
         let picker = crate::keys::shortcut_label("Ctrl+Shift+T");
         return (
             Vec::new(),
-            format!("No tags yet: create one with Tag… ({picker})"),
+            tr("library_msg.no_tags").replace("{picker}", &picker),
         );
     }
     let second = shift && tags.len() > ASSIGN_PAGE;
@@ -1816,8 +1817,8 @@ impl AppState {
                         self.library.start_media(); // Task 32
                         if first_run {
                             self.toasts.offer(
-                                "Keel can index your files into a library, even offline",
-                                "Add your Documents folder as a source",
+                                tr("library_msg.first_run"),
+                                tr("library_msg.add_documents"),
                                 Action::Library(LibCmd::AddDocuments),
                             );
                         }
@@ -1916,9 +1917,9 @@ impl AppState {
                             ended: None,
                         });
                     }
-                    None if kind != "hash" && kind != "sidecar" => {
-                        self.toasts.error(format!("Could not start {kind}"))
-                    }
+                    None if kind != "hash" && kind != "sidecar" => self
+                        .toasts
+                        .error(tr("library_msg.could_not_start").replace("{kind}", kind)),
                     None => {}
                 }
             }
@@ -2255,7 +2256,7 @@ impl AppState {
         {
             Some(real) => Some(real),
             None => {
-                self.toasts.error("That source is no longer in the library");
+                self.toasts.error(tr("library_msg.source_gone"));
                 None
             }
         }
@@ -2263,7 +2264,7 @@ impl AppState {
 
     fn plan(&mut self, op: Op) {
         if self.library.plan.is_some() {
-            return self.toasts.error("Another preview is open");
+            return self.toasts.error(tr("library_msg.preview_open"));
         }
         self.library.undo_op = Some(op.clone());
         self.library
@@ -2352,8 +2353,7 @@ impl AppState {
                 None
             }
             Action::Paste | Action::NewFolder | Action::NewFile if in_library => {
-                self.toasts
-                    .error("Library views are read-only: open the real folder to add files");
+                self.toasts.error(tr("library_msg.read_only"));
                 None
             }
             Action::Paste
@@ -2384,7 +2384,7 @@ impl AppState {
             }
             Action::Drop { paths, from, dst } => {
                 if dst.scheme == vlib::SCHEME {
-                    self.toasts.error("Drop onto a real folder");
+                    self.toasts.error(tr("library_msg.drop_real"));
                     return None;
                 }
                 let from_library = paths.iter().any(|x| x.scheme == vlib::SCHEME);
@@ -2463,9 +2463,9 @@ impl AppState {
         );
         if !self.library.is_open() && !always {
             return self.toasts.error(if self.library.opening {
-                "The library is still opening"
+                tr("library_msg.opening")
             } else {
-                "The library is off (Settings → Library)"
+                tr("library_msg.off")
             });
         }
         if self.library.lost
@@ -2539,11 +2539,10 @@ impl AppState {
                     .map(|f| when(Some(f.at)))
                     .unwrap_or_default();
                 self.dialog = Some(crate::dialogs::Dialog::Confirm {
-                    text: format!(
-                        "Delete the freeze of {label} made {at}? The files and the current \
-                         index are not touched."
-                    ),
-                    yes: "Delete",
+                    text: tr("library_msg.delete_freeze")
+                        .replace("{label}", &label)
+                        .replace("{at}", &at),
+                    yes: tr("menu.delete"),
                     on_yes: Action::Library(LibCmd::DeleteFreezeConfirmed(id, freeze)),
                 });
             }
@@ -2637,7 +2636,7 @@ impl AppState {
                             new_color: NEW_TAG_COLOR,
                         })
                     }
-                    None => self.toasts.error("That source is no longer in the library"),
+                    None => self.toasts.error(tr("library_msg.source_gone")),
                 }
             }
             LibCmd::SetComment { path, text } => {
@@ -2700,11 +2699,8 @@ impl AppState {
                     return;
                 };
                 self.dialog = Some(crate::dialogs::Dialog::Confirm {
-                    text: format!(
-                        "Delete the collection {}? Its files and folders are not touched.",
-                        c.name
-                    ),
-                    yes: "Delete",
+                    text: tr("library_msg.delete_collection").replace("{name}", &c.name),
+                    yes: tr("menu.delete"),
                     on_yes: Action::Library(LibCmd::DeleteCollectionConfirmed(id)),
                 });
             }
@@ -2842,7 +2838,7 @@ impl AppState {
                     .map(|(x, _)| real_of(sources, x))
                     .collect::<Option<Vec<_>>>()
                 else {
-                    return self.toasts.error("That source is no longer in the library");
+                    return self.toasts.error(tr("library_msg.source_gone"));
                 };
                 let dirs: Vec<bool> = picked.iter().map(|(_, d)| *d).collect();
                 match crate::folder_ops::FolderDialog::new(kind, paths, &dirs) {
@@ -3019,12 +3015,17 @@ impl AppState {
             LibCmd::Backup => {
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
                 let name = keel_core::backup::file_name(&self.settings.library.name, now());
+                // tr() reads the UI thread's language: look the text up before the worker.
+                let (title, filter) = (
+                    tr("library_msg.backup_title"),
+                    tr("library_msg.backup_filter"),
+                );
                 self.library
                     .spawn_try("keel-library-backup", "Back up library", move |b| {
                         // The OS dialog blocks: on this worker, never the UI thread.
-                        let Some(file) = crate::platform::file_dialog("Back up library", |d| {
+                        let Some(file) = crate::platform::file_dialog(title, |d| {
                             d.set_file_name(name)
-                                .add_filter("Keel backup", &[keel_core::backup::EXTENSION])
+                                .add_filter(filter, &[keel_core::backup::EXTENSION])
                                 .save_file()
                         }) else {
                             return Ok(None);
@@ -3039,9 +3040,13 @@ impl AppState {
             }
             LibCmd::Restore => {
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                let (title, filter) = (
+                    tr("library_msg.restore_title"),
+                    tr("library_msg.backup_filter"),
+                );
                 worker::spawn("keel-library-restore-pick", move || {
-                    let Some(file) = crate::platform::file_dialog("Restore library", |d| {
-                        d.add_filter("Keel backup", &[keel_core::backup::EXTENSION])
+                    let Some(file) = crate::platform::file_dialog(title, |d| {
+                        d.add_filter(filter, &[keel_core::backup::EXTENSION])
                             .pick_file()
                     }) else {
                         return;
@@ -3196,7 +3201,7 @@ impl AppState {
         let native = cfg!(target_os = "macos") && paths.iter().all(|x| x.to_local_path().is_some());
         let Some(real) = real else {
             if !native {
-                return self.toasts.error(TAG_OUTSIDE);
+                return self.toasts.error(tag_outside());
             }
             // Native tags only: the item is in no library source.
             let carries = |x: &VPath| {
@@ -3239,11 +3244,13 @@ impl AppState {
 const NEW_TAG_COLOR: keel_core::FinderColor = keel_core::FinderColor::Blue;
 
 /// Why a color dot cannot tag an item.
-pub const TAG_OUTSIDE: &str = if cfg!(target_os = "macos") {
-    "Add the folder's drive to the library to tag items that are not on this Mac"
-} else {
-    "Add the folder's drive to the library to tag it"
-};
+fn tag_outside() -> &'static str {
+    tr(if cfg!(target_os = "macos") {
+        "library_msg.tag_outside_mac"
+    } else {
+        "library_msg.tag_outside"
+    })
+}
 
 const DIGITS: [egui::Key; 10] = [
     egui::Key::Num0,
