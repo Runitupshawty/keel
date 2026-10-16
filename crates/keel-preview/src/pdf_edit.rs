@@ -431,6 +431,43 @@ pub fn pdf_to_images_cancellable(
     }
 }
 
+/// `pdf_to_text` in the `isolate_pdf_text` child when there is one, so `cancel` kills it and
+/// pdfium's lock stays free for previews; in this process otherwise (the CLI, tests). A
+/// cancelled or crashed child's `.keel-partial-` file is removed.
+pub fn pdf_to_text_cancellable(
+    input: &Path,
+    pages: Option<&str>,
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let child = crate::pdf::CHILD
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match child {
+        Some(program) => text_file_in_child(&program, input, pages, out, cancel),
+        None if cancel.load(Ordering::Relaxed) => Err("operation cancelled".into()),
+        None => pdf_to_text(input, pages, out),
+    }
+}
+
+/// Runs `program --pdf-text-file-child input out [pages]` until it exits or `cancel` is set.
+fn text_file_in_child(
+    program: &Path,
+    input: &Path,
+    pages: Option<&str>,
+    out: &Path,
+    cancel: &AtomicBool,
+) -> Result<u32, String> {
+    let mut args = vec![
+        crate::pdf::TEXT_FILE_ARG.as_ref(),
+        input.as_os_str(),
+        out.as_os_str(),
+    ];
+    args.extend(pages.map(std::ffi::OsStr::new));
+    count_in_child(program, &args, None, out, "the PDF text reader", cancel)
+}
+
 /// `images_to_pdf` in the `isolate_pdf_text` child when there is one, so `cancel` kills it
 /// and pdfium's lock stays free for previews; in this process otherwise (the CLI, tests).
 pub fn images_to_pdf_cancellable(
@@ -1127,6 +1164,41 @@ mod tests {
         assert_eq!(lines, expect);
         let lines = super::images_in_child(&child, &input, None, &out, 72, &cancel).unwrap();
         assert_eq!(lines.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn text_child_args_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = dir.path().join("args");
+        let body = format!(r#"printf '%s\n' "$@" > '{}'; echo 3"#, args.display());
+        let child = fake_child(dir.path(), &body);
+        let (input, out) = (dir.path().join("in.pdf"), dir.path().join("in.txt"));
+        let cancel = Default::default();
+        let pages = super::text_file_in_child(&child, &input, Some("1-3"), &out, &cancel);
+        assert_eq!(pages, Ok(3));
+        let expect = format!(
+            "{}\n{}\n{}\n1-3\n",
+            crate::pdf::TEXT_FILE_ARG,
+            input.display(),
+            out.display()
+        );
+        assert_eq!(std::fs::read_to_string(&args).unwrap(), expect);
+        super::text_file_in_child(&child, &input, None, &out, &cancel).unwrap();
+        assert_eq!(std::fs::read_to_string(&args).unwrap().lines().count(), 3);
+        let fails = fake_child(dir.path(), "echo 'in.pdf: bad page range'; exit 2");
+        let result = super::text_file_in_child(&fails, &input, None, &out, &cancel);
+        assert_eq!(result, Err("in.pdf: bad page range".into()));
+    }
+
+    #[test]
+    fn text_cancelled_before_it_starts_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let result = super::pdf_to_text_cancellable(&sample(), None, &out, &cancel);
+        assert_eq!(result, Err("operation cancelled".into()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]

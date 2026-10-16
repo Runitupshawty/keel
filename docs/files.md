@@ -228,7 +228,9 @@ To keep only part of each file, fill in **Start** and **End** (seconds such as `
 
 **Make PDF from images…** (right-click one or more pictures in a local folder, every selected file an image Keel can read) makes a new PDF beside the first image with one page per image, sized as `keel pdf from-images` sizes them. The dialog lists the images in selection order; **Up** and **Down** change the order, and the name defaults to `Images.pdf` (`.pdf` is added when missing). A taken name becomes `Images 2.pdf` and so on, so no existing file is replaced. It runs as a job in a separate process and a note names the new file when it is done; **Cancel** or a failure (a file that is not a readable image, say) leaves nothing behind.
 
-Quitting Keel while a merge, split, rotate, remove-pages, extract-pages, images or PDF-from-images job runs cancels it (Keel waits up to 3 seconds for it to stop), so it leaves no half-written or empty output behind; a PDF process that loses Keel unexpectedly stops by itself.
+**Save text as .txt…** (right-click one PDF in a local folder) writes the text of its pages to a new UTF-8 file beside it, as `keel pdf text` does: line ends as `\n` and a form feed after each page. The file is `report.txt`, or `report 2.txt`, `report 3.txt` and so on when that name is taken, so nothing existing is touched. **Pages** takes the same ranges as split; left empty, it saves every page. It runs as a job in a separate process and a note says how many pages were saved; **Cancel**, a bad page range or any other failure leaves nothing behind.
+
+Quitting Keel while a merge, split, rotate, remove-pages, extract-pages, images, text or PDF-from-images job runs cancels it (Keel waits up to 3 seconds for it to stop), so it leaves no half-written or empty output behind; a PDF process that loses Keel unexpectedly stops by itself.
 
 Merge and split also work from the command line, with the pdfium that PDF previews use:
 

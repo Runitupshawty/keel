@@ -789,6 +789,7 @@ pub fn context_menu(
             item(ui, tr("menu.remove_pages"), "", Action::RemovePdfPages);
             item(ui, tr("menu.extract_pages"), "", Action::ExtractPdfPages);
             item(ui, tr("menu.pdf_to_images"), "", Action::PdfToImages);
+            item(ui, tr("menu.pdf_to_text"), "", Action::PdfToText);
         }
         ui.separator();
         item(ui, tr("menu.copy"), "Ctrl+C", Action::Copy);

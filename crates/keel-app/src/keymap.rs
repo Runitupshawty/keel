@@ -442,6 +442,7 @@ pub fn commands() -> Vec<Command> {
             &[],
         )
         .ctx(),
+        cmd("file.pdf_to_text", "Save PDF text as .txt…", PdfToText, &[]).ctx(),
         cmd(
             "library.tag",
             "Tag…",

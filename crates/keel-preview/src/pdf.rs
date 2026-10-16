@@ -29,6 +29,8 @@ pub(crate) const ROTATE_ARG: &str = "--pdf-rotate-child";
 pub(crate) const REMOVE_ARG: &str = "--pdf-remove-pages-child";
 /// The extract-pages child's argument: `--pdf-extract-child <input> <out> <pages>`.
 pub(crate) const EXTRACT_ARG: &str = "--pdf-extract-child";
+/// The PDF-to-text-file child's argument: `--pdf-text-file-child <input> <out> [pages]`.
+pub(crate) const TEXT_FILE_ARG: &str = "--pdf-text-file-child";
 /// How long past the text cap a child may run before it is killed. Must stay below keel_core's
 /// `ABANDON_AFTER` (5 s), so the child is killed and the reader returns before the job gives up.
 const CHILD_GRACE: Duration = Duration::from_secs(3);
@@ -166,7 +168,8 @@ pub fn isolate_pdf_text(program: PathBuf) {
 /// <degrees> [pages]` it rotates for `rotate_pdf_cancellable`, as `--pdf-remove-pages-child
 /// <input> <out> <pages>` it removes pages for `remove_pages_cancellable`, as
 /// `--pdf-extract-child <input> <out> <pages>` it extracts pages for
-/// `extract_pages_cancellable`; otherwise returns at once.
+/// `extract_pages_cancellable`, as `--pdf-text-file-child <input> <out> [pages]` it writes
+/// the text to a file for `pdf_to_text_cancellable`; otherwise returns at once.
 pub fn pdf_text_child() {
     use std::io::Write;
     let mut args = std::env::args_os().skip(1);
@@ -197,6 +200,9 @@ pub fn pdf_text_child() {
     }
     if first.as_deref() == Some(EXTRACT_ARG.as_ref()) {
         pages_child(PagesOp::Extract, args.collect());
+    }
+    if first.as_deref() == Some(TEXT_FILE_ARG.as_ref()) {
+        pages_child(PagesOp::Text, args.collect());
     }
     if first.as_deref() != Some(CHILD_ARG.as_ref()) {
         return;
@@ -357,11 +363,13 @@ enum PagesOp {
     Rotate,
     Remove,
     Extract,
+    Text,
 }
 
 /// The rotate child (`Rotate`: `<input> <out> <degrees> [pages]`) or the remove- or
-/// extract-pages child (`<input> <out> <pages>`). Exit codes: 0 done (the count `rotate_pdf`,
-/// `remove_pages` or `extract_pages` returns, on stdout), 2 failed (the reason), 6 the parent
+/// extract-pages child (`<input> <out> <pages>`), or the text-file child (`Text`: `<input>
+/// <out> [pages]`). Exit codes: 0 done (the count `rotate_pdf`, `remove_pages`,
+/// `extract_pages` or `pdf_to_text` returns, on stdout), 2 failed (the reason), 6 the parent
 /// is gone, 64 bad arguments.
 fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
     use std::io::Write;
@@ -369,11 +377,15 @@ fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
         std::process::exit(64);
     };
     let rest: Vec<Option<&str>> = rest.iter().map(|a| a.to_str()).collect();
-    let rotate = op == PagesOp::Rotate;
-    let job = match (rotate, &rest[..]) {
-        (true, [Some(degrees)]) => degrees.parse().ok().map(|d| (d, None)),
-        (true, [Some(degrees), Some(pages)]) => degrees.parse().ok().map(|d| (d, Some(*pages))),
-        (false, [Some(pages)]) => Some((0, Some(*pages))),
+    let job = match (op, &rest[..]) {
+        (PagesOp::Rotate, [Some(degrees)]) => degrees.parse().ok().map(|d| (d, None)),
+        (PagesOp::Rotate, [Some(degrees), Some(pages)]) => {
+            degrees.parse().ok().map(|d| (d, Some(*pages)))
+        }
+        (PagesOp::Text, []) => Some((0, None)),
+        (PagesOp::Remove | PagesOp::Extract | PagesOp::Text, [Some(pages)]) => {
+            Some((0, Some(*pages)))
+        }
         _ => None,
     };
     let Some((degrees, pages)) = job else {
@@ -392,6 +404,7 @@ fn pages_child(op: PagesOp, args: Vec<std::ffi::OsString>) -> ! {
         PagesOp::Rotate => crate::pdf_edit::rotate_pdf(input, pages, degrees, out),
         PagesOp::Remove => crate::pdf_edit::remove_pages(input, pages.unwrap_or_default(), out),
         PagesOp::Extract => crate::pdf_edit::extract_pages(input, pages.unwrap_or_default(), out),
+        PagesOp::Text => crate::pdf_edit::pdf_to_text(input, pages, out),
     };
     let (code, text) = match done {
         Ok(count) => (0, count.to_string()),
