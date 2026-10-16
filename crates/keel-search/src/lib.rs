@@ -40,6 +40,7 @@ mod schedule;
 mod spotlight;
 mod terms;
 mod volumes;
+mod walk_query;
 mod walkindex;
 /// What the elevated index helper hands the unelevated Keel: raw MFT records.
 #[cfg(any(windows, test, feature = "fuzzing"))]
@@ -406,7 +407,7 @@ impl Searcher for HomeWalk {
             text,
             ..query.clone()
         };
-        Ok(walk(dir.as_deref().unwrap_or(&self.0), &query))
+        try_walk(dir.as_deref().unwrap_or(&self.0), &query)
     }
 
     fn available(&self) -> bool {
@@ -431,12 +432,23 @@ pub fn folder_index(searcher: &dyn Searcher) -> anyhow::Result<Vec<String>> {
 /// path with `match_path`), or the `regex` pattern when `query.regex` (an invalid pattern
 /// finds nothing), case-insensitive unless `match_case`, accents folded unless
 /// `match_diacritics`, whole words with `whole_word`; stops after `query.max` hits.
-/// Blocks on disk IO: worker threads only.
+/// A query in Everything's language (functions, `|`, `!`, `< >`) is evaluated by keel-query
+/// instead. A bad query finds nothing; [`try_walk`] reports it. Blocks on disk IO: worker
+/// threads only.
 pub fn walk(root: &Path, query: &Query) -> Vec<Hit> {
+    try_walk(root, query).unwrap_or_default()
+}
+
+/// [`walk`], with a query keel-query cannot read (or a set function over too many entries)
+/// returned as the error.
+pub fn try_walk(root: &Path, query: &Query) -> anyhow::Result<Vec<Hit>> {
+    if walkindex::needs_query(query) {
+        return walk_query::walk_query(root, query);
+    }
     let max = query.max as usize;
     let mut hits = Vec::new();
     if max == 0 {
-        return hits;
+        return Ok(hits);
     }
     let pattern = if query.regex {
         query.text.clone()
@@ -451,7 +463,7 @@ pub fn walk(root: &Path, query: &Query) -> Vec<Hit> {
         .case_insensitive(!query.match_case)
         .build()
     else {
-        return hits;
+        return Ok(hits);
     };
     for entry in ignore::WalkBuilder::new(root).build().flatten() {
         if entry.depth() == 0 {
@@ -472,7 +484,7 @@ pub fn walk(root: &Path, query: &Query) -> Vec<Hit> {
             break;
         }
     }
-    hits
+    Ok(hits)
 }
 
 /// Fills in the size and date of `hits` (from a query run with `meta: false`) from
