@@ -442,6 +442,7 @@ pub fn commands() -> Vec<Command> {
             &[],
         )
         .ctx(),
+        cmd("file.stamp_pdf_pages", "Stamp text…", StampPdfPages, &[]).ctx(),
         cmd(
             "file.insert_pdf_pages",
             "Insert pages into PDF…",

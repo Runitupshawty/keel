@@ -812,7 +812,7 @@ impl Jobs {
     ) -> u64 {
         let (ntx, ctx) = (tx.clone(), self.ctx.clone());
         let name = src.file_name().unwrap_or_default().to_string_lossy();
-        let (title, note) = page_op_text(op, &name);
+        let (title, note) = page_op_text(&op, &name);
         let id = self.spawn(title, tx, move |report, cancel| {
             let (out, count) = crate::pdf_pages::run(&src, op, pages.as_deref(), report, cancel)?;
             let name = out.file_name().unwrap_or_default().to_string_lossy();
@@ -1114,15 +1114,16 @@ fn fill(template: &str, args: &[(&str, &str)]) -> String {
     text
 }
 
-/// A Rotate / Remove / Extract / Number pages job's title, and its result note's template (`{count}`
-/// and `{name}`, the new file, are filled when it is done).
-fn page_op_text(op: crate::pdf_pages::PageOp, name: &str) -> (String, String) {
+/// A Rotate / Remove / Extract / Number / Stamp pages job's title, and its result note's template
+/// (`{count}` and `{name}`, the new file, are filled when it is done).
+fn page_op_text(op: &crate::pdf_pages::PageOp, name: &str) -> (String, String) {
     use crate::pdf_pages::PageOp;
     let (title, note) = match op {
         PageOp::Rotate(_) => ("jobs.title.rotate_pages", "jobs.note.rotated_pages"),
         PageOp::Remove => ("jobs.title.remove_pages", "jobs.note.removed_pages"),
         PageOp::Extract => ("jobs.title.extract_pages", "jobs.note.extracted_pages"),
         PageOp::Number(_) => ("jobs.title.number_pages", "jobs.note.numbered_pages"),
+        PageOp::Stamp { .. } => ("jobs.title.stamp_pages", "jobs.note.stamped_pages"),
     };
     (fill(tr(title), &[("{name}", name)]), tr(note).to_owned())
 }
@@ -1830,20 +1831,28 @@ mod tests {
         let missing = PathBuf::from("/no/such/dir/Informe.pdf");
         crate::i18n::set("es");
         jobs.split_pdf(missing.clone(), None, tx.clone());
-        let (rotate, _) = page_op_text(PageOp::Remove, "Informe.pdf");
+        let (rotate, _) = page_op_text(&PageOp::Remove, "Informe.pdf");
+        let stamp = PageOp::Stamp {
+            text: "BORRADOR".into(),
+            at: "top",
+            size: 12,
+        };
+        let (stamp_title, stamp_note) = page_op_text(&stamp, "Informe.pdf");
         let copy = fill(
             tr("jobs.title.copy"),
             &[("{items}", &n_items(3)), ("{dst}", "/x")],
         );
         crate::i18n::set("en");
         jobs.split_pdf(missing, None, tx);
-        let (rotate_en, _) = page_op_text(PageOp::Remove, "Informe.pdf");
+        let (rotate_en, _) = page_op_text(&PageOp::Remove, "Informe.pdf");
         assert_eq!(jobs.list[0].title, "Dividiendo Informe.pdf");
         assert_eq!(rotate, "Quitando páginas de Informe.pdf");
+        assert_eq!(stamp_title, "Estampando texto en Informe.pdf");
+        assert_eq!(stamp_note, "Se estampó texto en {count} páginas de {name}");
         assert_eq!(copy, "Copiando 3 elementos a /x");
         assert_eq!(jobs.list[1].title, "Splitting Informe.pdf");
         assert_eq!(rotate_en, "Removing pages from Informe.pdf");
-        let (number, note) = page_op_text(PageOp::Number(1), "a.pdf");
+        let (number, note) = page_op_text(&PageOp::Number(1), "a.pdf");
         assert_eq!(number, "Numbering pages of a.pdf");
         assert_eq!(note, "Numbered {count} pages into {name}");
     }
@@ -1852,7 +1861,7 @@ mod tests {
     fn job_notes_are_resolved_before_the_worker_runs() {
         use crate::pdf_pages::PageOp;
         crate::i18n::set("es");
-        let (_, note) = page_op_text(PageOp::Extract, "a.pdf");
+        let (_, note) = page_op_text(&PageOp::Extract, "a.pdf");
         crate::i18n::set("en");
         let filled = std::thread::spawn(move || {
             // Worker threads are English; the template was looked up on this one.

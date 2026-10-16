@@ -286,6 +286,7 @@ pub enum Action {
     RemovePdfPages,
     ExtractPdfPages,
     NumberPdfPages,
+    StampPdfPages,
     InsertPdfPages,
     PdfToImages,
     PdfToText,

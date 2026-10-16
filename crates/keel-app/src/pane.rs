@@ -798,6 +798,7 @@ pub fn context_menu(
             item(ui, tr("menu.remove_pages"), "", Action::RemovePdfPages);
             item(ui, tr("menu.extract_pages"), "", Action::ExtractPdfPages);
             item(ui, tr("menu.number_pages"), "", Action::NumberPdfPages);
+            item(ui, tr("menu.stamp_pages"), "", Action::StampPdfPages);
             item(ui, tr("menu.insert_pages"), "", Action::InsertPdfPages);
             item(ui, tr("menu.pdf_to_images"), "", Action::PdfToImages);
             item(ui, tr("menu.pdf_to_text"), "", Action::PdfToText);

@@ -2953,6 +2953,7 @@ impl AppState {
             | Action::RemovePdfPages
             | Action::ExtractPdfPages
             | Action::NumberPdfPages
+            | Action::StampPdfPages
             | Action::InsertPdfPages) => {
                 let paths = self.target_paths(p);
                 let [path] = &paths[..] else {
@@ -2980,6 +2981,14 @@ impl AppState {
                     Action::NumberPdfPages => {
                         Dialog::PdfPages(PagesDialog::new(src, PageOp::Number(1)))
                     }
+                    Action::StampPdfPages => Dialog::PdfPages(PagesDialog::new(
+                        src,
+                        PageOp::Stamp {
+                            text: String::new(),
+                            at: "bottom",
+                            size: 12,
+                        },
+                    )),
                     Action::InsertPdfPages => {
                         Dialog::PdfInsert(crate::pdf_insert::InsertDialog::new(src))
                     }

@@ -32,6 +32,7 @@ pub use pdf_edit::{
     number_pages_cancellable, parse_ranges, part_stem, pdf_to_images, pdf_to_images_cancellable,
     pdf_to_text, pdf_to_text_cancellable, remove_pages, remove_pages_cancellable, rotate_pdf,
     rotate_pdf_cancellable, split_pdf, split_pdf_cancellable, stamp_pages, stamp_pages_cancellable,
+    stamp_text_problem, StampTextProblem,
 };
 use std::path::{Path, PathBuf};
 
