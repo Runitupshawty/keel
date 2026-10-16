@@ -404,8 +404,8 @@ pub fn commands() -> Vec<Command> {
             &[],
         )
         .ctx(),
-        // shortcut: keys only, not in the palette, until es.toml translates it.
-        cmd("file.merge_pdfs", "Merge PDFs…", MergePdfs, &[]),
+        cmd("file.merge_pdfs", "Merge PDFs…", MergePdfs, &[]).ctx(),
+        cmd("file.split_pdf", "Split PDF…", SplitPdf, &[]).ctx(),
         cmd(
             "library.tag",
             "Tag…",

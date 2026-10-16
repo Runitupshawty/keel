@@ -17,6 +17,8 @@ pub(crate) static CHILD: RwLock<Option<PathBuf>> = RwLock::new(None);
 const CHILD_ARG: &str = "--pdf-text-child";
 /// The merge child's argument: `--pdf-merge-child <out> <in1> <in2>...`.
 pub(crate) const MERGE_ARG: &str = "--pdf-merge-child";
+/// The split child's argument: `--pdf-split-child <input> <out_dir> [ranges]`.
+pub(crate) const SPLIT_ARG: &str = "--pdf-split-child";
 /// How long past the text cap a child may run before it is killed. Must stay below keel_core's
 /// `ABANDON_AFTER` (5 s), so the child is killed and the reader returns before the job gives up.
 const CHILD_GRACE: Duration = Duration::from_secs(3);
@@ -147,13 +149,17 @@ pub fn isolate_pdf_text(program: PathBuf) {
 /// The child's side of `isolate_pdf_text`: when this process was started as
 /// `--pdf-text-child ...`, binds pdfium beside the executable, reads the PDF, writes the
 /// result to stdout and exits; as `--pdf-merge-child <out> <inputs>...` it merges the inputs
-/// into `out` for `merge_pdfs_cancellable` instead; otherwise returns at once.
+/// into `out` for `merge_pdfs_cancellable` instead, as `--pdf-split-child <input> <out_dir>
+/// [ranges]` it splits for `split_pdf_cancellable`; otherwise returns at once.
 pub fn pdf_text_child() {
     use std::io::Write;
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref() == Some(MERGE_ARG.as_ref()) {
         merge_child(args.map(PathBuf::from).collect());
+    }
+    if first.as_deref() == Some(SPLIT_ARG.as_ref()) {
+        split_child(args.collect());
     }
     if first.as_deref() != Some(CHILD_ARG.as_ref()) {
         return;
@@ -219,6 +225,42 @@ fn merge_child(args: Vec<PathBuf>) -> ! {
         Ok(pages) => (0, pages.to_string()),
         Err(why) => (2, why),
     };
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush());
+    std::process::exit(if written.is_ok() { code } else { 1 });
+}
+
+/// The split child: `args` is `<input> <out_dir> [ranges]`. Exit codes: 0 split (each
+/// written path on its own line), 2 failed (the reason), 64 bad arguments.
+fn split_child(args: Vec<std::ffi::OsString>) -> ! {
+    use std::io::Write;
+    let (input, out_dir, ranges) = match &args[..] {
+        [input, out_dir] => (input, out_dir, None),
+        [input, out_dir, ranges] => match ranges.to_str() {
+            Some(ranges) => (input, out_dir, Some(ranges)),
+            None => std::process::exit(64),
+        },
+        _ => std::process::exit(64),
+    };
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        init(dir);
+    }
+    // shortcut: paths go back as lossy UTF-8 lines, so a name with a newline or invalid
+    // UTF-8 comes back wrong; the files are still written. Upgrade to NUL-separated bytes then.
+    let (code, text) =
+        match crate::pdf_edit::split_pdf(Path::new(input), ranges, Path::new(out_dir)) {
+            Ok(paths) => (
+                0,
+                paths.iter().map(|p| format!("{}\n", p.display())).collect(),
+            ),
+            Err(why) => (2, why),
+        };
     let mut stdout = std::io::stdout().lock();
     let written = stdout
         .write_all(text.as_bytes())

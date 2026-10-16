@@ -257,6 +257,12 @@ pub enum Action {
         src: Vec<PathBuf>,
         name: String,
     },
+    SplitPdf,
+    /// The Split PDF dialog's answer: `ranges` like `1-3,5,7-`, `None` for one file per page.
+    SplitPdfInto {
+        src: PathBuf,
+        ranges: Option<String>,
+    },
     ZipTo {
         zip: PathBuf,
         src: Vec<PathBuf>,

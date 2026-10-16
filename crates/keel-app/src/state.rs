@@ -2867,6 +2867,23 @@ impl AppState {
                 self.undo.refuse("PDF merge");
                 self.jobs.merge_pdfs(src, name, self.tx.clone());
             }
+            Action::SplitPdf => {
+                let paths = self.target_paths(p);
+                let [path] = &paths[..] else {
+                    return self.toasts.error("Select one local PDF");
+                };
+                let Some(src) = path
+                    .to_local_path()
+                    .filter(|_| crate::pdf_merge::is_pdf(path))
+                else {
+                    return self.toasts.error("Select one local PDF");
+                };
+                self.dialog = Some(Dialog::SplitPdf(crate::pdf_split::SplitDialog::new(src)));
+            }
+            Action::SplitPdfInto { src, ranges } => {
+                self.undo.refuse("PDF split");
+                self.jobs.split_pdf(src, ranges, self.tx.clone());
+            }
             Action::AddToZip | Action::CompressToZip => {
                 let Some(dir) = self.tab(p).dir.to_local_path() else {
                     return self.toasts.error("Zips can only be made in local folders");

@@ -86,6 +86,7 @@ pub enum Dialog {
     ConvertImage(crate::image_convert::ConvertDialog),
     ConvertVideo(crate::video_convert::ConvertDialog),
     MergePdfs(crate::pdf_merge::MergeDialog),
+    SplitPdf(crate::pdf_split::SplitDialog),
     /// Task 53: Restore library…: what the backup holds and the new library's name.
     RestoreLibrary {
         file: PathBuf,
@@ -378,6 +379,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Option<Dialog>) -> Option<Action> 
             Dialog::ConvertImage(d) => out = crate::image_convert::ui(ui, d, &mut cancel),
             Dialog::ConvertVideo(d) => out = crate::video_convert::ui(ui, d, &mut cancel),
             Dialog::MergePdfs(d) => out = crate::pdf_merge::ui(ui, d, &mut cancel),
+            Dialog::SplitPdf(d) => out = crate::pdf_split::ui(ui, d, &mut cancel),
             Dialog::FolderOp(d) => out = crate::folder_ops::ui(ui, d, &mut cancel),
             Dialog::System(d) => out = crate::system_cleanup::dialog_ui(ui, d, &mut cancel),
             Dialog::Compress(d) => out = crate::compress_ui::ui(ui, d, &mut cancel),
