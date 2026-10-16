@@ -1,6 +1,7 @@
 //! Local image conversion: new sibling files, never replacing an existing path.
 
 use crate::a11y::Named as _;
+use crate::i18n::tr;
 use crate::keys::Action;
 use anyhow::{Context, Result};
 use keel_vfs::{Progress, VPath};
@@ -61,9 +62,12 @@ impl ConvertDialog {
     fn action(&self) -> Result<Action> {
         let max = match self.max.trim() {
             "" => None,
-            s => Some(s.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
-                anyhow::anyhow!("Enter a positive maximum dimension, or leave it blank")
-            })?),
+            s => Some(
+                s.parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| anyhow::anyhow!("{}", tr("image_convert.bad_max")))?,
+            ),
         };
         Ok(Action::ConvertImages {
             src: self.src.clone(),
@@ -74,11 +78,10 @@ impl ConvertDialog {
 }
 
 pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option<Action> {
-    ui.strong("Convert image");
-    ui.label(format!(
-        "Convert {} beside the originals",
-        crate::jobs::items(d.src.len())
-    ));
+    ui.strong(tr("image_convert.title"));
+    ui.label(
+        tr("image_convert.convert_items").replace("{items}", &crate::i18n::items(d.src.len())),
+    );
     ui.horizontal(|ui| {
         for (label, f) in [
             ("PNG", Format::Png),
@@ -88,16 +91,16 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
             ui.radio_value(&mut d.format, f, label);
         }
     });
-    ui.label("Maximum dimension (pixels, blank keeps size)");
+    ui.label(tr("image_convert.max"));
     ui.text_edit_singleline(&mut d.max)
-        .named("Maximum dimension");
-    ui.weak("Keeps proportions, never enlarges. Existing files are kept. JPEG removes transparency; animation and metadata are not retained.");
+        .named(tr("image_convert.max_name"));
+    ui.weak(tr("image_convert.note"));
     if let Some(e) = &d.error {
         ui.colored_label(ui.visuals().error_fg_color, e);
     }
     let mut out = None;
     ui.horizontal(|ui| {
-        let go = ui.button("Convert");
+        let go = ui.button(tr("image_convert.convert"));
         crate::a11y::first_focus(&go);
         if go.clicked() {
             match d.action() {
@@ -105,7 +108,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
                 Err(e) => d.error = Some(e.to_string()),
             }
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("image_convert.cancel")).clicked();
     });
     out
 }

@@ -2,6 +2,7 @@
 //! uncompress), counts what it will touch on a worker, and starts the job
 //! (`Jobs::compress`, `keel_vfs::compress`).
 
+use crate::i18n::tr;
 use crate::keys::Action;
 use keel_vfs::compress::{Action as Do, Algorithm, Count};
 use std::path::PathBuf;
@@ -74,30 +75,29 @@ impl CompressDialog {
 
 /// The dialog body; Some(action) when it starts the job.
 pub fn ui(ui: &mut egui::Ui, d: &mut CompressDialog, cancel: &mut bool) -> Option<Action> {
-    ui.strong("Compress (NTFS)");
+    ui.strong(tr("compress_ui.title"));
     ui.label(match d.paths.as_slice() {
         [one] => format!("{}", one.display()),
-        many => format!("{} items", many.len()),
+        many => crate::i18n::items(many.len()),
     });
     ui.add_space(4.0);
     ui.radio_value(
         &mut d.what,
         Do::Compress(Algorithm::Lznt1),
-        "Compress: LZNT1 (NTFS)",
+        tr("compress_ui.lznt1"),
     )
-    .on_hover_text(
-        "Any file, read and written as usual; new files in a compressed folder are compressed too",
-    );
+    .on_hover_text(tr("compress_ui.lznt1_tip"));
     for alg in &Algorithm::ALL[1..] {
-        ui.radio_value(&mut d.what, Do::Compress(*alg), format!("Compress: {}", alg.label()))
+        let label = tr("compress_ui.compress_with").replace("{alg}", alg.label());
+        ui.radio_value(&mut d.what, Do::Compress(*alg), label)
             .on_hover_text(match alg {
-                Algorithm::Lzx => "Windows Overlay Filter: the most saving, the slowest; for files that are only read (programs, games)",
-                _ => "Windows Overlay Filter: files that are only read; a file written to later is stored uncompressed again",
+                Algorithm::Lzx => tr("compress_ui.lzx_tip"),
+                _ => tr("compress_ui.wof_tip"),
             });
     }
-    ui.radio_value(&mut d.what, Do::Uncompress, "Uncompress");
+    ui.radio_value(&mut d.what, Do::Uncompress, tr("compress_ui.uncompress"));
     if d.any_folder {
-        ui.checkbox(&mut d.recurse, "Everything in subfolders too");
+        ui.checkbox(&mut d.recurse, tr("compress_ui.subfolders"));
     }
     if d.recurse != d.counting_recurse {
         d.count(ui.ctx());
@@ -108,31 +108,38 @@ pub fn ui(ui: &mut egui::Ui, d: &mut CompressDialog, cancel: &mut bool) -> Optio
         None => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Counting files…");
+                ui.label(tr("compress_ui.counting"));
             });
         }
         Some(Ok(c)) => {
-            ui.label(format!(
-                "{} ({}) in {}",
-                crate::jobs::items(c.files as usize).replace("item", "file"),
-                humansize::format_size(c.bytes, humansize::DECIMAL),
-                match c.folders {
-                    1 => "1 folder".to_owned(),
-                    n => format!("{n} folders"),
-                }
-            ));
+            let files = match c.files {
+                1 => tr("compress_ui.file_one").to_owned(),
+                n => tr("compress_ui.files").replace("{n}", &n.to_string()),
+            };
+            let folders = match c.folders {
+                1 => tr("compress_ui.folder_one").to_owned(),
+                n => tr("compress_ui.folders").replace("{n}", &n.to_string()),
+            };
+            ui.label(
+                (tr("compress_ui.counted").replace("{files}", &files))
+                    .replace(
+                        "{size}",
+                        &humansize::format_size(c.bytes, humansize::DECIMAL),
+                    )
+                    .replace("{folders}", &folders),
+            );
         }
         Some(Err(e)) => {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
     }
-    ui.weak("Runs as a job you can cancel; the saving is measured after.");
+    ui.weak(tr("compress_ui.note"));
     ui.add_space(8.0);
     let mut out = None;
     ui.horizontal(|ui| {
         let label = match d.what {
-            Do::Uncompress => "Uncompress",
-            Do::Compress(_) => "Compress",
+            Do::Uncompress => tr("compress_ui.uncompress"),
+            Do::Compress(_) => tr("compress_ui.compress"),
         };
         let ready = matches!(counted, Some(Ok(_)));
         let go = ui.add_enabled(ready, egui::Button::new(label));
@@ -147,7 +154,7 @@ pub fn ui(ui: &mut egui::Ui, d: &mut CompressDialog, cancel: &mut bool) -> Optio
                 })));
             }
         }
-        *cancel |= ui.button("Cancel").clicked();
+        *cancel |= ui.button(tr("compress_ui.cancel")).clicked();
     });
     out
 }
@@ -184,6 +191,36 @@ pub fn summary(what: Do, r: &keel_vfs::compress::Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compress_and_convert_image_dialogs_speak_spanish() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec![dir.path().join("a.png"), dir.path().join("b.png")];
+        let shows = |lang: &str| {
+            crate::i18n::set(lang);
+            let compress =
+                CompressDialog::new(paths.clone(), &[false, false], &egui::Context::default());
+            let convert = crate::image_convert::ConvertDialog::new(paths.clone());
+            let h = egui_kittest::Harness::new_ui_state(
+                |ui, (c, v): &mut (CompressDialog, crate::image_convert::ConvertDialog)| {
+                    super::ui(ui, c, &mut false);
+                    crate::image_convert::ui(ui, v, &mut false);
+                },
+                (compress, convert),
+            );
+            let found = |label| h.query_by_label(label).is_some();
+            (
+                found("Comprimir (NTFS)"),
+                found("Descomprimir"),
+                found("Compress (NTFS)"),
+                found("Convertir 2 elementos junto a los originales"),
+                found("Convert image"),
+            )
+        };
+        assert_eq!(shows("es"), (true, true, false, true, false));
+        assert_eq!(shows("en"), (false, false, true, false, true));
+    }
 
     #[test]
     fn the_summary_names_the_saving() {
