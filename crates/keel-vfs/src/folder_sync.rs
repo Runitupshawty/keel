@@ -157,7 +157,7 @@ const CASE_BLIND: bool = cfg!(any(windows, target_os = "macos"));
 /// [`preview`], leaving out every entry whose name (on either side, at any depth) matches
 /// one of `exclude` (`*` any run, `?` one character): no step, not walked, and never
 /// deleted by a mirror. Empty patterns are ignored; a pattern with a path separator is
-/// [`Refused`].
+/// [`Refused`]. Files count as the same by size and time only; see [`preview_checked`].
 pub fn preview_excluding(
     src: &Path,
     dst: &Path,
@@ -165,9 +165,25 @@ pub fn preview_excluding(
     exclude: &[String],
     cancel: &AtomicBool,
 ) -> anyhow::Result<Preview> {
+    preview_checked(src, dst, mode, exclude, false, cancel)
+}
+
+/// [`preview_excluding`]; with `checksum`, a file whose size and time match on both sides is
+/// also read on both sides, and differing bytes make it an update (SRC wins; in two-way it is
+/// a [`BOTH_SIDES`] skip, as neither side is newer). A file that cannot be opened for the
+/// check is skipped. Cancel during the reads is an error.
+// shortcut: only the CLI passes `checksum`; the dialog gets a checkbox in a later slice.
+pub fn preview_checked(
+    src: &Path,
+    dst: &Path,
+    mode: Mode,
+    exclude: &[String],
+    checksum: bool,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Preview> {
     if mode == Mode::TwoWay {
-        let a = preview_excluding(src, dst, Mode::Copy, exclude, cancel)?;
-        let b = preview_excluding(dst, src, Mode::Copy, exclude, cancel)?;
+        let a = preview_checked(src, dst, Mode::Copy, exclude, checksum, cancel)?;
+        let b = preview_checked(dst, src, Mode::Copy, exclude, checksum, cancel)?;
         return Ok(two_way(a, b));
     }
     let mut patterns = Vec::new();
@@ -197,6 +213,7 @@ pub fn preview_excluding(
         mode,
         cancel,
         exclude: patterns,
+        checksum,
         out: Preview::default(),
         archive: Vec::new(),
     };
@@ -374,6 +391,8 @@ struct Walk<'a> {
     mode: Mode,
     cancel: &'a AtomicBool,
     exclude: Vec<Vec<char>>,
+    /// Read both copies of a file whose size and time match ([`preview_checked`]).
+    checksum: bool,
     out: Preview,
     /// Archive mode: the SRC files to move out after the copy, in walk order.
     archive: Vec<Step>,
@@ -482,7 +501,7 @@ impl Walk<'_> {
                     Some(t) if t.is_dir() => {
                         self.skip(r, "a folder in the destination has this file's name")
                     }
-                    Some(_) => self.compare(&sp, &dp, r),
+                    Some(_) => self.compare(&sp, &dp, r)?,
                 }
             }
         }
@@ -629,7 +648,7 @@ impl Walk<'_> {
     }
 
     /// A file on both sides.
-    fn compare(&mut self, src: &Path, dst: &Path, rel: PathBuf) {
+    fn compare(&mut self, src: &Path, dst: &Path, rel: PathBuf) -> anyhow::Result<()> {
         let times = |p: &Path| -> anyhow::Result<(Metadata, std::time::SystemTime)> {
             let m = fs::symlink_metadata(p)?;
             let t = m.modified().with_context(|| p.display().to_string())?;
@@ -637,11 +656,23 @@ impl Walk<'_> {
         };
         let ((sm, st), (dm, dt)) = match (times(src), times(dst)) {
             (Ok(s), Ok(d)) => (s, d),
-            (Err(e), _) | (_, Err(e)) => return self.skip(rel, e.to_string()),
+            (Err(e), _) | (_, Err(e)) => {
+                self.skip(rel, e.to_string());
+                return Ok(());
+            }
         };
         let dst_newer = dt.duration_since(st).is_ok_and(|d| d > SLACK);
         let src_newer = st.duration_since(dt).is_ok_and(|d| d > SLACK);
-        if sm.len() == dm.len() && !dst_newer && !src_newer {
+        let mut same = sm.len() == dm.len() && !dst_newer && !src_newer;
+        if same && self.checksum {
+            // same_bytes counts an open error as a difference; here it is a skip instead.
+            if let Err(e) = fs::File::open(src).and_then(|_| fs::File::open(dst)) {
+                self.skip(rel, e.to_string());
+                return Ok(());
+            }
+            same = same_bytes(src, dst, self.cancel)?;
+        }
+        if same {
             self.out.same += 1;
             self.archive(&rel, sm.len(), st);
         } else if dst_newer && matches!(self.mode, Mode::Copy | Mode::Archive) {
@@ -656,6 +687,7 @@ impl Walk<'_> {
                 dst_modified: dt,
             });
         }
+        Ok(())
     }
 }
 
@@ -2039,6 +2071,87 @@ mod tests {
             ]
         );
         assert_eq!((got.copy_bytes, got.same), (18, 1));
+    }
+
+    /// SRC and DST `a.txt` with the given bodies and the same modification time.
+    fn same_time_pair(src_body: &str, dst_body: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (t, s, d) = pair();
+        let when = SystemTime::now() - Duration::from_secs(100);
+        for (dir, body) in [(&s, src_body), (&d, dst_body)] {
+            fs::write(dir.join("a.txt"), body).unwrap();
+            let f = fs::File::options().write(true).open(dir.join("a.txt"));
+            f.unwrap().set_modified(when).unwrap();
+        }
+        (t, s, d)
+    }
+
+    fn checked(s: &Path, d: &Path, mode: Mode, checksum: bool) -> anyhow::Result<Preview> {
+        preview_checked(s, d, mode, &[], checksum, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn checksum_finds_a_same_size_same_time_file_that_differs() {
+        let (_t, s, d) = same_time_pair("aaaa", "bbbb");
+        let plain = checked(&s, &d, Mode::Copy, false).unwrap();
+        assert_eq!((plain.same, plain.steps.len()), (1, 0));
+        let p = checked(&s, &d, Mode::Copy, true).unwrap();
+        assert_eq!(p.same, 0);
+        assert!(
+            matches!(&p.steps[..], [Step::Update { rel, bytes: 4, .. }] if rel == Path::new("a.txt")),
+            "{:?}",
+            p.steps
+        );
+        assert_eq!(p.copy_bytes, 4);
+        let a = apply(&s, &d, &p, &AtomicBool::new(false)).unwrap();
+        assert!(a.failed.is_empty(), "{:?}", a.failed);
+        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "aaaa");
+    }
+
+    #[test]
+    fn checksum_keeps_identical_files_same() {
+        let (_t, s, d) = same_time_pair("aaaa", "aaaa");
+        for mode in [Mode::Copy, Mode::Mirror, Mode::TwoWay] {
+            let p = checked(&s, &d, mode, true).unwrap();
+            assert!(p.steps.is_empty(), "{mode:?}: {:?}", p.steps);
+        }
+        assert_eq!(checked(&s, &d, Mode::Copy, true).unwrap().same, 1);
+    }
+
+    #[test]
+    fn checksum_two_way_difference_is_a_both_sides_skip() {
+        let (_t, s, d) = same_time_pair("aaaa", "bbbb");
+        let two = checked(&s, &d, Mode::TwoWay, true).unwrap();
+        assert_eq!(
+            two.steps,
+            vec![Step::Skip {
+                rel: p("a.txt"),
+                why: BOTH_SIDES.into()
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checksum_skips_a_file_it_cannot_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, s, d) = same_time_pair("aaaa", "bbbb");
+        fs::set_permissions(d.join("a.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(d.join("a.txt")).is_ok() {
+            return; // root reads anything
+        }
+        let p = checked(&s, &d, Mode::Copy, true).unwrap();
+        assert!(
+            matches!(&p.steps[..], [Step::Skip { rel, .. }] if rel == Path::new("a.txt")),
+            "{:?}",
+            p.steps
+        );
+    }
+
+    #[test]
+    fn checksum_cancel_stops_the_preview() {
+        let (_t, s, d) = same_time_pair("aaaa", "aaaa");
+        let r = preview_checked(&s, &d, Mode::Copy, &[], true, &AtomicBool::new(true));
+        assert!(r.is_err());
     }
 
     #[test]

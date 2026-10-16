@@ -5,7 +5,9 @@
 //! the Trash, never deleting for good. `--two-way` previews or runs a two-way sync (newer
 //! side wins, a change on both sides is skipped, nothing deleted). `--archive` previews or
 //! runs a copy and then moves each SRC file whose DST copy matches to the Trash (folders
-//! stay). `--exclude PATTERN` (repeatable) leaves out matching names on both sides. Names are shown with control characters escaped.
+//! stay). `--exclude PATTERN` (repeatable) leaves out matching names on both sides.
+//! `--checksum` also reads files whose size and time match and updates those whose bytes
+//! differ. Names are shown with control characters escaped.
 
 use crate::cli::FolderSyncCmd;
 use crate::commands::{FAILED, OK, USAGE};
@@ -19,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 
 pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
     let no = AtomicBool::new(false);
-    let (src, dst, mode, exclude, apply) = match cmd {
+    let (src, dst, mode, exclude, checksum, apply) = match cmd {
         FolderSyncCmd::Preview {
             src,
             dst,
@@ -27,7 +29,15 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             two_way,
             archive,
             exclude,
-        } => (src, dst, mode(mirror, two_way, archive), exclude, false),
+            checksum,
+        } => (
+            src,
+            dst,
+            mode(mirror, two_way, archive),
+            exclude,
+            checksum,
+            false,
+        ),
         FolderSyncCmd::Run {
             src,
             dst,
@@ -35,22 +45,33 @@ pub fn run(cmd: FolderSyncCmd, json: bool) -> i32 {
             two_way,
             archive,
             exclude,
-        } => (src, dst, mode(mirror, two_way, archive), exclude, true),
+            checksum,
+        } => (
+            src,
+            dst,
+            mode(mirror, two_way, archive),
+            exclude,
+            checksum,
+            true,
+        ),
     };
-    let done = folder_sync::preview_excluding(&src, &dst, mode, &exclude, &no).and_then(|p| {
-        let applied = match (apply, mode) {
-            (false, _) => None,
-            (true, Mode::Copy) => Some(folder_sync::apply(&src, &dst, &p, &no)?),
-            (true, Mode::Mirror) => Some(folder_sync::apply_with(&src, &dst, &p, &no, &|p| {
-                keel_vfs::local::trash_local(p).map(|_| ())
-            })?),
-            (true, Mode::TwoWay) => Some(folder_sync::apply_two_way(&src, &dst, &p, &no)?),
-            (true, Mode::Archive) => Some(folder_sync::apply_archive(&src, &dst, &p, &no, &|p| {
-                keel_vfs::local::trash_local(p).map(|_| ())
-            })?),
-        };
-        Ok((p, applied))
-    });
+    let done =
+        folder_sync::preview_checked(&src, &dst, mode, &exclude, checksum, &no).and_then(|p| {
+            let applied = match (apply, mode) {
+                (false, _) => None,
+                (true, Mode::Copy) => Some(folder_sync::apply(&src, &dst, &p, &no)?),
+                (true, Mode::Mirror) => Some(folder_sync::apply_with(&src, &dst, &p, &no, &|p| {
+                    keel_vfs::local::trash_local(p).map(|_| ())
+                })?),
+                (true, Mode::TwoWay) => Some(folder_sync::apply_two_way(&src, &dst, &p, &no)?),
+                (true, Mode::Archive) => {
+                    Some(folder_sync::apply_archive(&src, &dst, &p, &no, &|p| {
+                        keel_vfs::local::trash_local(p).map(|_| ())
+                    })?)
+                }
+            };
+            Ok((p, applied))
+        });
     let (p, applied) = match done {
         Ok(d) => d,
         Err(e) => {
@@ -385,5 +406,27 @@ mod tests {
             "bbb"
         );
         assert!(d.join("x").is_dir());
+    }
+
+    #[test]
+    fn cli_checksum_flag_lists_the_update() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, d) = (t.path().join("s"), t.path().join("d"));
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        for (dir, body) in [(&s, "aaaa"), (&d, "bbbb")] {
+            std::fs::write(dir.join("a.txt"), body).unwrap();
+            let f = std::fs::File::options().write(true).open(dir.join("a.txt"));
+            f.unwrap().set_modified(when).unwrap();
+        }
+        let no = AtomicBool::new(false);
+        let p = folder_sync::preview_checked(&s, &d, Mode::Copy, &[], true, &no).unwrap();
+        let mut out = Vec::new();
+        text(&mut out, &p, Mode::Copy).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "update      a.txt (4 B)\n0 to copy, 1 to update (4 B to write), 0 to delete, 0 the same\n"
+        );
     }
 }
