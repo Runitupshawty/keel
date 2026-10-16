@@ -894,17 +894,43 @@ pub fn extract_pages(input: &Path, pages: &str, out: &Path) -> Result<u32, Strin
     let _pdfium = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (doc, count) = open_for_edit(pdfium, input)?;
     let ranges = parse_ranges(pages, count)?;
-    let mut extracted = pdfium.create_new_pdf().map_err(|error| error.to_string())?;
+    let extracted = pdfium.create_new_pdf().map_err(|error| error.to_string())?;
     let mut total = 0;
+    let mut indexes = Vec::new();
     for range in ranges {
-        let at = total as PdfPageIndex;
         total = check_total(total, range.end() - range.start() + 1)?;
         // page_count refuses past u16::MAX and parse_ranges keeps every page within it.
-        let range = (*range.start() - 1) as PdfPageIndex..=(*range.end() - 1) as PdfPageIndex;
-        extracted
-            .pages_mut()
-            .copy_page_range_from_document(&doc, range, at)
-            .map_err(|error| format!("{}: cannot copy its pages ({error})", input.display()))?;
+        indexes.extend(range.map(|page| (page - 1) as std::ffi::c_int));
+    }
+    // One pdfium import per batch copies the fonts and images its pages share once; a page
+    // repeated within one import would share its annotations, so a repeat starts a new batch.
+    let bindings = extracted.bindings();
+    let mut in_batch = vec![false; count as usize];
+    let mut batch: Vec<std::ffi::c_int> = Vec::new();
+    let mut at = 0;
+    for index in indexes.into_iter().map(Some).chain([None]) {
+        if let Some(i) = index.filter(|&i| !in_batch[i as usize]) {
+            in_batch[i as usize] = true;
+            batch.push(i);
+            continue;
+        }
+        for &i in &batch {
+            in_batch[i as usize] = false;
+        }
+        let len = batch.len() as std::ffi::c_int;
+        let imported = bindings.FPDF_ImportPagesByIndex_vec(
+            bindings.get_handle_from_document(&extracted),
+            bindings.get_handle_from_document(&doc),
+            std::mem::replace(&mut batch, index.into_iter().collect()),
+            at,
+        );
+        if imported == 0 {
+            return Err(format!("{}: cannot copy its pages", input.display()));
+        }
+        at += len;
+        if let Some(i) = index {
+            in_batch[i as usize] = true;
+        }
     }
     save(&extracted, out)?;
     Ok(total)

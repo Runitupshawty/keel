@@ -33,6 +33,20 @@ fn ready() -> bool {
 /// A PDF of `pages` pages, page i showing "`tag` page i" (offsets computed, as pdfium
 /// reads them).
 fn pdf(path: &Path, tag: &str, pages: usize) {
+    pdf_with_image(path, tag, pages, 0);
+}
+
+/// [`pdf`], every page also drawing one shared `side` x `side` grey image (none when 0).
+fn pdf_with_image(path: &Path, tag: &str, pages: usize, side: usize) {
+    let image = 4 + 2 * pages;
+    let (xobject, draw) = if side > 0 {
+        (
+            format!(" /XObject << /Im1 {image} 0 R >>"),
+            " q 100 0 0 100 0 0 cm /Im1 Do Q",
+        )
+    } else {
+        (String::new(), "")
+    };
     let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
@@ -43,14 +57,28 @@ fn pdf(path: &Path, tag: &str, pages: usize) {
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
     ];
     for i in 0..pages {
-        let stream = format!("BT /F1 12 Tf 20 100 Td ({tag} page {}) Tj ET", i + 1);
+        let stream = format!("BT /F1 12 Tf 20 100 Td ({tag} page {}) Tj ET{draw}", i + 1);
         objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 3 0 R >>{xobject} >> /Contents {} 0 R >>",
             5 + 2 * i
         ));
         objects.push(format!(
             "<< /Length {} >>\nstream\n{stream}\nendstream",
             stream.len()
+        ));
+    }
+    if side > 0 {
+        // Noise from a linear congruential generator, so pdfium cannot shrink it on save.
+        let mut seed = 1u32;
+        let pixels: String = (0..side * side)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (b'A' + (seed >> 16) as u8 % 26) as char
+            })
+            .collect();
+        objects.push(format!(
+            "<< /Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n{pixels}\nendstream",
+            pixels.len()
         ));
     }
     let mut out = String::from("%PDF-1.4\n");
@@ -332,6 +360,50 @@ fn extract_pages_keeps_the_given_order_and_repeats() {
         from += at + want.len();
     }
     assert_eq!(page_count(&input), 3);
+}
+
+#[test]
+fn extract_reorder_copies_shared_resources_once() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf_with_image(&input, "Mike", 2, 200);
+    let out = dir.path().join("out.pdf");
+    assert_eq!(extract_pages(&input, "2,1", &out), Ok(2));
+    let text = text(&out);
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s} in {text}"));
+    assert!(at("Mike page 2") < at("Mike page 1"), "{text}");
+    let (input_len, out_len) = (
+        std::fs::metadata(&input).unwrap().len(),
+        std::fs::metadata(&out).unwrap().len(),
+    );
+    // pdfium saves the 40000-byte image deflated to about 25000 bytes: one copy stays under
+    // the input's size, two pass it.
+    assert!(out_len < input_len, "{out_len} bytes from {input_len}");
+}
+
+#[test]
+fn extract_with_repeats_keeps_order() {
+    if !ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.pdf");
+    pdf_with_image(&input, "Mike", 2, 20);
+    let out = dir.path().join("out.pdf");
+    assert_eq!(extract_pages(&input, "1,2,1", &out), Ok(3));
+    assert_eq!(page_count(&out), 3);
+    let text = text(&out);
+    let mut from = 0;
+    for page in [1, 2, 1] {
+        let want = format!("Mike page {page}");
+        let at = text[from..]
+            .find(&want)
+            .unwrap_or_else(|| panic!("{want} after {from} in {text}"));
+        from += at + want.len();
+    }
 }
 
 #[test]
