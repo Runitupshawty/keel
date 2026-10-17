@@ -487,26 +487,48 @@ fn powershell(words: &[String], i: usize, windows_powershell: bool, put: &mut [P
 }
 
 /// An interpreter at `i` whose script comes after one of `switches` (or glued to a short
-/// one: `-c'…'`): values are refused in that script.
+/// one: `-c'…'`, `--eval=…`, or ending a short-option cluster: `-le '…'`, `-pe'…'`): values
+/// are refused in that script. Every option word is checked, not just the first match, so
+/// a value-taking option (`-Mfeature=say`) cannot hide a later script switch.
 fn inline_script(words: &[String], i: usize, switches: &[&str], put: &mut [Put]) {
     let why = |name: &str| {
         Put::Refuse(crate::i18n::tr("cleanups.err_refuse_inline").replace("{name}", name))
     };
     let name = stem(&words[i]);
+    let letters: Vec<char> = switches
+        .iter()
+        .filter(|s| s.len() == 2 && s.starts_with('-'))
+        .filter_map(|s| s.chars().nth(1))
+        .collect();
     for j in i + 1..words.len() {
         let w = words[j].as_str();
+        if w == "--" {
+            return; // operands only from here
+        }
         if switches.contains(&w) {
             if j + 1 < put.len() {
                 put[j + 1] = why(&name);
             }
-            return;
+            continue;
         }
-        let glued = switches
+        if switches
             .iter()
-            .any(|s| s.len() == 2 && s.starts_with('-') && w.len() > 2 && w.starts_with(s));
-        if glued {
+            .any(|s| s.starts_with("--") && w.strip_prefix(s).is_some_and(|r| r.starts_with('=')))
+        {
             put[j] = why(&name);
-            return;
+            continue;
+        }
+        let Some(cluster) = w.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+            continue;
+        };
+        // Text after a switch letter is the script (`-cprint(1)`); a switch letter last
+        // takes the next word (`-le`, and `-pe`, where both letters are switches).
+        let mut at = cluster.char_indices().filter(|(_, c)| letters.contains(c));
+        if at.any(|(k, c)| k + c.len_utf8() < cluster.len()) {
+            put[j] = why(&name);
+        }
+        if cluster.ends_with(|c| letters.contains(&c)) && j + 1 < put.len() {
+            put[j + 1] = why(&name);
         }
     }
 }
@@ -544,9 +566,16 @@ fn awk_program(words: &[String], i: usize, put: &mut [Put]) {
 /// `''` / `` ` `` escapes); else POSIX quotes.
 fn placeholder_in_quotes(word: &str, pwsh: bool) -> bool {
     let (mut single, mut double) = (false, false);
+    // The char before is an escape left unconsumed (`\`, `` ` ``) or POSIX `$`: a value
+    // after it would start with an escaped quote (or an ANSI-C `$'…'`).
+    let mut escape = false;
     let mut chars = word.chars().peekable();
     while let Some(c) = chars.next() {
+        let after_escape = std::mem::take(&mut escape);
         match c {
+            '%' if after_escape && matches!(chars.peek(), Some('p' | 'n' | 's' | 'd' | 'e')) => {
+                return true;
+            }
             '%' if !single && !double => {
                 chars.next(); // `%%` or a placeholder outside quotes
             }
@@ -557,11 +586,12 @@ fn placeholder_in_quotes(word: &str, pwsh: bool) -> bool {
                 chars.next();
             }
             '\\' if !pwsh && !single => {
-                chars.next_if(|&c| c != '%');
+                escape = chars.next_if(|&c| c != '%').is_none();
             }
             '`' if pwsh && !single => {
-                chars.next_if(|&c| c != '%');
+                escape = chars.next_if(|&c| c != '%').is_none();
             }
+            '$' if !pwsh && !single => escape = true,
             '\'' if !double => single = !single,
             '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' if pwsh && !double => {
                 single = !single
@@ -1856,6 +1886,65 @@ mod tests {
             let e = expand(template, &t).unwrap_or_else(|e| panic!("{template}: {e}"));
             assert_eq!(e.argv.last().unwrap(), &t.full, "{template}");
         }
+    }
+
+    #[test]
+    fn option_clusters_that_end_in_the_script_switch_refuse_values() {
+        let t = file("x');import os;os.system('id", "n", "/d", "");
+        let inline =
+            |name: &str| crate::i18n::tr("cleanups.err_refuse_inline").replace("{name}", name);
+        for (template, name) in [
+            (r#"perl -le 'print -s "%p"'"#, "perl"),
+            (r#"perl -lne 'print "%n"'"#, "perl"),
+            (r#"perl -pe 's/x/%n/'"#, "perl"),
+            (r#"perl -Mfeature=say -e 'say "%p"'"#, "perl"),
+            (r#"node -pe "require('fs').statSync('%p')""#, "node"),
+            (r#"node --eval="require('fs').statSync('%p')""#, "node"),
+            (r#"ruby -ne 'puts "%p"'"#, "ruby"),
+            (r#"python3 -Ic 'print("%p")'"#, "python3"),
+            (r#"python3 -Icprint("%p")"#, "python3"),
+        ] {
+            let e = expand(template, &t).unwrap_err();
+            assert!(e.ends_with(&inline(name)), "{template}: {e}");
+        }
+        // Clusters without the script switch leave values as plain arguments.
+        for template in [
+            "perl -l script.pl %p",
+            "python3 -I tool.py %p",
+            "node -- app.js %p",
+        ] {
+            let e = expand(template, &t).unwrap_or_else(|e| panic!("{template}: {e}"));
+            assert_eq!(e.argv.last().unwrap(), &t.full, "{template}");
+        }
+    }
+
+    #[test]
+    fn escaped_placeholders_are_refused() {
+        let t = file("/d/a'b", "a'b", "/d", "");
+        for template in [
+            r#"sh -c "echo \%n""#,
+            "sh -c 'echo $%n'",
+            "pwsh -Command \"echo `%n\"",
+        ] {
+            let e = expand(template, &t).unwrap_err();
+            assert!(e.contains("outside quotes"), "{template}: {e}");
+        }
+        // `%%` stays a literal percent, escaped or not; plain values still go in quoted.
+        for template in [
+            r#"sh -c "echo \%% %n""#,
+            "sh -c 'echo $%% %n'",
+            "sh -c 'rm -- %p'",
+        ] {
+            let e = expand(template, &t).unwrap_or_else(|e| panic!("{template}: {e}"));
+            assert!(
+                e.argv[2].contains(&quote_posix(&t.name))
+                    || e.argv[2].contains(&quote_posix(&t.full)),
+                "{template}: {:?}",
+                e.argv
+            );
+        }
+        assert!(!placeholder_in_quotes(r"echo \\%n", false));
+        assert!(!placeholder_in_quotes("echo ``%n", true));
     }
 
     #[test]
