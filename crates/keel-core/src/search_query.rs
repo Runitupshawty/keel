@@ -3,8 +3,9 @@
 //! keel-query over each source's records. `in:` and `source:` still name a library source.
 
 use crate::chips::tokens;
+use crate::library::RecordRef;
 use crate::library::Source;
-use crate::search::{KindFilter, LibraryQuery};
+use crate::search::{KindFilter, LibraryHit, LibraryQuery};
 use crate::Library;
 use anyhow::Result;
 use keel_vfs::VPath;
@@ -56,7 +57,7 @@ fn unquoted(tok: &str) -> String {
 /// Whether `text` uses Everything syntax the library parser does not read: a term outside
 /// quotes with `|`, one starting with `!` or `<`, or a `key:` that is not the library's and
 /// that keel-query knows as a function or modifier (`Re: x` and `http://a` stay words).
-pub(crate) fn library_needs_query(text: &str) -> bool {
+pub fn library_needs_query(text: &str) -> bool {
     tokens(text).iter().any(|tok| {
         let t = unquoted(tok);
         if is_operator(&t) {
@@ -103,6 +104,9 @@ fn is_library_term(tok: &str) -> bool {
 
 /// A library record as keel-query sees it.
 struct Row {
+    /// Index of its source in the sources searched.
+    src: usize,
+    id: i64,
     vpath: VPath,
     path: String,
     name: String,
@@ -144,17 +148,23 @@ impl keel_query::Props for Row {
 }
 
 /// Calls `f` with each of `src`'s records that `lq` keeps, until it returns false.
-fn rows_of(src: &Source, lq: &LibraryQuery, mut f: impl FnMut(Row) -> bool) -> Result<()> {
+fn rows_of(
+    (idx, src): (usize, &Source),
+    lq: &LibraryQuery,
+    mut f: impl FnMut(Row) -> bool,
+) -> Result<()> {
     let Some((filters, args)) = lq.filters_in(src) else {
         return Ok(());
     };
     let c = src.store.get()?;
     let mut stmt = c.prepare_cached(&format!(
-        "SELECT r.path, r.name, r.kind, r.size, r.mtime, r.ctime FROM record r WHERE 1{filters}"
+        "SELECT r.path, r.name, r.kind, r.size, r.mtime, r.ctime, r.id FROM record r WHERE 1{filters}"
     ))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
         let vpath = src.absolute(&r.get::<_, String>(0)?);
         Ok(Row {
+            src: idx,
+            id: r.get(6)?,
             path: vpath.display(),
             vpath,
             name: r.get(1)?,
@@ -200,15 +210,31 @@ impl Library {
     // read, only the best q.max kept), prefilter through the name FTS index when large
     // libraries are slow.
     pub fn search_everything(&self, q: &keel_search::Query) -> Result<Vec<keel_search::Hit>> {
-        self.search_everything_capped(q, ROW_CAP)
+        Ok(self
+            .search_everything_hits(q)?
+            .into_iter()
+            .map(|h| keel_search::Hit {
+                path: h.path,
+                is_dir: h.is_dir,
+                size: h.size,
+                modified: h.modified.map(|s| time_of(s.saturating_mul(1_000_000_000))),
+                snippet: None,
+            })
+            .collect())
     }
 
-    /// [`Self::search_everything`], holding at most `cap` records for set functions.
-    pub(crate) fn search_everything_capped(
+    /// [`Self::search_everything`] as full library hits (record ids, sources), for the
+    /// daemon's `search` op.
+    pub fn search_everything_hits(&self, q: &keel_search::Query) -> Result<Vec<LibraryHit>> {
+        self.search_everything_hits_capped(q, ROW_CAP)
+    }
+
+    /// [`Self::search_everything_hits`], holding at most `cap` records for set functions.
+    pub(crate) fn search_everything_hits_capped(
         &self,
         q: &keel_search::Query,
         cap: usize,
-    ) -> Result<Vec<keel_search::Hit>> {
+    ) -> Result<Vec<LibraryHit>> {
         let (mut lib, mut rest) = (Vec::new(), Vec::new());
         for tok in tokens(&q.text) {
             let t = unquoted(&tok);
@@ -267,8 +293,8 @@ impl Library {
         let mut rows = Vec::new();
         let mut over = false;
         let sources: Vec<Arc<Source>> = self.shared.sources.read().clone();
-        for src in sources.iter().filter(|s| lq.wants(s)) {
-            let read = rows_of(src, &lq, |row| {
+        for (idx, src) in sources.iter().enumerate().filter(|(_, s)| lq.wants(s)) {
+            let read = rows_of((idx, src), &lq, |row| {
                 if !parsed.matches(&row) {
                     return true;
                 }
@@ -300,12 +326,23 @@ impl Library {
         keep_first(&mut rows, max);
         Ok(rows
             .into_iter()
-            .map(|r| keel_search::Hit {
-                path: r.vpath,
-                is_dir: r.is_dir,
-                size: r.size,
-                modified: r.mtime.map(time_of),
-                snippet: None,
+            .map(|r| {
+                let src = &sources[r.src];
+                LibraryHit {
+                    record: RecordRef {
+                        source: src.id.clone(),
+                        id: r.id,
+                    },
+                    source_label: src.def.label.clone(),
+                    status: src.status.read().clone(),
+                    path: r.vpath,
+                    name: r.name,
+                    is_dir: r.is_dir,
+                    size: r.size,
+                    modified: r.mtime.map(|ns| ns.div_euclid(1_000_000_000)),
+                    score: 0.0,
+                    snippet: None,
+                }
             })
             .collect())
     }

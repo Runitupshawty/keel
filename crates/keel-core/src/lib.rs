@@ -54,6 +54,7 @@ pub mod portable;
 mod protect;
 mod search;
 mod search_query;
+pub use search_query::library_needs_query;
 mod sidecar_job;
 mod sidecars;
 mod styles;

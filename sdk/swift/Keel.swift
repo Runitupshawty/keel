@@ -2,7 +2,7 @@
 
 import Foundation
 
-// API schema fingerprint: abef57b6208f63cba41e73ae6e796afc27ab021dbf428cc9d52497aa3896393b
+// API schema fingerprint: 50ab898c61624183d719742fff4d9ccc43885a7fbd0a95b7652e73cb8ab76035
 
 /// Arbitrary JSON, including heterogeneous unions and exact 64-bit integers.
 public indirect enum JSONValue: Codable, Sendable, Equatable {
@@ -516,11 +516,13 @@ public struct FileGetResult: Codable, Sendable {
 
 public struct SearchParams: Codable, Sendable {
     public var `contents`: Bool?
+    public var `folders_only`: Bool?
     public var `max`: UInt64?
     public var `query`: String
     public var `within`: String?
-    public init(`contents`: Bool? = nil, `max`: UInt64? = nil, `query`: String, `within`: String? = nil) {
+    public init(`contents`: Bool? = nil, `folders_only`: Bool? = nil, `max`: UInt64? = nil, `query`: String, `within`: String? = nil) {
         self.`contents` = `contents`
+        self.`folders_only` = `folders_only`
         self.`max` = `max`
         self.`query` = `query`
         self.`within` = `within`

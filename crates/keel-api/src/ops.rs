@@ -718,20 +718,47 @@ fn stat(ctx: &Ctx, p: PathParams) -> Result<StatInfo> {
 }
 
 fn search(ctx: &Ctx, p: SearchParams) -> Result<Vec<Hit>> {
+    let max = p.max.unwrap_or(100).clamp(1, 10_000);
+    let within = match p.within {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(ApiError::invalid_params(
+                    "within must be an absolute folder",
+                ));
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+    let folders_only = p.folders_only.unwrap_or(false);
+    // Everything's language, as the in-process LibrarySearcher reads it. `contents` is not
+    // read there: plain words on this path never match document text.
+    if keel_core::library_needs_query(&p.query) {
+        let q = keel_search::Query {
+            text: p.query,
+            max: max as u32,
+            within,
+            folders_only,
+            ..keel_search::Query::default()
+        };
+        return Ok(hits(
+            ctx.lib
+                .search_everything_hits(&q)
+                .map_err(|e| ApiError::invalid_params(format!("{e:#}")))?,
+        ));
+    }
     let mut q = LibraryQuery::parse(&p.query, ctx.utc_offset)
         .map_err(|e| ApiError::invalid_params(format!("{e:#}")))?;
-    q.max = p.max.unwrap_or(100).clamp(1, 10_000);
+    q.max = max;
     if p.contents == Some(false) {
         q.contents = false;
     }
-    if let Some(dir) = p.within {
-        let dir = std::path::PathBuf::from(dir);
-        if !dir.is_absolute() {
-            return Err(ApiError::invalid_params(
-                "within must be an absolute folder",
-            ));
-        }
+    if let Some(dir) = within {
         q.within.get_or_insert(dir); // a typed `in:<folder>` wins
+    }
+    if folders_only {
+        q.kind = Some(keel_core::KindFilter::Folder);
     }
     // Snippets for the first page only, whatever `max` is.
     q.snippets = q.max.min(keel_core::SNIPPET_PAGE);

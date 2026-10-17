@@ -162,7 +162,8 @@ pub struct StatInfo {
 #[serde(deny_unknown_fields)]
 pub struct SearchParams {
     /// Library query: words, "phrases", `kind:`, `ext:`, `size:`, `dm:`, `source:`, `tag:`,
-    /// `content:`, `-content:`, `name:`.
+    /// `content:`, `-content:`, `name:`; Everything's syntax (`a|b`, `!x`, `<a b>`,
+    /// functions such as `dupe:`) is read too.
     pub query: String,
     /// At most this many hits (default 100).
     #[serde(default)]
@@ -174,6 +175,9 @@ pub struct SearchParams {
     /// An absolute local folder: only hits under it (a pane's folder), cut before `max`.
     #[serde(default)]
     pub within: Option<String>,
+    /// Only folders, as the search tab's folders-only toggle (default false).
+    #[serde(default)]
+    pub folders_only: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -224,9 +224,13 @@ fn everything_query_with_a_set_function_stops_at_the_cap() {
         text: "dupe:".into(),
         ..keel_search::Query::default()
     };
-    let e = f.searcher.0.search_everything_capped(&q, 2).unwrap_err();
+    let e = f
+        .searcher
+        .0
+        .search_everything_hits_capped(&q, 2)
+        .unwrap_err();
     assert!(e.to_string().contains("more than 2 library records"), "{e}");
-    assert!(f.searcher.0.search_everything_capped(&q, 10).is_ok());
+    assert!(f.searcher.0.search_everything_hits_capped(&q, 10).is_ok());
 }
 
 #[test]
@@ -245,4 +249,28 @@ fn typed_in_folder_scopes_everything_syntax() {
     .unwrap();
     got.sort();
     assert_eq!(got, ["a/x.txt", "a/y.pdf"]);
+}
+
+#[test]
+fn search_everything_hits_carry_record_ids_and_sources() {
+    let f = fixture();
+    let lib = &f.searcher.0;
+    let q = keel_search::Query {
+        text: "!a.txt".into(),
+        ..keel_search::Query::default()
+    };
+    let hits = lib.search_everything_hits(&q).unwrap();
+    assert!(!hits.is_empty());
+    for h in &hits {
+        assert_eq!(lib.record_at(&h.path).unwrap(), Some(h.record.clone()));
+        assert_eq!(h.record.source, f.src.id);
+        assert_eq!(h.source_label, "A");
+        assert_eq!(h.name, h.path.name());
+        assert_ne!(h.name, "a.txt");
+    }
+    let plain: Vec<_> = lib.search_everything(&q).unwrap();
+    assert_eq!(
+        plain.iter().map(|h| &h.path).collect::<Vec<_>>(),
+        hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
 }

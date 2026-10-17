@@ -3026,3 +3026,59 @@ fn search_within_keeps_hits_under_the_folder_before_the_page() {
     .unwrap_err();
     assert_eq!(err.code, ApiError::INVALID_PARAMS);
 }
+
+/// The names of a `search` op's hits, sorted.
+fn search_names(f: &Fixture, params: Value) -> Vec<String> {
+    let hits = call(&f.ctx, "search", params).unwrap();
+    let mut names: Vec<_> = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            assert!(h["record"].as_i64().unwrap() > 0, "{h}");
+            h["name"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn search_op_routes_everything_syntax_through_keel_query() {
+    let f = fixture(None);
+    let root = f.files.path();
+    std::fs::write(root.join("draft.txt"), b"d").unwrap();
+    std::fs::write(root.join("final.txt"), b"f").unwrap();
+    add_and_index(&f);
+    let not_draft = search_names(&f, json!({"query": "!draft"}));
+    assert!(not_draft.contains(&"final.txt".to_owned()), "{not_draft:?}");
+    assert!(
+        !not_draft.contains(&"draft.txt".to_owned()),
+        "{not_draft:?}"
+    );
+    assert_eq!(
+        search_names(&f, json!({"query": "draft|final"})),
+        ["draft.txt", "final.txt"]
+    );
+}
+
+#[test]
+fn search_op_folders_only() {
+    let f = fixture(None);
+    let root = f.files.path();
+    std::fs::create_dir(root.join("drafts")).unwrap();
+    std::fs::write(root.join("draft.txt"), b"d").unwrap();
+    std::fs::write(root.join("final.txt"), b"f").unwrap();
+    add_and_index(&f);
+    assert_eq!(
+        search_names(&f, json!({"query": "draft"})),
+        ["draft.txt", "drafts"]
+    );
+    for query in ["draft", "draft|final"] {
+        assert_eq!(
+            search_names(&f, json!({"query": query, "folders_only": true})),
+            ["drafts"],
+            "{query}"
+        );
+    }
+}
