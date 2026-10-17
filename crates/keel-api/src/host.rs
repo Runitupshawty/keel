@@ -152,16 +152,26 @@ impl Host {
                 options,
             ))
             .context("opening keel-net")?;
-        // `[devices] sync`: the devices library sync is on with.
-        let ids = |ids: &[String]| -> Vec<keel_net::PeerId> {
-            ids.iter()
+        // `[devices] sync` and `search`, for paired devices only: an id left from a device
+        // forgotten without the window (`keel devices forget`) never turns back on when it
+        // pairs again.
+        let paired: Vec<keel_net::PeerId> = node.peers().iter().map(|p| p.id).collect();
+        let ids = |list: &str, ids: &[String]| -> Vec<keel_net::PeerId> {
+            let all: Vec<_> = (ids.iter())
                 .filter_map(|id| id.trim().parse::<keel_net::NodeId>().ok())
                 .map(keel_net::PeerId)
-                .collect()
+                .collect();
+            let kept: Vec<_> = all.iter().copied().filter(|p| paired.contains(p)).collect();
+            if kept.len() < all.len() {
+                let dropped = all.len() - kept.len();
+                tracing::info!(list, dropped, "[devices] ids of devices not paired ignored");
+            }
+            kept
         };
-        node.set_sync_peers(ids(&cfg.sync));
+        // `[devices] sync`: the devices library sync is on with.
+        node.set_sync_peers(ids("sync", &cfg.sync));
         // `[devices] search`: the devices this one answers searches from.
-        node.set_search_peers(ids(&cfg.search));
+        node.set_search_peers(ids("search", &cfg.search));
         ctx.router.register(Arc::new(keel_net::NodeProvider::new(
             node.clone(),
             runtime.handle().clone(),

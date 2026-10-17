@@ -91,6 +91,18 @@ impl DeviceSettings {
         }
     }
 
+    /// A device no longer paired (forgotten without this window, `keel devices forget`)
+    /// leaves every per-device list; `peers` is a list the node gave (never one that
+    /// failed). An unreadable id is left alone.
+    pub fn keep_paired(&mut self, peers: &[Peer]) {
+        let paired = |id: &String| {
+            (id.parse::<keel_net::NodeId>()).map_or(true, |n| peers.iter().any(|p| p.id.0 == n))
+        };
+        for list in [&mut self.auto_accept, &mut self.sync, &mut self.search] {
+            list.retain(paired);
+        }
+    }
+
     /// Once, for a config saved while Devices defaulted on: an `enabled = true` the user
     /// never chose becomes off (and the next save records `explicit = true`).
     pub fn migrate(&mut self) {
@@ -950,6 +962,10 @@ impl AppState {
         for t in self.devices.tick() {
             self.toasts.info(t);
         }
+        // `tick` read the peers from this window's node (attached: from the daemon's list).
+        if self.devices.node.is_some() && self.library.remote().is_none() {
+            self.settings.devices.keep_paired(&self.devices.peers);
+        }
         if std::mem::take(&mut self.devices.synced) {
             self.library_synced();
         }
@@ -1150,6 +1166,7 @@ impl AppState {
                 d.remote_self = Some((r.id, r.label));
                 d.error = None;
                 d.peers = r.peers;
+                self.settings.devices.keep_paired(&d.peers);
                 d.last_sync = r.last_sync;
                 d.grants = r.grants;
                 note_peers(&d.peers);
@@ -2610,6 +2627,69 @@ mod tests {
         assert!(ds.auto_accept.is_empty());
         assert_eq!(ds.sync, std::slice::from_ref(&b));
         assert_eq!(ds.search, [b]);
+    }
+
+    /// Two readable device ids (not every 32 bytes are a device key).
+    fn readable_peers() -> (PeerId, PeerId) {
+        let mut ok = (1..=u8::MAX)
+            .map(peer)
+            .filter(|p| p.0.to_string().parse::<NodeId>().is_ok());
+        (ok.next().unwrap(), ok.next().unwrap())
+    }
+
+    fn listed(ids: &[&String]) -> DeviceSettings {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        DeviceSettings {
+            auto_accept: ids.clone(),
+            sync: ids.clone(),
+            search: ids,
+            ..DeviceSettings::default()
+        }
+    }
+
+    /// Audit (keel-api ops.rs `devices.forget`): a device forgotten without this window
+    /// leaves the lists once the peer list shows it gone; Settings changed, so `Persist`
+    /// saves config.toml and the daemon gets the trimmed lists.
+    #[test]
+    fn peer_list_prunes_forgotten_ids_from_search_sync_and_auto_accept() {
+        let (paired, forgotten) = readable_peers();
+        let (a, b) = (paired.0.to_string(), forgotten.0.to_string());
+        let mut ds = listed(&[&a, &b, &"typo".to_owned()]);
+        let before = ds.clone();
+        let peers = [Peer {
+            id: paired,
+            label: "Laptop".into(),
+            last_seen: None,
+            link: Link::Lan,
+            storage: None,
+        }];
+        ds.keep_paired(&peers);
+        assert_ne!(ds, before, "changed: saved");
+        let kept = [a.clone(), "typo".to_owned()];
+        assert_eq!(
+            (ds.auto_accept.as_slice(), ds.sync.as_slice()),
+            (&kept[..], &kept[..])
+        );
+        assert_eq!(ds.search, kept);
+        let again = ds.clone();
+        ds.keep_paired(&peers);
+        assert_eq!(ds, again, "nothing more to save");
+    }
+
+    #[test]
+    fn failed_peer_list_prunes_nothing() {
+        let (a, b) = readable_peers();
+        let (a, b) = (a.0.to_string(), b.0.to_string());
+        let dir = VPath::local(std::env::temp_dir());
+        let router = Arc::new(Router::new());
+        let mut state = crate::state::AppState::new(egui::Context::default(), router, dir);
+        state.settings.devices = listed(&[&a, &b]);
+        let before = state.settings.devices.clone();
+        state.devices_msg(DevMsg::Remote(Err("keel-daemon: connection lost".into())));
+        // No node (Devices off or still opening): its empty peer list is not a list.
+        state.devices_tick();
+        assert!(state.devices.peers.is_empty());
+        assert_eq!(state.settings.devices, before);
     }
 
     #[test]
