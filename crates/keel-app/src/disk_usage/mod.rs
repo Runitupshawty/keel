@@ -182,6 +182,8 @@ pub struct DuSettings {
     pub exclude_path_regex: String,
     pub older_than_days: String,
     pub newer_than_days: String,
+    /// Scans run at background CPU and disk priority (`ScanOptions::low_priority`).
+    pub low_priority: bool,
 }
 
 impl Default for DuSettings {
@@ -215,6 +217,7 @@ impl Default for DuSettings {
             exclude_path_regex: String::new(),
             older_than_days: String::new(),
             newer_than_days: String::new(),
+            low_priority: true,
         }
     }
 }
@@ -270,6 +273,7 @@ impl DuSettings {
             follow_mount_points: self.follow_mount_points,
             exclude_reparse_points: self.exclude_links,
             filters: self.scan_filters().unwrap_or_default(),
+            low_priority: self.low_priority,
             ..ScanOptions::default()
         }
     }

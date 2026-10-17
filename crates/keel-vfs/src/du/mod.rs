@@ -34,6 +34,7 @@ mod export_tests;
 mod file;
 pub(crate) mod filter;
 pub mod mtp;
+mod priority;
 pub mod report;
 mod sys;
 #[cfg(test)]
@@ -306,6 +307,8 @@ pub struct ScanOptions {
     /// flagged [`flag::INCOMPLETE`] and [`ScanInfo::timed_out`] is set); 0: no limit.
     /// Devices list slowly (one request per item), so a full phone can take minutes.
     pub device_time_limit_secs: u64,
+    /// The walker threads run at background CPU and I/O priority (off by default).
+    pub low_priority: bool,
 }
 
 impl Default for ScanOptions {
@@ -320,6 +323,7 @@ impl Default for ScanOptions {
             threads: 0,
             free_and_unknown: true,
             device_time_limit_secs: 30 * 60,
+            low_priority: false,
         }
     }
 }

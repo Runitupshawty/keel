@@ -631,6 +631,7 @@ fn du_scan_options(a: &DuArgs) -> keel_vfs::du::ScanOptions {
             exclude_hidden: a.no_hidden,
             exclude_system: a.no_system,
         },
+        low_priority: a.low_priority,
         ..du::ScanOptions::default()
     }
 }

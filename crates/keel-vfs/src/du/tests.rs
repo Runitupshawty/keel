@@ -108,6 +108,26 @@ fn totals_counts_extensions_and_paths() {
 }
 
 #[test]
+fn a_low_priority_scan_gives_the_same_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("a/one.txt"), 1);
+    write(&root.join("a/b/two.txt"), 22);
+    write(&root.join("top.bin"), 333);
+    let low = ScanOptions {
+        low_priority: true,
+        ..ScanOptions::default()
+    };
+    let (n, l) = (scan_default(root), scan_with(root, &low));
+    let (n, l) = (n.node(TOP), l.node(TOP));
+    assert_eq!(
+        (n.size, n.files, n.folders, n.items),
+        (l.size, l.files, l.folders, l.items)
+    );
+    assert_eq!((l.size, l.files), (356, 3));
+}
+
+#[test]
 fn several_roots_make_one_tree() {
     let (x, y) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     write(&x.path().join("one"), 10);
