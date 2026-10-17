@@ -88,7 +88,7 @@ fn front_tags(front: &str, tags: &mut Tags) {
         {
             continue;
         }
-        let value = value.trim();
+        let value = strip_comment(value).trim();
         if let Some(inner) = value.strip_prefix('[') {
             inner
                 .trim_end_matches(']')
@@ -102,7 +102,7 @@ fn front_tags(front: &str, tags: &mut Tags) {
             // A block list: `- a` lines (indented or not) until the next key.
             while let Some(item) = lines.peek().map(|l| l.trim_start()) {
                 if let Some(v) = item.strip_prefix('-') {
-                    tags.add(v);
+                    tags.add(strip_comment(v));
                 } else if !item.is_empty() {
                     break;
                 }
@@ -110,6 +110,27 @@ fn front_tags(front: &str, tags: &mut Tags) {
             }
         }
     }
+}
+
+/// `value` without a YAML comment: a `#` at the start or after whitespace, outside quotes.
+fn strip_comment(value: &str) -> &str {
+    let mut quote = None;
+    let mut prev = ' ';
+    for (i, c) in value.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'')
+                && (prev.is_whitespace() || matches!(prev, '[' | ',')) =>
+            {
+                quote = Some(c)
+            }
+            None if c == '#' && prev.is_whitespace() => return &value[..i],
+            None => {}
+        }
+        prev = c;
+    }
+    value
 }
 
 fn body_tags(body: &str, tags: &mut Tags) {
@@ -154,6 +175,14 @@ fn line_tags(line: &str, tags: &mut Tags) {
                 }
                 i = end.unwrap_or(i + run);
             }
+            '[' if chars.get(i + 1) == Some(&'[') => {
+                // A wiki link (`[[Note#Heading]]`, `[[Note|#x]]`) to `]]`; unclosed is text.
+                i = close(&chars, i + 2, &[']', ']']).unwrap_or(i + 2);
+            }
+            ']' if chars.get(i + 1) == Some(&'(') => {
+                // A Markdown link target (`[t](page.md#a)`) to `)`; unclosed is text.
+                i = close(&chars, i + 2, &[')']).unwrap_or(i + 2);
+            }
             '#' => {
                 // `page#anchor`, `##` and `&#38;` are not tags; `(#tag)` and `, #tag` are.
                 let after_word = i > 0 && {
@@ -171,6 +200,15 @@ fn line_tags(line: &str, tags: &mut Tags) {
             _ => i += 1,
         }
     }
+}
+
+/// The index just past the first `end` at or after `from`.
+fn close(chars: &[char], from: usize, end: &[char]) -> Option<usize> {
+    chars
+        .get(from..)?
+        .windows(end.len())
+        .position(|w| w == end)
+        .map(|p| from + p + end.len())
 }
 
 #[cfg(test)]
@@ -201,6 +239,29 @@ mod tests {
         assert_eq!(note_tags(note), ["real", "paren", "comma", "after"]);
         // An unclosed backtick is text.
         assert_eq!(note_tags("a ` #tick"), ["tick"]);
+    }
+
+    #[test]
+    fn wiki_and_markdown_links_are_not_tags() {
+        let note = "[[#Heading]] [[Note#Heading]] [[Note|#x]] [[Note#^block]] #real\n\
+                    [text](#section) [t](page.md#a) [label] #tag (#paren)";
+        assert_eq!(note_tags(note), ["real", "tag", "paren"]);
+        // Unclosed links are text.
+        assert_eq!(note_tags("[[ #open"), ["open"]);
+        assert_eq!(note_tags("[t]( #open2"), ["open2"]);
+    }
+
+    #[test]
+    fn frontmatter_comments_are_not_tags() {
+        assert_eq!(note_tags("---\ntags: work # old\n---\n"), ["work"]);
+        assert_eq!(note_tags("---\ntags: [a, b] # x\n---\n"), ["a", "b"]);
+        assert_eq!(note_tags("---\ntags: \"#quoted\"\n---\n"), ["quoted"]);
+        assert_eq!(note_tags("---\ntags: [a, '#b']\n---\n"), ["a", "b"]);
+        assert_eq!(
+            note_tags("---\ntags:\n  - a # note\n  - c\n---\n"),
+            ["a", "c"]
+        );
+        assert!(note_tags("---\ntags: # none\n---\n").is_empty());
     }
 
     #[test]
