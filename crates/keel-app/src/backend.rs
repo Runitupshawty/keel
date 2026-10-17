@@ -640,6 +640,27 @@ impl LibraryBackend {
         }
     }
 
+    /// Up to `max` (at most 500) of paired device `device`'s files matching `text` in the
+    /// library's query language, on `node://` paths (the daemon's `devices.search`), and
+    /// whether more matched.
+    pub fn search_device(
+        &self,
+        device: &str,
+        text: &str,
+        max: usize,
+    ) -> Result<(Vec<keel_search::Hit>, bool)> {
+        match self {
+            LibraryBackend::InProcess(_) => {
+                bail!("{}", crate::i18n::tr("state.device_search_needs_daemon"))
+            }
+            LibraryBackend::Daemon(r) => {
+                let params = json!({"device": device, "text": text, "max": max.min(500)});
+                let res: api::DeviceSearchResult = r.call("devices.search", params)?;
+                Ok((device_hits(res.hits), res.truncated))
+            }
+        }
+    }
+
     /// The real path of a `library://` path, or why it cannot be reached now.
     pub fn resolve(&self, source: &str, rel: &str) -> Result<VPath> {
         let (label, root, status) = match self {
@@ -1632,6 +1653,22 @@ fn local_time(t: std::time::SystemTime) -> String {
 }
 
 /// An API path: a URI, else a local path.
+/// `devices.search` hits as search hits; a hit whose url is not a `node://` path is skipped.
+pub fn device_hits(hits: Vec<api::DeviceSearchHit>) -> Vec<keel_search::Hit> {
+    (hits.into_iter())
+        .filter_map(|h| {
+            let path = VPath::parse(&h.url).ok().filter(|p| p.scheme == "node")?;
+            Some(keel_search::Hit {
+                path,
+                is_dir: h.is_dir,
+                size: h.size,
+                modified: crate::library::entry_of_time(h.modified),
+                snippet: None,
+            })
+        })
+        .collect()
+}
+
 pub fn vpath_of(s: &str) -> VPath {
     match s.contains("://") {
         true => VPath::parse(s).unwrap_or_else(|_| VPath::local(s)),
