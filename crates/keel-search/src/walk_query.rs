@@ -67,6 +67,9 @@ impl keel_query::Props for FsRow {
         self.path_str
             .get_or_init(|| self.path.to_string_lossy().into_owned())
     }
+    fn os_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
     fn is_dir(&self) -> bool {
         // A link counts as what it points at.
         self.meta().is_some_and(|m| m.is_dir)
@@ -263,6 +266,25 @@ mod tests {
         let root = tree("size");
         assert_eq!(names(&root, "ext:txt size:>1kb", false), ["b.txt"]);
         assert_eq!(names(&root, "ext:pdf", false), ["c.pdf"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_query_on_a_walk_still_finds_text() {
+        let root = tree("content");
+        std::fs::write(root.join("sub").join("n.txt"), b"a needle here").unwrap();
+        assert_eq!(names(&root, "content:needle", false), ["n.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn content_reads_a_non_utf8_name_through_its_real_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tree("nonutf8");
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(root.join(name), b"a needle here").unwrap();
+        assert_eq!(names(&root, "content:needle", false), ["caf\u{FFFD}.txt"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

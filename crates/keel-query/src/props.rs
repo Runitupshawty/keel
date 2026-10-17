@@ -102,6 +102,11 @@ pub trait Props {
     fn name(&self) -> &str;
     /// The full path, with the platform's separators.
     fn path(&self) -> &str;
+    /// The real OS path when the source has one; [`path`](Props::path) may be a lossy UTF-8
+    /// copy of it. Content functions open this path when given.
+    fn os_path(&self) -> Option<&std::path::Path> {
+        None
+    }
     fn is_dir(&self) -> bool;
     /// Size in bytes (folders: the total of what is below, when the source keeps it).
     fn size(&self) -> Option<u64>;

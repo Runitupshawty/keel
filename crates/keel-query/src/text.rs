@@ -319,13 +319,25 @@ const CONTENT_MAX_BYTES: u64 = 256 << 20;
 /// placeholders (files whose data is not on this machine: opening one downloads it) and files
 /// over [`CONTENT_MAX_BYTES`] never match and are never opened; a file that grows past that
 /// while it is read stops matching at the cap.
-pub(crate) fn file_contains(path: &str, enc: Encoding, needle: &str, fold: Fold) -> bool {
+pub(crate) fn file_contains(
+    os_path: Option<&std::path::Path>,
+    path: &str,
+    enc: Encoding,
+    needle: &str,
+    fold: Fold,
+) -> bool {
     // shortcut: the path can become a FIFO between `metadata` and `open` (the open would then
     // block); opening with O_NONBLOCK and checking the handle closes that, upgrade if a source
     // hands over paths an attacker can swap.
-    // shortcut: `path` is the lossy UTF-8 path keel-query sees, so a file whose name is not
-    // valid Unicode is not found here (the audit's lossy-path / os_path finding); pass the OS
-    // path through Props when such names must be searchable.
+    let path = match os_path {
+        Some(p) => p,
+        // A U+FFFD in the string may be a lossy conversion of a name that is not valid
+        // Unicode: opening it could read a different file literally named with U+FFFD.
+        // shortcut: so a row without an OS path whose real name holds U+FFFD (index rows) is
+        // skipped; upgrade by giving that source an os_path.
+        None if path.contains('\u{FFFD}') => return false,
+        None => std::path::Path::new(path),
+    };
     let Ok(m) = std::fs::metadata(path) else {
         return false;
     };
