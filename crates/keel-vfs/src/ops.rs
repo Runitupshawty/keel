@@ -1,3 +1,4 @@
+use crate::fold::fold_key;
 use crate::local::long;
 use crate::sys;
 use anyhow::{Context, Result};
@@ -2702,22 +2703,6 @@ fn skip_older_copy(
         return Ok(true);
     }
     Ok(false)
-}
-
-/// The key two extracted names share when they are one file on the destination disk:
-/// case- and accent-blind on macOS and Windows (README / readme, NFC / NFD), exact elsewhere.
-/// shortcut: also folds names that differ only by accent (resume / résumé), which then keep
-/// both with a rename; use real Unicode normalisation if that ever matters.
-fn fold_key(name: &str) -> String {
-    if cfg!(any(windows, target_os = "macos")) {
-        name.chars()
-            .filter(|c| !crate::fold::is_combining(*c))
-            .map(crate::fold::strip_accent)
-            .flat_map(char::to_lowercase)
-            .collect()
-    } else {
-        name.to_owned()
-    }
 }
 
 /// Opens the archive (fetching or materialising it when it is not a local file) and picks
