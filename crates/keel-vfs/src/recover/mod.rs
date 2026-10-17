@@ -65,6 +65,8 @@ pub enum RecoverError {
     NeedsAdmin(&'static str),
     #[error("the destination is on the volume being recovered from; choose a folder on another drive (writing there could overwrite the deleted data)")]
     SameVolume,
+    #[error("the destination is a FUSE mount and could be the drive being recovered; choose a folder on another drive")]
+    FuseDestination,
     #[error("{0}")]
     Unrecoverable(String),
     #[error(transparent)]
@@ -427,23 +429,33 @@ pub fn read_data<R: Read + Seek, W: Write>(r: &mut R, c: &Candidate, out: &mut W
 }
 
 /// Fails with [`RecoverError::SameVolume`] when the folder `dest` is on the `source`
-/// volume, or on a loop device or virtual disk whose backing file is there.
-pub fn check_destination(source: VolumeId, dest: &Path) -> Result<()> {
-    dest::DestDir::open(dest, source).map(drop)
+/// volume, or on a loop device or virtual disk whose backing file is there, and with
+/// [`RecoverError::FuseDestination`] when `device` (the source is a drive, not an image
+/// file) and `dest` is on a FUSE mount, which could be serving that drive.
+pub fn check_destination(source: VolumeId, device: bool, dest: &Path) -> Result<()> {
+    dest::DestDir::open(dest, source, device).map(drop)
+}
+
+/// Whether the folder `dir` is on a FUSE mount, whose device number does not name the
+/// drive behind it (unknown counts as yes).
+pub fn is_fuse(dir: &Path) -> bool {
+    dest::is_fuse(dir)
 }
 
 /// Restores `c` from the volume `r` (whose id is `source`) into the existing folder
 /// `dest_dir` on another volume: a new file named after it (`name (2).ext` when the name is
-/// taken) with its modified time. Never writes to the source volume: the folder is opened
+/// taken) with its modified time. `device`: the source is a drive or device, not an image
+/// file (see [`check_destination`]). Never writes to the source volume: the folder is opened
 /// once, its volume checked on that handle, and the file created relative to it, so a
 /// junction or link swapped in after the check cannot redirect the create.
 pub fn restore<R: Read + Seek>(
     r: &mut R,
     source: VolumeId,
+    device: bool,
     c: &Candidate,
     dest_dir: &Path,
 ) -> Result<PathBuf> {
-    let dir = dest::DestDir::open(dest_dir, source)?;
+    let dir = dest::DestDir::open(dest_dir, source, device)?;
     let (name, path, file) = dir.create_free(&safe_file_name(&c.name))?;
     let written = (|| -> Result<()> {
         let mut out = io::BufWriter::new(&file);

@@ -638,7 +638,7 @@ fn restore_refuses_the_source_volume() {
     let (s, mut r, _) = ntfs_with_deleted_file();
     let dest = tempfile::tempdir().unwrap();
     let same = volume_of(dest.path()).unwrap();
-    let err = restore(&mut r, same, &s.candidates[0], dest.path()).unwrap_err();
+    let err = restore(&mut r, same, false, &s.candidates[0], dest.path()).unwrap_err();
     assert!(matches!(err, RecoverError::SameVolume), "{err}");
     assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
 
@@ -652,7 +652,7 @@ fn restore_refuses_the_source_volume() {
     let s = scan(src.reader()).unwrap();
     assert_eq!(s.candidates.len(), 1);
     let id = src.id;
-    let err = restore(src.reader(), id, &s.candidates[0], dest.path()).unwrap_err();
+    let err = restore(src.reader(), id, false, &s.candidates[0], dest.path()).unwrap_err();
     assert!(matches!(err, RecoverError::SameVolume));
     assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
     let err = Source::open(img_dir.path().to_str().unwrap())
@@ -668,7 +668,7 @@ fn restore_writes_to_another_volume() {
     // A volume id no real volume has: stands for the source being elsewhere.
     let elsewhere = VolumeId(u64::MAX);
     let c = &s.candidates[0];
-    let first = restore(&mut r, elsewhere, c, dest.path()).unwrap();
+    let first = restore(&mut r, elsewhere, false, c, dest.path()).unwrap();
     assert_eq!(first, dest.path().join("report_final_.txt"));
     assert_eq!(std::fs::read(&first).unwrap(), data);
     let modified = std::fs::metadata(&first).unwrap().modified().unwrap();
@@ -676,12 +676,12 @@ fn restore_writes_to_another_volume() {
         modified,
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(WHEN as u64)
     );
-    let second = restore(&mut r, elsewhere, c, dest.path()).unwrap();
+    let second = restore(&mut r, elsewhere, false, c, dest.path()).unwrap();
     assert_eq!(second, dest.path().join("report_final_ (2).txt"));
 
     // Data the volume no longer holds: no file is left behind.
     let mut short = Cursor::new(r.get_ref()[..40 * 1024].to_vec());
-    let err = restore(&mut short, elsewhere, c, dest.path()).unwrap_err();
+    let err = restore(&mut short, elsewhere, false, c, dest.path()).unwrap_err();
     assert!(matches!(err, RecoverError::Unrecoverable(_)), "{err}");
     assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 2);
 }

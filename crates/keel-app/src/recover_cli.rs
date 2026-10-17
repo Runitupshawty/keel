@@ -169,12 +169,11 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|p| p.is_dir())
 }
 
-/// Whether a file at `path` would be written on the `source` volume (unknown counts as
-/// yes).
+/// Whether a file at `path` could be written on the `source` drive (unknown counts as
+/// yes). A FUSE mount counts too: its device number hides the drive it serves.
 fn on_volume(path: &Path, source: VolumeId) -> bool {
     existing_ancestor(path)
-        .and_then(|d| recover::volume_of(d).ok())
-        .is_none_or(|v| v == source)
+        .is_none_or(|d| recover::volume_of(d).map_or(true, |v| v == source) || recover::is_fuse(d))
 }
 
 /// Where to save a scan of `source`: `--save`, else the first default place not on it.
@@ -522,7 +521,7 @@ fn restore(ids: &[usize], to: &Path, from: Option<&Path>, json: bool) -> Result<
             saved.source
         )));
     }
-    recover::check_destination(src.id, to)?;
+    recover::check_destination(src.id, src.device, to)?;
     // The saved list only names the files: where their data is comes from reading the
     // volume again here, so an edited list can only pick files that are really there.
     if !json {
@@ -558,8 +557,8 @@ fn restore(ids: &[usize], to: &Path, from: Option<&Path>, json: bool) -> Result<
             done.push(json!({ "id": id, "error": why }));
             continue;
         };
-        let source = src.id;
-        match recover::restore(src.reader(), source, c, to) {
+        let (source, device) = (src.id, src.device);
+        match recover::restore(src.reader(), source, device, c, to) {
             Ok(path) => {
                 if !json {
                     println!(
@@ -580,7 +579,9 @@ fn restore(ids: &[usize], to: &Path, from: Option<&Path>, json: bool) -> Result<
                 }
                 done.push(json!({ "id": id, "path": path, "confidence": c.confidence }));
             }
-            Err(e @ RecoverError::SameVolume) => return Err(e.into()),
+            Err(e @ (RecoverError::SameVolume | RecoverError::FuseDestination)) => {
+                return Err(e.into())
+            }
             Err(e) => {
                 failed = true;
                 eprintln!("keel: {}: {}", shown(&fresh.path(c)), shown(&e.to_string()));

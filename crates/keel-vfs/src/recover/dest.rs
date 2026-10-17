@@ -4,6 +4,8 @@
 //! create. A junction or symlink swapped in for the folder or any folder above it after the
 //! check changes nothing: the handle still names the folder that was checked, and on
 //! Windows it is held without delete sharing, so that folder cannot be renamed away.
+//! A FUSE mount is refused when the source is a drive: its device number is the FUSE
+//! connection's, not the disk's, so it could be the very drive being recovered.
 
 use super::source::volume_of_file;
 use super::{cut, name_len, split_ext, RecoverError, Result, VolumeId};
@@ -18,11 +20,14 @@ pub(crate) struct DestDir {
 
 impl DestDir {
     /// Opens the folder `dir`; refused with [`RecoverError::SameVolume`] when it is on
-    /// `source`, or on a loop device or virtual disk whose backing file is there.
-    pub fn open(dir: &Path, source: VolumeId) -> Result<Self> {
+    /// `source`, or on a loop device or virtual disk whose backing file is there, and with
+    /// [`RecoverError::FuseDestination`] when it is on a FUSE mount and `device` (the
+    /// source is a drive or device, not an image file).
+    pub fn open(dir: &Path, source: VolumeId, device: bool) -> Result<Self> {
         let handle = sys::open_dir(dir)?;
-        if volume_of_file(&handle)? == source || sys::backed_on(&handle, source) {
-            return Err(RecoverError::SameVolume);
+        let same = volume_of_file(&handle)? == source || sys::backed_on(&handle, source);
+        if let Some(e) = refusal(same, device && sys::fuse(&handle), device) {
+            return Err(e);
         }
         Ok(Self {
             path: dir.to_owned(),
@@ -62,6 +67,24 @@ impl DestDir {
     pub fn remove(&self, name: &str, file: File) {
         sys::remove(&self.handle, name, file);
     }
+}
+
+/// Why a restore into a folder is refused: it is on the source volume (`same`, by device
+/// number or backing file), or on a FUSE mount while the source is a drive, which the
+/// mount could be serving. An image file cannot be the volume under a mount.
+fn refusal(same: bool, fuse: bool, device_source: bool) -> Option<RecoverError> {
+    if same {
+        Some(RecoverError::SameVolume)
+    } else if fuse && device_source {
+        Some(RecoverError::FuseDestination)
+    } else {
+        None
+    }
+}
+
+/// Whether the folder `dir` is on a FUSE mount (unknown counts as yes).
+pub(crate) fn is_fuse(dir: &Path) -> bool {
+    sys::open_dir(dir).map_or(true, |d| sys::fuse(&d))
 }
 
 fn too_long(e: &io::Error) -> bool {
@@ -113,6 +136,45 @@ mod sys {
             // SAFETY: as in `create_new`.
             unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
         }
+    }
+
+    /// Whether the folder is on a FUSE mount (ntfs-3g, exfat-fuse, macFUSE); a failed
+    /// `fstatfs` counts as yes.
+    pub fn fuse(dir: &File) -> bool {
+        // SAFETY: a zeroed statfs is a valid out-buffer for fstatfs.
+        let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: a descriptor owned by `dir` and a local buffer, both alive for the call.
+        if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut s) } != 0 {
+            return true;
+        }
+        is_fuse_stat(&s)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[allow(clippy::unnecessary_cast)]
+    fn is_fuse_stat(s: &libc::statfs) -> bool {
+        // FUSE_SUPER_MAGIC (fuse and fuseblk); f_type's width differs by platform.
+        s.f_type as i64 == 0x6573_5546
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    fn is_fuse_stat(s: &libc::statfs) -> bool {
+        // SAFETY: f_fstypename is a NUL-terminated name inside the buffer fstatfs filled.
+        let name = unsafe { std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr()) };
+        let name = name.to_bytes();
+        [&b"macfuse"[..], b"osxfuse", b"fuse"]
+            .iter()
+            .any(|p| name.starts_with(p))
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    fn is_fuse_stat(_: &libc::statfs) -> bool {
+        false
     }
 
     /// Whether the folder's volume is a loop device whose backing file (or that file's
@@ -279,6 +341,10 @@ mod sys {
         };
     }
 
+    pub fn fuse(_: &File) -> bool {
+        false
+    }
+
     /// Whether the folder's volume is a virtual disk (VHD, VHDX) whose file, or the file of
     /// a disk it sits in, is on `source`.
     pub fn backed_on(dir: &File, source: VolumeId) -> bool {
@@ -390,6 +456,10 @@ mod sys {
 
     pub fn remove(_: &File, _: &str, _: File) {}
 
+    pub fn fuse(_: &File) -> bool {
+        false
+    }
+
     pub fn backed_on(_: &File, _: VolumeId) -> bool {
         false
     }
@@ -425,7 +495,7 @@ mod tests {
     #[test]
     fn create_free_picks_a_new_name_and_remove_takes_it_back() {
         let dir = tempfile::tempdir().unwrap();
-        let d = DestDir::open(dir.path(), VolumeId(u64::MAX)).unwrap();
+        let d = DestDir::open(dir.path(), VolumeId(u64::MAX), true).unwrap();
         let (name, path, file) = d.create_free("a.txt").unwrap();
         assert_eq!(
             (name.as_str(), path.clone()),
@@ -441,15 +511,45 @@ mod tests {
         // The folder's own volume is refused.
         let own = crate::recover::volume_of(dir.path()).unwrap();
         assert!(matches!(
-            DestDir::open(dir.path(), own),
+            DestDir::open(dir.path(), own, false),
             Err(RecoverError::SameVolume)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_folder_is_not_fuse() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_fuse(dir.path()));
+        assert!(!sys::fuse(&sys::open_dir(dir.path()).unwrap()));
+    }
+
+    #[test]
+    fn a_fuse_destination_is_refused_for_a_device_source() {
+        assert!(matches!(
+            refusal(false, true, true),
+            Some(RecoverError::FuseDestination)
+        ));
+        assert!(matches!(
+            refusal(true, true, true),
+            Some(RecoverError::SameVolume)
+        ));
+    }
+
+    #[test]
+    fn a_fuse_destination_is_fine_for_an_image_source() {
+        assert!(refusal(false, true, false).is_none());
+        assert!(refusal(false, false, true).is_none());
+        assert!(matches!(
+            refusal(true, false, false),
+            Some(RecoverError::SameVolume)
         ));
     }
 
     #[test]
     fn create_free_keeps_numbered_names_within_255_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let d = DestDir::open(dir.path(), VolumeId(u64::MAX)).unwrap();
+        let d = DestDir::open(dir.path(), VolumeId(u64::MAX), true).unwrap();
         // 254 bytes: fits, but ` (2)` on top would not.
         let name = format!("{}.jpg", "a".repeat(250));
         let (first, ..) = d.create_free(&name).unwrap();
