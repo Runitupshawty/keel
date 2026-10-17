@@ -1472,7 +1472,9 @@ fn image(cmd: ImageCmd, json: bool) -> i32 {
 /// `keel video convert`: options the format ignores are refused before anything is
 /// written, then each file is converted on its own, as `keel image convert` does.
 fn video(cmd: VideoCmd, json: bool) -> i32 {
-    use crate::video_convert::{takes_crop, takes_even_volume, Edit, Format, Trim};
+    use crate::video_convert::{
+        takes_crop, takes_even_volume, takes_speed, Edit, Format, Speed, Trim,
+    };
     match cmd {
         VideoCmd::Join { files } => video_join(&files, json),
         VideoCmd::Convert {
@@ -1486,6 +1488,7 @@ fn video(cmd: VideoCmd, json: bool) -> i32 {
             crop,
             mute,
             even_volume,
+            speed,
         } => {
             let format = to.format();
             let name = format.extension();
@@ -1497,6 +1500,7 @@ fn video(cmd: VideoCmd, json: bool) -> i32 {
                 (end.is_some() && format == Format::Png, "--end"),
                 (crop.is_some() && !takes_crop(format), "--crop"),
                 (even_volume && !takes_even_volume(format), "--even-volume"),
+                (speed != Speed::Normal && !takes_speed(format), "--speed"),
                 (
                     mute && !matches!(format, Format::Mp4 | Format::Webm | Format::Mkv),
                     "--mute",
@@ -1529,6 +1533,7 @@ fn video(cmd: VideoCmd, json: bool) -> i32 {
                 mute,
                 even_volume,
                 crop: crop.unwrap_or_default(),
+                speed,
             };
             // Never set: Ctrl-C ends the process (see `VideoCmd::Convert`).
             let never = std::sync::atomic::AtomicBool::new(false);

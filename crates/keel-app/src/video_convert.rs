@@ -219,6 +219,58 @@ impl Quality {
     }
 }
 
+/// How fast the result plays; the sound keeps its pitch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Speed {
+    #[default]
+    #[value(name = "1")]
+    Normal,
+    #[value(name = "0.5")]
+    Half,
+    #[value(name = "1.5")]
+    OneAndHalf,
+    #[value(name = "2")]
+    Double,
+}
+
+impl Speed {
+    pub const ALL: [Self; 4] = [Self::Half, Self::Normal, Self::OneAndHalf, Self::Double];
+
+    /// How many times faster than the original the result plays.
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::Normal => 1.0,
+            Self::Half => 0.5,
+            Self::OneAndHalf => 1.5,
+            Self::Double => 2.0,
+        }
+    }
+
+    /// The dialog's name for the speed, in the interface language.
+    pub fn label(self) -> &'static str {
+        tr(match self {
+            Self::Normal => "video_convert.speed_normal",
+            Self::Half => "video_convert.speed_half",
+            Self::OneAndHalf => "video_convert.speed_one_and_half",
+            Self::Double => "video_convert.speed_double",
+        })
+    }
+}
+
+/// Whether `format` re-encodes, so the speed applies (MKV only copies, PNG is one frame).
+pub fn takes_speed(format: Format) -> bool {
+    !matches!(format, Format::Mkv | Format::Png)
+}
+
+/// `edit`'s speed as `format` takes it.
+fn speed(format: Format, edit: Edit) -> Speed {
+    if takes_speed(format) {
+        edit.speed
+    } else {
+        Speed::Normal
+    }
+}
+
 /// Edits to the picture and sound of MP4, WebM and GIF outputs (MKV takes only the mute);
 /// audio formats take only the quality (M4A, MP3 and Opus) and the even volume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,6 +283,8 @@ pub struct Edit {
     pub even_volume: bool,
     /// A centred cut to a shape; only formats that re-encode the picture take it.
     pub crop: Crop,
+    /// Faster or slower playback; formats that re-encode take it.
+    pub speed: Speed,
 }
 
 /// Whether `format` re-encodes the picture, so the crop applies to it (MKV only copies).
@@ -305,11 +359,20 @@ pub fn args(
         a.extend(["-ss".into(), secs(start).into()]);
     }
     a.extend(["-i".into(), input.into()]);
+    let k = speed(format, edit).factor();
     // A PNG is one frame: the end does not apply.
     if let Some(end) = trim.end_ms.filter(|_| format != Format::Png) {
         let length = end.saturating_sub(trim.start_ms.unwrap_or(0));
+        // An output -t counts output time, which the speed shortens or stretches.
+        let length = (length as f64 / k).round() as u64;
         a.extend(["-t".into(), secs(length).into()]);
     }
+    // Rust formats floats with '.' in every locale: "0.5", "1.5", "2".
+    let setpts = if k == 1.0 {
+        String::new()
+    } else {
+        format!("setpts=PTS/{k},")
+    };
     if format == Format::Png {
         // PNG takes any size: no even rounding, and no filter at all when nothing changes.
         let scale = max_height.map(|h| format!("scale=-1:'min({h},ih)'"));
@@ -333,10 +396,13 @@ pub fn args(
         a.push("-vf".into());
         a.push(if format == Format::Gif {
             // One palette made from the whole clip keeps GIF colours close to the original.
-            format!("fps=10,{scale}:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse")
-                .into()
+            // The speed goes before fps=10, so a faster GIF keeps 10 frames a second.
+            format!(
+                "{setpts}fps=10,{scale}:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
+            )
+            .into()
         } else {
-            scale.into()
+            format!("{scale},{setpts}").trim_end_matches(',').into()
         });
     }
     // Encoder levels for libx264 -crf, mpeg4 -q:v and libvpx-vp9 -crf; lower is better.
@@ -439,18 +505,22 @@ pub fn args(
     } else {
         a.extend(rest.iter().map(OsString::from));
     }
-    if edit.even_volume && takes_even_volume(format) && !mutes(format, edit) {
-        // shortcut: single-pass loudnorm, and 44.1 kHz sources become 48 kHz (loudnorm
-        // resamples to 192 kHz); a two-pass measure or keeping the source rate is the upgrade.
-        // loudnorm emits sound under 3 s as one frame, over FLAC's 65535-sample block limit,
-        // so asetnsamples splits it into 4608-sample frames.
-        a.extend(
-            [
-                "-af",
-                "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,asetnsamples=n=4608:p=0",
-            ]
-            .map(OsString::from),
-        );
+    // The formats that take the even volume are the ones that re-encode sound.
+    if takes_even_volume(format) && !mutes(format, edit) {
+        let mut af = Vec::new();
+        if k != 1.0 {
+            af.push(format!("atempo={k}"));
+        }
+        if edit.even_volume {
+            // shortcut: single-pass loudnorm, and 44.1 kHz sources become 48 kHz (loudnorm
+            // resamples to 192 kHz); a two-pass measure or keeping the source rate is the upgrade.
+            // loudnorm emits sound under 3 s as one frame, over FLAC's 65535-sample block limit,
+            // so asetnsamples splits it into 4608-sample frames.
+            af.push("loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,asetnsamples=n=4608:p=0".into());
+        }
+        if !af.is_empty() {
+            a.extend(["-af".into(), af.join(",").into()]);
+        }
     }
     if format == Format::Mkv {
         a.extend(mkv_stream_fixes(trim, remux));
@@ -811,6 +881,17 @@ pub fn ui(ui: &mut egui::Ui, d: &mut ConvertDialog, cancel: &mut bool) -> Option
         )
         .on_hover_text(tr("video_convert.even_volume_hover"));
     }
+    if takes_speed(d.format) {
+        egui::ComboBox::from_label(tr("video_convert.speed"))
+            .selected_text(d.edit.speed.label())
+            .show_ui(ui, |ui| {
+                for s in Speed::ALL {
+                    ui.selectable_value(&mut d.edit.speed, s, s.label());
+                }
+            })
+            .response
+            .on_hover_text(tr("video_convert.speed_hover"));
+    }
     let hover = match d.format {
         Format::Mkv => format!(
             "{}\n{}",
@@ -961,10 +1042,10 @@ pub fn run(
             let streams = probed.streams;
             let probed = probed.duration;
             let start = trim.start_ms.unwrap_or(0) as f64 / 1000.0;
-            // The trimmed length, which ffmpeg's out_time counts up to.
+            // The trimmed length at the chosen speed, which ffmpeg's out_time counts up to.
             let total = probed.map(|d| {
                 let end = trim.end_ms.map_or(d, |e| d.min(e as f64 / 1000.0));
-                (end - start).max(0.001)
+                (end - start).max(0.001) / speed(format, edit).factor()
             });
             let late = || anyhow::anyhow!("{}", tr("tool_jobs.trim_after_end"));
             if probed.is_some_and(|d| start >= d) {
@@ -2133,6 +2214,223 @@ mod tests {
     }
 
     #[test]
+    fn speed_adds_setpts_and_atempo() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let double = Edit {
+            speed: Speed::Double,
+            ..Edit::default()
+        };
+        let value = |a: &[String], flag: &str| {
+            a.iter()
+                .position(|s| s == flag)
+                .map(|n| a[n + 1].clone())
+                .unwrap_or_else(|| panic!("no {flag} in {a:?}"))
+        };
+        let mp4 = strings(args(
+            true,
+            Format::Mp4,
+            Some(720),
+            Trim::default(),
+            double,
+            i,
+            o,
+            &[],
+        ));
+        assert_eq!(
+            value(&mp4, "-vf"),
+            "scale=-2:'min(720,trunc(ih/2)*2)',setpts=PTS/2"
+        );
+        assert_eq!(value(&mp4, "-af"), "atempo=2");
+        let half = Edit {
+            speed: Speed::Half,
+            ..Edit::default()
+        };
+        let webm = strings(args(
+            true,
+            Format::Webm,
+            None,
+            Trim::default(),
+            half,
+            i,
+            o,
+            &[],
+        ));
+        assert!(value(&webm, "-vf").ends_with(",setpts=PTS/0.5"), "{webm:?}");
+        assert_eq!(value(&webm, "-af"), "atempo=0.5");
+        let faster = Edit {
+            speed: Speed::OneAndHalf,
+            ..Edit::default()
+        };
+        let mp3 = strings(args(
+            true,
+            Format::Mp3,
+            None,
+            Trim::default(),
+            faster,
+            i,
+            o,
+            &[],
+        ));
+        assert_eq!(value(&mp3, "-af"), "atempo=1.5");
+        assert!(!mp3.contains(&"-vf".into()), "{mp3:?}");
+        // GIF has no sound; the speed comes before the palette steps.
+        let gif = strings(args(
+            true,
+            Format::Gif,
+            None,
+            Trim::default(),
+            double,
+            i,
+            o,
+            &[],
+        ));
+        let vf = value(&gif, "-vf");
+        assert!(vf.starts_with("setpts=PTS/2,fps=10,"), "{vf}");
+        assert!(
+            vf.find("setpts").unwrap() < vf.find("palettegen").unwrap(),
+            "{vf}"
+        );
+        assert!(!gif.contains(&"-af".into()), "{gif:?}");
+        // The mute drops the sound filter but keeps the picture's.
+        let muted = Edit {
+            mute: true,
+            ..double
+        };
+        let quiet = strings(args(
+            true,
+            Format::Mp4,
+            None,
+            Trim::default(),
+            muted,
+            i,
+            o,
+            &[],
+        ));
+        assert!(value(&quiet, "-vf").ends_with("setpts=PTS/2"), "{quiet:?}");
+        assert!(!quiet.contains(&"-af".into()), "{quiet:?}");
+        // The trim is in source time: 1 s to 5 s at double speed writes 2 s.
+        let trim = Trim {
+            start_ms: Some(1000),
+            end_ms: Some(5000),
+        };
+        let trimmed = strings(args(true, Format::Mp4, None, trim, double, i, o, &[]));
+        assert_eq!(value(&trimmed, "-ss"), "1.000");
+        assert_eq!(value(&trimmed, "-t"), "2.000");
+    }
+
+    #[test]
+    fn speed_is_ignored_for_mkv_and_png() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let double = Edit {
+            speed: Speed::Double,
+            ..Edit::default()
+        };
+        for format in [Format::Mkv, Format::Png] {
+            assert!(!takes_speed(format));
+            let a = args(true, format, None, Trim::default(), double, i, o, &[]);
+            assert!(!a.iter().any(|s| s == "-af"), "{format:?} {a:?}");
+            assert_eq!(
+                a,
+                args(
+                    true,
+                    format,
+                    None,
+                    Trim::default(),
+                    Edit::default(),
+                    i,
+                    o,
+                    &[]
+                ),
+                "{format:?}"
+            );
+        }
+        for format in [
+            Format::Mp4,
+            Format::Webm,
+            Format::Gif,
+            Format::M4a,
+            Format::Mp3,
+            Format::Opus,
+            Format::Flac,
+            Format::Wav,
+        ] {
+            assert!(takes_speed(format), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn speed_comes_before_loudnorm() {
+        let (i, o) = (Path::new("in.mov"), Path::new("out"));
+        let edit = Edit {
+            speed: Speed::OneAndHalf,
+            even_volume: true,
+            ..Edit::default()
+        };
+        let a = strings(args(
+            true,
+            Format::Flac,
+            None,
+            Trim::default(),
+            edit,
+            i,
+            o,
+            &[],
+        ));
+        let chain = &a[a.iter().position(|s| s == "-af").unwrap() + 1];
+        assert!(chain.starts_with("atempo=1.5,loudnorm="), "{chain}");
+        assert_eq!(a.iter().filter(|s| *s == "-af").count(), 1, "{a:?}");
+    }
+
+    #[test]
+    fn double_speed_halves_the_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(clip) = test_clip(dir.path()) else {
+            return;
+        };
+        let Some(ffprobe) = keel_core::find_tool("ffprobe") else {
+            eprintln!("skipped: ffprobe is not installed");
+            return;
+        };
+        let edit = Edit {
+            speed: Speed::Double,
+            ..Edit::default()
+        };
+        let percents = std::cell::RefCell::new(Vec::new());
+        let written = run(
+            std::slice::from_ref(&clip),
+            Format::Mp4,
+            None,
+            Trim::default(),
+            edit,
+            &|p| percents.borrow_mut().push(p.current),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let out = Command::new(&ffprobe)
+            .args(["-v", "error", "-show_entries", "format=duration"])
+            .args(["-of", "default=nw=1:nk=1"])
+            .arg(&written[0])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let duration: f64 = text.trim().parse().unwrap_or_else(|_| panic!("{text}"));
+        assert!((duration - 0.75).abs() < 0.1, "{duration}");
+        // The percent counts the halved length, so it nears 100 rather than stopping at 50.
+        let percents = percents.into_inner();
+        let top = percents
+            .iter()
+            .filter_map(|p| {
+                p.rsplit('(')
+                    .next()?
+                    .strip_suffix("%)")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .max();
+        assert!(top.is_some_and(|t| t > 75), "{percents:?}");
+    }
+
+    #[test]
     fn even_volume_shows_only_for_formats_that_reencode_sound() {
         use egui_kittest::kittest::Queryable;
         crate::i18n::set("en");
@@ -3038,6 +3336,7 @@ mod tests {
             mute: false,
             even_volume: true,
             crop: Crop::Square,
+            speed: Speed::Double,
         };
         let a = strings(args(
             true,
