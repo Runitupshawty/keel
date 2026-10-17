@@ -20,6 +20,8 @@ pub(super) struct Answer {
     pub status: u16,
     headers: http::HeaderMap,
     pub body: Vec<u8>,
+    /// How many times the request was sent: more than 1 after unanswered or 429 / 5xx tries.
+    pub tries: u32,
 }
 impl Answer {
     pub fn json(&self) -> Value {
@@ -266,10 +268,14 @@ impl Core {
                     status,
                     headers,
                     body,
+                    tries: 1,
                 })
             })
             .ok_or_else(cancelled)?;
-            let status = match answer {
+            let status = match answer.map(|a| Answer {
+                tries: attempt + 1,
+                ..a
+            }) {
                 Ok(a) if a.status == 401 && self.oauth.is_some() && !refreshed => {
                     refreshed = true;
                     self.refresh(Some(generation))?;
@@ -504,9 +510,25 @@ impl Core {
                     }
                     at = held;
                 }
+                // A finish sent again after its answer was lost finds the session gone.
+                _ if commit.is_some()
+                    && a.tries > 1
+                    && (v["error_summary"].as_str())
+                        .is_some_and(|s| s.starts_with("lookup_failed/"))
+                    && self.landed(p, cancel, end) =>
+                {
+                    return Ok(())
+                }
                 _ => return Err(dropbox_error(p, &a)),
             }
         }
+    }
+    /// A commit sent more than once may be refused because the first one, whose answer
+    /// was lost, was stored: true when `p` now holds the `size` bytes this upload sent.
+    // shortcut: compares the size only (the lost answer held the ETag / content hash);
+    // compare a hash when the services' stat exposes one.
+    fn landed(&self, p: &VPath, cancel: &AtomicBool, size: u64) -> bool {
+        matches!(self.stat_remote(p, cancel), Ok(e) if e.kind == Kind::File && e.size == size)
     }
 
     // --- S3 multipart uploads ---------------------------------------------------------
@@ -553,6 +575,7 @@ impl Core {
         id: &str,
         etags: &[String],
         exclusive: bool,
+        size: u64,
     ) -> Result<()> {
         let url = format!("{}?uploadId={}", self.s3_url(p)?, encode(id, false));
         let parts: String = (etags.iter().enumerate())
@@ -579,6 +602,9 @@ impl Core {
             )
         })?;
         if a.status == 412 {
+            if a.tries > 1 && self.landed(p, cancel, size) {
+                return Ok(());
+            }
             return Err(exists(p));
         }
         // A store without conditional writes refuses the header (S3 itself took it from
@@ -758,7 +784,8 @@ impl<'c> CloudUpload<'c> {
                 );
                 etags.push(core.s3_part(p, cancel, id, etags.len() + 1, &data)?);
                 if last {
-                    core.s3_complete(p, cancel, id, etags, self.exclusive)?;
+                    let size = offset + data.len() as u64;
+                    core.s3_complete(p, cancel, id, etags, self.exclusive, size)?;
                 }
             }
         }
@@ -825,20 +852,30 @@ impl<'c> CloudUpload<'c> {
                     if_not_exists: self.exclusive && self.core.caps().write_with_if_not_exists,
                     ..Default::default()
                 };
-                let cancel = self.cancel;
-                self.core
-                    .call_cancellable(&self.target, cancel, |op| {
-                        // Async, so that a cancel ends the request on the wire.
-                        let op = opendal::Operator::from(op.clone());
-                        let (k, data, opts) = (k.clone(), data.clone(), opts.clone());
-                        until_cancelled(cancel, &NEVER, async move {
-                            op.write_options(&k, data, opts).await
-                        })
-                        .unwrap_or_else(|| {
-                            Err(opendal::Error::new(ErrorKind::Unexpected, "cancelled"))
-                        })
+                let (cancel, size) = (self.cancel, data.len() as u64);
+                let tries = std::cell::Cell::new(0u32);
+                let put = self.core.call_cancellable(&self.target, cancel, |op| {
+                    tries.set(tries.get() + 1);
+                    // Async, so that a cancel ends the request on the wire.
+                    let op = opendal::Operator::from(op.clone());
+                    let (k, data, opts) = (k.clone(), data.clone(), opts.clone());
+                    until_cancelled(cancel, &NEVER, async move {
+                        op.write_options(&k, data, opts).await
                     })
-                    .map(drop)
+                    .unwrap_or_else(|| Err(opendal::Error::new(ErrorKind::Unexpected, "cancelled")))
+                });
+                match put {
+                    // A PUT sent again after its answer was lost meets its own object.
+                    Err(e)
+                        if opts.if_not_exists
+                            && tries.get() > 1
+                            && io_kind(&e) == Some(io::ErrorKind::AlreadyExists)
+                            && self.core.landed(&self.target, cancel, size) =>
+                    {
+                        Ok(())
+                    }
+                    put => put.map(drop),
+                }
             }
         };
         self.core.invalidate(&self.target.path);
