@@ -159,8 +159,9 @@ KEEL_API uint32_t keel_get_last_error(void);
 KEEL_API uint32_t keel_get_last_error_message(char *out, uint32_t len);
 /* Default settings (the profile stays), no results, no error. */
 KEEL_API void keel_reset(void);
-/* As keel_reset, and the profile back to "default". Wait for a running background query's
-   callback before unloading the library. */
+/* As keel_reset, and the profile back to "default". Waits for running background queries
+   (they end with KEEL_ERROR_CANCELLED) and their callbacks: after it returns, no SDK thread
+   is still running library code, except the one calling it from inside a callback. */
 KEEL_API void keel_cleanup(void);
 
 #ifdef __cplusplus

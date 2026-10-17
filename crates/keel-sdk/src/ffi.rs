@@ -374,7 +374,9 @@ pub extern "C" fn keel_reset() {
 }
 
 /// As `keel_reset`, and the profile back to `default`. A background query still running
-/// ends with `KEEL_ERROR_CANCELLED`; wait for its callback before unloading the library.
+/// ends with `KEEL_ERROR_CANCELLED`, and `keel_cleanup` waits for its thread (and callback)
+/// to end: after it returns, no SDK thread is still running library code, except the one
+/// calling it from inside a callback. A query against a stalled daemon ends at its timeout.
 #[no_mangle]
 pub extern "C" fn keel_cleanup() {
     sdk().cleanup();

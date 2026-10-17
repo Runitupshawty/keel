@@ -118,10 +118,13 @@ fn sort_hits(hits: &mut [Hit], sort: SystemSort, ascending: bool) {
         SystemSort::Name => hits.sort_by_cached_key(|h| (key(h), h.path.display())),
         SystemSort::Path => hits.sort_by_cached_key(|h| {
             let parent = h.path.parent().map(|p| p.display()).unwrap_or_default();
-            (parent.to_lowercase(), key(h))
+            (parent.to_lowercase(), key(h), h.path.display())
         }),
-        SystemSort::DateModified => hits.sort_by_cached_key(|h| (h.modified, key(h))),
-        SystemSort::Size => hits.sort_by_cached_key(|h| (h.size, key(h))),
+        // The full path last: a total order, so pages of one search never overlap.
+        SystemSort::DateModified => {
+            hits.sort_by_cached_key(|h| (h.modified, key(h), h.path.display()))
+        }
+        SystemSort::Size => hits.sort_by_cached_key(|h| (h.size, key(h), h.path.display())),
     }
     if !ascending {
         hits.reverse();
@@ -503,6 +506,32 @@ mod tests {
             size,
             modified: Some(UNIX_EPOCH + Duration::from_secs(secs)),
             snippet: None,
+        }
+    }
+
+    #[test]
+    fn sort_ties_break_on_the_full_path() {
+        let r = root();
+        let a = hit(&format!("{r}/b/same.txt"), 5, 10);
+        let b = hit(&format!("{r}/a/same.txt"), 5, 10);
+        let c = hit(&format!("{r}/c/Same.txt"), 5, 10);
+        let d = hit(&format!("{r}/a/SAME.txt"), 5, 10);
+        let orders = [
+            vec![a.clone(), b.clone(), c.clone(), d.clone()],
+            vec![d, c, b, a],
+        ];
+        for sort in [SystemSort::Size, SystemSort::DateModified, SystemSort::Path] {
+            for ascending in [true, false] {
+                let sorted: Vec<Vec<String>> = orders
+                    .iter()
+                    .map(|o| {
+                        let mut hits = o.clone();
+                        sort_hits(&mut hits, sort, ascending);
+                        hits.iter().map(|h| h.path.display()).collect()
+                    })
+                    .collect();
+                assert_eq!(sorted[0], sorted[1], "{sort:?} ascending={ascending}");
+            }
         }
     }
 

@@ -1,9 +1,10 @@
 //! A JSON-RPC client of `keel-daemon` over its local socket.
 
 use crate::error::{ApiError, Result};
-use crate::socket::{self, Conn};
+use crate::socket::{self, Closable, Conn};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long `connect` waits for a busy daemon.
@@ -30,6 +31,27 @@ pub struct Client {
     pub timeout: Duration,
     /// Notifications that arrived while waiting for answers (after `subscribe`).
     pub notifications: Vec<Value>,
+    /// Set for a closable connection: a timeout closes it, so the reader thread ends.
+    closer: Option<Arc<Closable>>,
+}
+
+/// A [`Closable`] connection as a [`Conn`] the client owns.
+struct Shared(Arc<Closable>);
+
+impl Read for Shared {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
 }
 
 impl Client {
@@ -39,13 +61,39 @@ impl Client {
         Ok(Self::over(conn))
     }
 
+    /// As [`Client::connect`] over a closable connection: when a request or a wait for a
+    /// notification times out, the connection is closed, so the thread reading it ends
+    /// instead of staying blocked on a stalled daemon.
+    pub fn connect_closable(name: &str) -> io::Result<Client> {
+        Ok(Self::over_closable(socket::connect_closable(
+            name,
+            CONNECT_WAIT,
+        )?))
+    }
+
     pub fn over(conn: Box<dyn Conn>) -> Client {
         Client {
             conn: Some(BufReader::new(conn)),
             next: 1,
             timeout: REQUEST_WAIT,
             notifications: Vec::new(),
+            closer: None,
         }
+    }
+
+    pub fn over_closable(conn: Arc<Closable>) -> Client {
+        Client {
+            closer: Some(conn.clone()),
+            ..Self::over(Box::new(Shared(conn)))
+        }
+    }
+
+    /// A timed-out read still runs on its thread: closing the connection ends it.
+    fn timed_out(&self, message: &str) -> io::Error {
+        if let Some(c) = &self.closer {
+            c.close();
+        }
+        io::Error::new(io::ErrorKind::TimedOut, message.to_owned())
     }
 
     /// Sends `line` (a newline is added) and reads lines until `done` accepts one, within
@@ -92,10 +140,7 @@ impl Client {
                 self.notifications.extend(notes);
                 Ok(v)
             }
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the daemon did not answer in time",
-            )),
+            Err(_) => Err(self.timed_out("the daemon did not answer in time")),
         }
     }
 
@@ -140,7 +185,7 @@ impl Client {
         });
         let (conn, buf) = rx
             .recv_timeout(wait)
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no notification"))?;
+            .map_err(|_| self.timed_out("no notification"))?;
         self.conn = Some(conn);
         Ok(serde_json::from_slice(&buf?)?)
     }
@@ -149,5 +194,41 @@ impl Client {
 impl crate::Backend for Client {
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         Client::call(self, method, params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interprocess::local_socket::prelude::*;
+
+    #[test]
+    fn a_timeout_closes_a_closable_connection() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = socket::name(
+            "keel-test-client",
+            &format!("{}-{nanos}", std::process::id()),
+        );
+        let listener = socket::bind(&name).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        // A stalled daemon: reads the request, never answers, reports when the client hangs up.
+        std::thread::spawn(move || {
+            let conn = listener.accept().unwrap();
+            let mut conn = BufReader::new(conn);
+            let mut line = String::new();
+            conn.read_line(&mut line).unwrap();
+            let mut rest = Vec::new();
+            let _ = tx.send(conn.read_to_end(&mut rest).map(|_| rest.len()));
+        });
+        let mut client = Client::connect_closable(&name).unwrap();
+        client.timeout = Duration::from_millis(200);
+        let err = client.call("system.search", json!({})).unwrap_err();
+        assert_eq!(err.code, ApiError::TIMEOUT);
+        let hung_up = rx.recv_timeout(Duration::from_secs(10));
+        socket::remove_stale(&name);
+        assert_eq!(hung_up.expect("the connection was closed").unwrap(), 0);
     }
 }
