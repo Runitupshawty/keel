@@ -1390,6 +1390,7 @@ impl IndexRow<'_> {
     }
 }
 
+// No os_path: the index keeps lossy names, so content functions skip names with U+FFFD.
 impl keel_query::Props for IndexRow<'_> {
     fn name(&self) -> &str {
         self.table.name_of(&self.table.entries[self.slot as usize])

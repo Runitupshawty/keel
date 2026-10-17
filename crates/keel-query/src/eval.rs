@@ -1495,7 +1495,7 @@ impl Test {
                 set.contains(fold.apply(trim_sep(&normalize(p.path()))).as_ref())
             }
             Test::Content(enc, needle, fold) => {
-                !p.is_dir() && text::file_contains(p.path(), *enc, needle, *fold)
+                !p.is_dir() && text::file_contains(p.os_path(), p.path(), *enc, needle, *fold)
             }
         }
     }

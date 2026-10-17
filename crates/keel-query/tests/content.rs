@@ -10,6 +10,7 @@ struct Row {
     name: String,
     path: String,
     dir: bool,
+    os: Option<PathBuf>,
 }
 
 impl Row {
@@ -18,6 +19,7 @@ impl Row {
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             path: path.to_string_lossy().into_owned(),
             dir: path.is_dir(),
+            os: None,
         }
     }
 }
@@ -28,6 +30,9 @@ impl Props for Row {
     }
     fn path(&self) -> &str {
         &self.path
+    }
+    fn os_path(&self) -> Option<&Path> {
+        self.os.as_deref()
     }
     fn is_dir(&self) -> bool {
         self.dir
@@ -163,6 +168,7 @@ fn content_never_matches_folders_or_unreadable_files() {
         name: "gone.txt".into(),
         path: d.join("gone.txt").to_string_lossy().into_owned(),
         dir: false,
+        os: None,
     };
     assert!(!hit("content:", &missing));
     assert!(!hit("content:x", &missing));
@@ -178,6 +184,7 @@ fn content_never_matches_folders_or_unreadable_files() {
                 name: "pipe".into(),
                 path: fifo.to_string_lossy().into_owned(),
                 dir: false,
+                os: None,
             };
             // Opening a FIFO with no writer would block forever.
             assert!(!hit("content:", &row));
@@ -192,4 +199,30 @@ fn textplain_is_still_unsupported() {
     let e = parse("textplain:x", &Options::default()).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unsupported);
     assert!(e.message.contains("not yet supported"), "{}", e.message);
+}
+
+#[test]
+fn content_never_reads_a_lossy_path() {
+    let d = dir("lossy");
+    // A real file literally named with U+FFFD holds the needle; the row's string path is
+    // that same name but it may be the lossy copy of another name, so it must not be read.
+    let real = file(&d, "caf\u{FFFD}.txt", b"needle");
+    assert!(!hit("content:needle", &real));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn content_reads_the_os_path_when_given() {
+    let d = dir("ospath");
+    let p = d.join("real.txt");
+    std::fs::write(&p, b"the needle is here").unwrap();
+    let row = Row {
+        name: "shown.txt".into(),
+        path: d.join("shown.txt").to_string_lossy().into_owned(),
+        dir: false,
+        os: Some(p),
+    };
+    assert!(hit("content:needle", &row));
+    assert!(!hit("content:absent", &row));
+    let _ = std::fs::remove_dir_all(&d);
 }
