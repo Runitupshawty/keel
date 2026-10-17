@@ -1755,6 +1755,49 @@ impl Searcher for FrozenSearch {
     }
 }
 
+/// A search started in a paired device's folder (`node://<device>/<source>/<path>`): that
+/// device's files under the tab's folder (`devices.search`).
+pub struct DeviceSearch {
+    pub backend: LibraryBackend,
+    pub device: String,
+    pub within: VPath,
+}
+
+impl Searcher for DeviceSearch {
+    fn query(&self, q: &Query) -> anyhow::Result<Vec<Hit>> {
+        let text = q.text.trim();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        // shortcut: the folder filter runs after the device's page (max) is cut, so a deep
+        // folder may show fewer hits; upgrade by sending a within to devices.search.
+        let (hits, _) = (self.backend).search_device(&self.device, text, q.max as usize)?;
+        Ok(hits
+            .into_iter()
+            .filter(|h| under_node(&h.path, &self.within))
+            .collect())
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "device"
+    }
+}
+
+/// `hit` is `dir` or inside it (same scheme and device, '/' boundaries).
+pub fn under_node(hit: &VPath, dir: &VPath) -> bool {
+    let (h, d) = (
+        hit.path.trim_end_matches('/'),
+        dir.path.trim_end_matches('/'),
+    );
+    hit.scheme == dir.scheme
+        && hit.authority == dir.authority
+        && (h == d || h.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+}
+
 pub(crate) fn entry_of_time(t: Option<i64>) -> Option<std::time::SystemTime> {
     t.filter(|t| *t >= 0)
         .map(|t| std::time::UNIX_EPOCH + Duration::from_secs(t as u64))

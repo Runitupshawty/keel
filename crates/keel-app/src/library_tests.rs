@@ -1675,3 +1675,106 @@ fn library_job_errors_name_the_job_in_spanish() {
     assert!(toast.starts_with("Eliminar congelación: "), "{toast}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn under_node_matches_only_the_tab_folder() {
+    let at = |s: &str| VPath::parse(s).unwrap();
+    let dir = at("node://dev/src/a/b");
+    assert!(under_node(&at("node://dev/src/a/b"), &dir));
+    assert!(under_node(&at("node://dev/src/a/b/c.txt"), &dir));
+    assert!(!under_node(&at("node://dev/src/a/bc"), &dir));
+    assert!(!under_node(&at("node://dev/src/a"), &dir));
+    assert!(!under_node(&at("node://other/src/a/b/c.txt"), &dir));
+    assert!(!under_node(&at("sftp://dev/src/a/b/c.txt"), &dir));
+    assert!(under_node(&at("node://dev/src/x"), &at("node://dev/")));
+}
+
+#[test]
+fn device_search_maps_hits_to_node_paths() {
+    let hit = |url: &str| keel_api::types::DeviceSearchHit {
+        source: "src".into(),
+        path: "a/b.txt".into(),
+        name: "b.txt".into(),
+        is_dir: false,
+        size: 7,
+        modified: Some(60),
+        url: url.into(),
+    };
+    let hits = crate::backend::device_hits(vec![
+        hit("node://dev/src/a/b.txt"),
+        hit("not a url"),
+        hit("sftp://dev/src/a/b.txt"),
+    ]);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path.display(), "node://dev/src/a/b.txt");
+    assert_eq!(hits[0].size, 7);
+    assert_eq!(
+        hits[0].modified,
+        Some(std::time::UNIX_EPOCH + Duration::from_secs(60))
+    );
+}
+
+#[test]
+fn device_search_in_process_says_it_needs_the_daemon() {
+    let (_tmp, lib, _) = fixture("device-search-in-process", false);
+    let search = DeviceSearch {
+        backend: LibraryBackend::InProcess(lib),
+        device: "dev".into(),
+        within: VPath::parse("node://dev/src").unwrap(),
+    };
+    let q = |text: &str| Query {
+        text: text.into(),
+        max: 10,
+        ..Default::default()
+    };
+    // An empty text asks nothing.
+    assert!(search.query(&q(" ")).unwrap().is_empty());
+    let err = search.query(&q("report")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Searching another device needs keel-daemon"
+    );
+}
+
+/// A pane's search in a paired device's folder asks the device, not the platform's searcher.
+#[test]
+fn a_node_tab_searches_the_device() {
+    struct Platform;
+    impl Searcher for Platform {
+        fn query(&self, _: &Query) -> anyhow::Result<Vec<Hit>> {
+            Ok(vec![Hit {
+                path: VPath::local(std::env::temp_dir().join("platform-report.txt")),
+                is_dir: false,
+                size: 1,
+                modified: None,
+                snippet: None,
+            }])
+        }
+        fn available(&self) -> bool {
+            true
+        }
+    }
+    let (tmp, lib, _) = fixture("node-tab-search", false);
+    let mut s = state_with(&lib, &tmp);
+    s.searcher = Some(Arc::new(Platform));
+    s.tab_mut(0).dir = VPath::parse("node://dev/src/docs").unwrap();
+    let run = |s: &mut AppState| {
+        s.run(0, Action::SearchIn("report".into()));
+        if let TabKind::Search { due, .. } = &mut s.tab_mut(0).kind {
+            *due = Some(Instant::now());
+        }
+        s.tick();
+    };
+    run(&mut s);
+    pump_until(&mut s, "searched", |s| !s.tab(0).loading);
+    assert!(s.tab(0).entries().is_empty());
+    assert_eq!(
+        s.tab(0).error.as_deref(),
+        Some("Searching another device needs keel-daemon")
+    );
+
+    // No library open: the tab says so rather than searching the machine.
+    s.library.backend = None;
+    run(&mut s);
+    assert_eq!(s.tab(0).error.as_deref(), Some("The library is not open"));
+}

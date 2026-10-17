@@ -1211,10 +1211,22 @@ impl AppState {
         );
         // Task 77: a file list tab searches the list's entries (an empty query lists them all).
         let filelist = (tab.filelist.clone()).map(|s| s as Arc<dyn Searcher>);
+        // A paired device's folder asks that device (devices.search), not this machine.
+        let node = tab.dir.scheme == "node" && !tab.library_search && !tab.dir.authority.is_empty();
+        let device = (self.library.backend.clone())
+            .filter(|_| node)
+            .map(|backend| {
+                Arc::new(crate::library::DeviceSearch {
+                    backend,
+                    device: tab.dir.authority.clone(),
+                    within: tab.dir.clone(),
+                }) as Arc<dyn Searcher>
+            });
         let searcher = match self.searcher.clone() {
             _ if frozen.is_some() => frozen,
             _ if filelist.is_some() => filelist,
-            _ if scope.is_some() || (tab.library_search && library.is_none()) => {
+            _ if device.is_some() => device,
+            _ if node || scope.is_some() || (tab.library_search && library.is_none()) => {
                 tab.loading = false;
                 tab.error = Some(tr("state.library_not_open").into());
                 *due = None;
@@ -1238,7 +1250,7 @@ impl AppState {
         // A freeze matches name words only: filters keep hits by extension instead.
         let target = match &searcher {
             _ if scope.is_some() => Target::Plain,
-            _ if tab.library_search => Target::Library,
+            _ if tab.library_search || node => Target::Library,
             Some(s) => Target::system(s.name()),
             None => Target::Plain,
         };
