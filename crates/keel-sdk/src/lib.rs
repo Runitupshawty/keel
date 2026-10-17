@@ -11,7 +11,9 @@
 use keel_api::types::{SystemHit, SystemSearchParams, SystemSearchResult, SystemSort};
 use keel_api::{ApiError, Backend};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 pub mod ffi;
 
@@ -99,11 +101,13 @@ pub fn daemon_connector() -> Connector {
     Arc::new(|profile: &str| {
         let cfg = keel_api::config::HostConfig::load(profile)
             .map_err(|e| ApiError::new(ApiError::INVALID_PARAMS, format!("{e:#}")))?;
-        let client = keel_api::client::Client::connect(&cfg.socket_name()).map_err(|e| {
-            ApiError::failed(format!(
-                "keel-daemon: not running for profile \"{profile}\" ({e})"
-            ))
-        })?;
+        // Closable: a timed-out request ends its reader thread (`Sdk::cleanup` joins).
+        let client =
+            keel_api::client::Client::connect_closable(&cfg.socket_name()).map_err(|e| {
+                ApiError::failed(format!(
+                    "keel-daemon: not running for profile \"{profile}\" ({e})"
+                ))
+            })?;
         Ok(Box::new(client) as Box<dyn Backend + Send>)
     })
 }
@@ -191,6 +195,8 @@ struct State {
 struct Inner {
     state: Mutex<State>,
     connect: Connector,
+    /// Background query threads, joined by `cleanup`.
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// The SDK's state: settings, the last results and the last error. Cheap to clone (one
@@ -206,6 +212,7 @@ impl Sdk {
         Sdk(Arc::new(Inner {
             state: Mutex::new(State::default()),
             connect,
+            threads: Mutex::new(Vec::new()),
         }))
     }
 
@@ -319,13 +326,24 @@ impl Sdk {
         };
     }
 
-    /// As `reset`, and the profile back to `default`.
+    /// As `reset`, and the profile back to `default`; then waits for every background
+    /// query thread to end (they end with [`KEEL_ERROR_CANCELLED`]), except the calling one
+    /// when called from a callback.
     pub fn cleanup(&self) {
-        let mut s = self.0.state.lock();
-        *s = State {
-            generation: s.generation + 1,
-            ..State::default()
-        };
+        {
+            let mut s = self.0.state.lock();
+            *s = State {
+                generation: s.generation + 1,
+                ..State::default()
+            };
+        }
+        let threads = std::mem::take(&mut *self.0.threads.lock());
+        let me = std::thread::current().id();
+        for t in threads {
+            if t.thread().id() != me {
+                let _ = t.join();
+            }
+        }
     }
 
     /// Runs the search with the current settings. `wait`: returns when it is done, true when
@@ -347,6 +365,12 @@ impl Sdk {
         };
         if wait {
             let code = self.finish(generation, self.run(&settings));
+            if code == KEEL_ERROR_CANCELLED {
+                self.fail(
+                    KEEL_ERROR_CANCELLED,
+                    "a newer query, keel_reset or keel_cleanup replaced this query",
+                );
+            }
             if let Some(done) = done {
                 done(code);
             }
@@ -362,7 +386,12 @@ impl Sdk {
                 }
             });
         match spawned {
-            Ok(_) => true,
+            Ok(handle) => {
+                let mut threads = self.0.threads.lock();
+                threads.retain(|t| !t.is_finished());
+                threads.push(handle);
+                true
+            }
             Err(e) => {
                 self.fail(KEEL_ERROR_CREATETHREAD, e.to_string());
                 false
@@ -391,7 +420,9 @@ impl Sdk {
         }
     }
 
-    /// The daemon's `system.search`, page by page up to `max` results.
+    /// The daemon's `system.search`, page by page up to `max` results. Pages may come from
+    /// different snapshots of the index (it changes between calls), so an item a later page
+    /// repeats is dropped (by full path) and does not count toward `max`.
     fn run(&self, s: &Settings) -> Result<Results, (u32, String)> {
         let (sort, ascending) =
             sort_of(s.sort).ok_or((KEEL_ERROR_INVALIDPARAMETER, "unknown sort".to_owned()))?;
@@ -402,6 +433,7 @@ impl Sdk {
             ..Results::default()
         };
         let mut offset = s.offset as usize;
+        let mut seen = HashSet::new();
         for _ in 0..MAX_PAGES {
             let count = (max - out.items.len()).min(PAGE);
             let params = SystemSearchParams {
@@ -432,8 +464,13 @@ impl Sdk {
             out.capped = page.capped;
             out.backend = page.backend;
             let got = page.hits.len().min(count);
-            out.items
-                .extend(page.hits.into_iter().take(count).map(|h| item(h, s.flags)));
+            out.items.extend(
+                page.hits
+                    .into_iter()
+                    .take(count)
+                    .filter(|h| seen.insert(h.path.clone()))
+                    .map(|h| item(h, s.flags)),
+            );
             offset += got;
             if got == 0 || got < count || out.items.len() >= max || offset >= page.total {
                 break;

@@ -562,3 +562,137 @@ fn header_matches_the_exports() {
         assert_eq!(parsed, value, "{name}");
     }
 }
+
+/// A daemon of `n` files whose index changed after the first page: later pages start
+/// `shift` items earlier, so they repeat the end of the page before.
+struct Shifting {
+    n: usize,
+    shift: usize,
+    calls: usize,
+}
+
+impl Backend for Shifting {
+    fn call(&mut self, _: &str, params: Value) -> keel_api::Result<Value> {
+        let p: SystemSearchParams = serde_json::from_value(params).unwrap();
+        let offset = p.offset.unwrap_or(0);
+        let start = match self.calls {
+            0 => offset,
+            _ => offset.saturating_sub(self.shift),
+        };
+        self.calls += 1;
+        let hits = (start..self.n)
+            .take(p.count.unwrap_or(32))
+            .map(|i| SystemHit {
+                path: format!("/nowhere-keel-sdk/file-{i:04}.txt"),
+                name: format!("file-{i:04}.txt"),
+                parent: "/nowhere-keel-sdk".into(),
+                is_dir: false,
+                size: i as u64,
+                modified: None,
+            })
+            .collect();
+        Ok(serde_json::to_value(SystemSearchResult {
+            backend: "Mock".into(),
+            total: self.n,
+            capped: false,
+            offset,
+            hits,
+        })
+        .unwrap())
+    }
+}
+
+#[test]
+fn pages_never_repeat_an_item() {
+    let n = PAGE + 50;
+    let sdk = Sdk::new(Arc::new(move |_: &str| {
+        Ok(Box::new(Shifting {
+            n,
+            shift: 10,
+            calls: 0,
+        }) as Box<dyn Backend + Send>)
+    }));
+    assert!(sdk.query(true, None));
+    let paths: Vec<String> = (0..sdk.num_results())
+        .map(|i| sdk.full_path(i).unwrap())
+        .collect();
+    let unique: std::collections::HashSet<&String> = paths.iter().collect();
+    assert_eq!(unique.len(), paths.len(), "no item twice");
+    assert_eq!(paths.len(), n);
+
+    // A repeated item does not count toward max.
+    let sdk = Sdk::new(Arc::new(move |_: &str| {
+        Ok(Box::new(Shifting {
+            n,
+            shift: 10,
+            calls: 0,
+        }) as Box<dyn Backend + Send>)
+    }));
+    sdk.set_max(PAGE as u32 + 20);
+    assert!(sdk.query(true, None));
+    let paths: Vec<String> = (0..sdk.num_results())
+        .map(|i| sdk.full_path(i).unwrap())
+        .collect();
+    let unique: std::collections::HashSet<&String> = paths.iter().collect();
+    assert_eq!(unique.len(), paths.len(), "no item twice");
+    assert_eq!(paths.len(), PAGE + 20, "filled to max past the repeats");
+}
+
+#[test]
+fn a_replaced_blocking_query_reports_cancelled() {
+    let (open, gate) = mpsc::channel();
+    let f = mock_with(5, Some(gate), None);
+    let sdk = f.sdk.clone();
+    let seen = f.seen.clone();
+    let resetter = std::thread::spawn(move || {
+        while seen.lock().calls.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sdk.reset();
+        open.send(()).unwrap();
+    });
+    assert!(!f.sdk.query(true, None));
+    resetter.join().unwrap();
+    assert_eq!(f.sdk.last_error(), KEEL_ERROR_CANCELLED);
+    assert!(!f.sdk.last_error_message().is_empty());
+    assert_eq!(f.sdk.num_results(), 0);
+}
+
+#[test]
+fn cleanup_waits_for_background_queries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (open, gate) = mpsc::channel();
+    let f = mock_with(5, Some(gate), None);
+    let ended = Arc::new(AtomicBool::new(false));
+    let flag = ended.clone();
+    let done: Done = Box::new(move |code| {
+        assert_eq!(code, KEEL_ERROR_CANCELLED);
+        std::thread::sleep(Duration::from_millis(50));
+        flag.store(true, Ordering::SeqCst);
+    });
+    assert!(f.sdk.query(false, Some(done)));
+    while f.seen.lock().calls.is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A slow daemon: answers only after cleanup started waiting.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        open.send(()).unwrap();
+    });
+    f.sdk.cleanup();
+    assert!(
+        ended.load(Ordering::SeqCst),
+        "the query's thread ended first"
+    );
+
+    // From inside a callback it does not wait for itself.
+    let f = mock(3);
+    let (tx, rx) = mpsc::channel();
+    let sdk = f.sdk.clone();
+    let done: Done = Box::new(move |_| {
+        sdk.cleanup();
+        tx.send(()).unwrap();
+    });
+    assert!(f.sdk.query(false, Some(done)));
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
