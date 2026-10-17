@@ -1775,6 +1775,10 @@ service_removed = "Servicio de índice de Keel quitado"
 service_failed = "Servicio de índice: {error}"
 
 [disk_usage]
+leave_out = "Dejar esta carpeta fuera de los análisis"
+leave_out_tip = "La añade a Ajustes → Uso del disco → Dejar fuera las carpetas; el próximo análisis la omite"
+leave_out_bad = "La ruta de {path} tiene un ; o un salto de línea, así que no puede ir en las carpetas que se dejan fuera"
+left_out = "{path} queda fuera de los próximos análisis (Ajustes → Uso del disco)"
 title = "Uso del disco"
 tab_tree = "Árbol"
 tab_largest = "Archivos más grandes"

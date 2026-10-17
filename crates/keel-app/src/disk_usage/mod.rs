@@ -54,6 +54,9 @@ pub enum DuCmd {
     ScanCurrent,
     /// An analysis tab's operations, run one step at a time (`steps`).
     Plans(Vec<keel_core::Op>),
+    /// The tree's context menu: adds a folder to Settings → Disk usage's folders to leave
+    /// out (`with_left_out`); the next scan skips it.
+    LeaveOut(PathBuf),
 }
 
 /// The views in the window's main area: the tree, or one of the analysis tabs
@@ -216,6 +219,47 @@ impl Default for DuSettings {
     }
 }
 
+fn home() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| b.home_dir().to_owned())
+}
+
+/// A leave-out entry as a path: `~` at the start is the home folder.
+fn expand_home(p: &str, home: Option<&Path>) -> PathBuf {
+    match (p.strip_prefix('~'), home) {
+        (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            h.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(p),
+    }
+}
+
+/// `list` (Settings → Disk usage → Leave out folders) with `path` added on a line of its
+/// own; Ok(None) when an entry already names it, Err when the path holds `;` or a line
+/// break, which the list cannot store.
+#[allow(clippy::result_unit_err)]
+pub fn with_left_out(list: &str, path: &Path) -> Result<Option<String>, ()> {
+    let text = path.to_string_lossy();
+    if text.contains([';', '\n', '\r']) {
+        return Err(());
+    }
+    // Windows and macOS file systems ignore case by default.
+    let key = |p: &Path| match cfg!(any(windows, target_os = "macos")) {
+        true => PathBuf::from(p.to_string_lossy().to_lowercase()),
+        false => p.to_owned(),
+    };
+    let (want, home) = (key(path), home());
+    let mut entries = list.split([';', '\n']).map(str::trim);
+    if entries.any(|p| !p.is_empty() && key(&expand_home(p, home.as_deref())) == want) {
+        return Ok(None);
+    }
+    let sep = if list.is_empty() || list.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    Ok(Some(format!("{list}{sep}{text}")))
+}
+
 impl DuSettings {
     /// The scan options the window scans with: these settings, the rest default.
     pub fn scan_options(&self) -> ScanOptions {
@@ -251,18 +295,13 @@ impl DuSettings {
         if let Some(n) = exclude_names.iter().find(path) {
             return Err(tr("settings.disk_usage_page.bad_name").replace("{text}", n));
         }
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_owned());
+        let home = home();
         let mut exclude_paths = Vec::new();
         for p in self.exclude_paths.split([';', '\n']).map(str::trim) {
             if p.is_empty() {
                 continue;
             }
-            let path = match (p.strip_prefix('~'), &home) {
-                (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
-                    h.join(rest.trim_start_matches(['/', '\\']))
-                }
-                _ => std::path::PathBuf::from(p),
-            };
+            let path = expand_home(p, home.as_deref());
             if !path.is_absolute() {
                 return Err(tr("settings.disk_usage_page.bad_path").replace("{text}", p));
             }
@@ -481,7 +520,7 @@ impl DiskUsage {
             }
             DuCmd::Scan(roots) => self.start(roots),
             // Resolved by `AppState`.
-            DuCmd::ScanCurrent | DuCmd::Plans(_) => {}
+            DuCmd::ScanCurrent | DuCmd::Plans(_) | DuCmd::LeaveOut(_) => {}
         }
     }
 

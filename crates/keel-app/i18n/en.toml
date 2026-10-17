@@ -1647,6 +1647,10 @@ service_removed = "Keel index service removed"
 service_failed = "Index service: {error}"
 
 [disk_usage]
+leave_out = "Leave this folder out of scans"
+leave_out_tip = "Adds it to Settings → Disk usage → Leave out folders; the next scan skips it"
+leave_out_bad = "{path} has a ; or a line break in its path, so it cannot go in the folders to leave out"
+left_out = "{path} is left out of the next scans (Settings → Disk usage)"
 title = "Disk Usage"
 tab_tree = "Tree"
 tab_largest = "Largest files"

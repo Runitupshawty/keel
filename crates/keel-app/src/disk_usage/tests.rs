@@ -1053,3 +1053,109 @@ fn refresh_selected_has_a_spanish_label() {
     );
     crate::i18n::set("en");
 }
+
+#[test]
+fn leave_out_appends_a_folder_once() {
+    use super::with_left_out;
+    assert_eq!(with_left_out("", Path::new("/a")), Ok(Some("/a".into())));
+    assert_eq!(
+        with_left_out("/a", Path::new("/b")),
+        Ok(Some("/a\n/b".into()))
+    );
+    assert_eq!(
+        with_left_out("/a\n", Path::new("/b")),
+        Ok(Some("/a\n/b".into()))
+    );
+    assert_eq!(with_left_out("/a\n/b", Path::new("/a")), Ok(None));
+    assert_eq!(with_left_out(" /b ; /a/ ", Path::new("/a")), Ok(None));
+    if cfg!(any(windows, target_os = "macos")) {
+        assert_eq!(with_left_out("/A", Path::new("/a")), Ok(None));
+    } else {
+        assert_eq!(
+            with_left_out("/A", Path::new("/a")),
+            Ok(Some("/A\n/a".into()))
+        );
+    }
+    let home = directories::BaseDirs::new().unwrap().home_dir().to_owned();
+    assert_eq!(with_left_out("~/x", &home.join("x")), Ok(None));
+}
+
+#[test]
+fn leave_out_refuses_a_path_with_a_separator_character() {
+    use super::with_left_out;
+    assert_eq!(with_left_out("/a", Path::new("/b;c")), Err(()));
+    assert_eq!(with_left_out("", Path::new("/b\nc")), Err(()));
+}
+
+/// Right-clicking a folder row leaves it out of the next scans; the scan root has no such
+/// item.
+#[test]
+fn the_row_menu_leaves_a_folder_out() {
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+    let (dir, _) = fixture();
+    let theme: crate::theme::Theme = toml::from_str(crate::theme::BUILTIN[0].1).unwrap();
+    let mut du = DiskUsage::default();
+    du.start(vec![Root::Path(dir.path().into())]);
+    type State = (DiskUsage, DuSettings, Vec<Action>);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .build_state(
+            move |ctx, (du, settings, out): &mut State| {
+                super::ui::window(ctx, du, settings, &[], &theme, out)
+            },
+            (du, DuSettings::default(), Vec::new()),
+        );
+    for _ in 0..500 {
+        h.step();
+        if h.state().0.model.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(3);
+    let right_click = |h: &mut Harness<State>, label: &str| {
+        let b = h.get_by_label(label).raw_bounds().expect("bounds");
+        let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        h.input_mut().events.push(egui::Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        h.run_steps(2);
+    };
+    let item = "Leave this folder out of scans";
+    let m = h.state().0.model.as_ref().unwrap();
+    let root = m.tree.node(m.tree.roots()[0].node).name.to_string();
+    right_click(&mut h, &root);
+    h.get_by_label("Show in Keel");
+    assert!(
+        h.query_by_label(item).is_none(),
+        "the scan root has no leave-out item"
+    );
+    // Esc would close the window; the next right-click replaces the menu.
+    right_click(&mut h, "nested");
+    h.get_by_label(item).click();
+    h.run_steps(2);
+    let nested = dir.path().join("nested");
+    let leave_out = Action::DiskUsage(DuCmd::LeaveOut(nested.clone()));
+    let actions = std::mem::take(&mut h.state_mut().2);
+    assert!(actions.contains(&leave_out), "{actions:?}");
+    // The app's handler adds it to Settings → Disk usage.
+    let mut st = crate::state::AppState::new(
+        egui::Context::default(),
+        Arc::new(keel_vfs::Router::new()),
+        keel_vfs::VPath::local(dir.path()),
+    );
+    st.settings.disk_usage.exclude_paths.clear();
+    st.run(0, leave_out);
+    let s = &st.settings.disk_usage;
+    assert_eq!(s.exclude_paths, nested.display().to_string());
+    assert_eq!(s.scan_filters().unwrap().exclude_paths, [nested]);
+}

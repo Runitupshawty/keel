@@ -3,7 +3,7 @@
 
 use super::model::{attributes, Column, FileType, Model};
 use super::picker::Answer;
-use super::{DiskUsage, DuSettings, ExportKind, Layout, Tab, TITLE};
+use super::{DiskUsage, DuCmd, DuSettings, ExportKind, Layout, Tab, TITLE};
 use crate::a11y::Named;
 use crate::i18n::tr;
 use crate::keys::Action;
@@ -1120,6 +1120,8 @@ fn row_menu(
 ) {
     let path = model.tree.path(id);
     let container = model.tree.node(id).is_container();
+    // Only a folder below a scan root: a root left out would empty its own scan.
+    let leave_out = model.tree.node(id).kind == NodeKind::Dir && !model.tree.on_device(id);
     r.context_menu(|ui| {
         let Some(path) = &path else {
             ui.weak(tr("disk_usage.no_files"));
@@ -1131,6 +1133,14 @@ fn row_menu(
         }
         if container && ui.button(tr("disk_usage.open_new_tab")).clicked() {
             out.push(Action::NewTabAt(VPath::local(path)));
+            ui.close_menu();
+        }
+        if leave_out
+            && (ui.button(tr("disk_usage.leave_out")))
+                .on_hover_text(tr("disk_usage.leave_out_tip"))
+                .clicked()
+        {
+            out.push(Action::DiskUsage(DuCmd::LeaveOut(path.clone())));
             ui.close_menu();
         }
         if ui.button(tr("disk_usage.copy_path")).clicked() {

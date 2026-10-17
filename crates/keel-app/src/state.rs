@@ -2292,6 +2292,23 @@ impl AppState {
             Action::DiskUsage(crate::disk_usage::DuCmd::Plans(ops)) => {
                 self.disk_usage_plans(p, ops)
             }
+            Action::DiskUsage(crate::disk_usage::DuCmd::LeaveOut(path)) => {
+                // Saved by `settings::Persist` with the next frame, as a Settings page edit is.
+                let list = &mut self.settings.disk_usage.exclude_paths;
+                match crate::disk_usage::with_left_out(list, &path) {
+                    Err(()) => {
+                        let path = path.display().to_string();
+                        return self
+                            .toasts
+                            .error(tr("disk_usage.leave_out_bad").replace("{path}", &path));
+                    }
+                    Ok(Some(new)) => *list = new,
+                    Ok(None) => {}
+                }
+                let path = path.display().to_string();
+                self.toasts
+                    .info(tr("disk_usage.left_out").replace("{path}", &path));
+            }
             Action::DiskUsage(cmd) => self.disk_usage.command(cmd, &self.sidebar.drives),
             Action::SwitchProfile(name) => self.profiles.switch(&name),
             Action::Session(cmd) => self.session_cmd(cmd),
