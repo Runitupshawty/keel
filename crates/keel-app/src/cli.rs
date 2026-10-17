@@ -586,7 +586,7 @@ pub enum VideoCmd {
         /// Turn the picture 90° right (clockwise), 90° left or half way round (mp4, webm, gif, png).
         #[arg(long, value_enum)]
         turn: Option<crate::video_convert::Turn>,
-        /// Smaller file, standard, or better picture and sound (mp4, webm, m4a, mp3).
+        /// Smaller file, standard, or better picture and sound (mp4, webm, m4a, mp3, opus).
         #[arg(long, value_enum, default_value = "standard")]
         quality: crate::video_convert::Quality,
         /// Cut the centre of the picture to this shape (mp4, webm, gif, png).
@@ -595,7 +595,7 @@ pub enum VideoCmd {
         /// Leave out the sound (mp4, webm, mkv).
         #[arg(long)]
         mute: bool,
-        /// Bring the sound to a common loudness (mp4, m4a, mp3, flac, wav, webm).
+        /// Bring the sound to a common loudness (mp4, m4a, mp3, opus, flac, wav, webm).
         #[arg(long)]
         even_volume: bool,
     },
@@ -607,6 +607,7 @@ pub enum VideoFormat {
     Mp4,
     M4a,
     Mp3,
+    Opus,
     Flac,
     Wav,
     Webm,
@@ -622,6 +623,7 @@ impl VideoFormat {
             Self::Mp4 => Format::Mp4,
             Self::M4a => Format::M4a,
             Self::Mp3 => Format::Mp3,
+            Self::Opus => Format::Opus,
             Self::Flac => Format::Flac,
             Self::Wav => Format::Wav,
             Self::Webm => Format::Webm,
