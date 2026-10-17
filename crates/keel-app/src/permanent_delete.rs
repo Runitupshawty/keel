@@ -48,17 +48,13 @@ pub fn refusal(paths: &[VPath]) -> Option<String> {
     }
     for p in paths {
         if p.split_archive().is_some() || p.to_local_path().is_none() {
-            return Some(
-                "Delete permanently works on files and folders on this computer only (use \
-                 Delete elsewhere)"
-                    .into(),
-            );
+            return Some(tr("permanent_delete.local_only").to_owned());
         }
         if p.parent().is_none()
             || p.to_local_path()
                 .is_some_and(|l| l.parent().is_none() || l.file_name().is_none())
         {
-            return Some(format!("{} is a drive; it is never deleted", p.display()));
+            return Some(tr("permanent_delete.is_drive").replace("{path}", &p.display()));
         }
     }
     None
@@ -145,9 +141,9 @@ fn scan(paths: &[VPath], cancel: &AtomicBool) -> anyhow::Result<(Measured, Walke
     };
     let mut walked = Vec::with_capacity(paths.len());
     for p in paths {
-        let local = p
-            .to_local_path()
-            .ok_or_else(|| anyhow::anyhow!("{} is not on this computer", p.display()))?;
+        let local = p.to_local_path().ok_or_else(|| {
+            anyhow::anyhow!(tr("permanent_delete.not_local").replace("{path}", &p.display()))
+        })?;
         walked.push(walk(local, &mut m, cancel)?);
     }
     Ok((m, walked))
@@ -163,15 +159,13 @@ fn walk(
     let mut items = Vec::new();
     let mut stack = vec![root];
     while let Some(path) = stack.pop() {
+        // Untranslated: jobs.rs tells a cancel by this exact text.
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let meta = std::fs::symlink_metadata(&path)
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let Ok(kind) = kind_of(&meta) else {
-            anyhow::bail!(
-                "{} is a cloud placeholder or reparse point: Delete permanently never goes \
-                 into those (use Delete, or remove it in the app that syncs it)",
-                path.display()
-            );
+            anyhow::bail!(tr("permanent_delete.cloud_placeholder")
+                .replace("{path}", &path.display().to_string()));
         };
         match kind {
             Kind::Folder => {
@@ -337,11 +331,9 @@ pub fn run(
         anyhow::bail!(why);
     }
     let (now, walked) = scan(&confirmed.paths, cancel)?;
-    // English: the job runs on a worker thread (see i18n.rs).
     anyhow::ensure!(
         now.same_as(confirmed),
-        "Nothing deleted: the items changed since you confirmed ({} now)",
-        summary(&now)
+        tr("permanent_delete.changed").replace("{summary}", &summary(&now))
     );
     let mut p = keel_vfs::Progress {
         total_items: confirmed.paths.len(),
@@ -350,28 +342,30 @@ pub fn run(
     };
     for (path, items) in confirmed.paths.iter().zip(&walked) {
         if cancel.load(Ordering::Relaxed) {
+            // Untranslated: jobs.rs tells a cancel by this exact text.
             anyhow::ensure!(p.done_items > 0, "operation cancelled");
-            anyhow::bail!(
-                "Cancelled: {} of {} deleted permanently",
-                p.done_items,
-                confirmed.paths.len()
-            );
+            anyhow::bail!(tr("permanent_delete.cancelled")
+                .replace("{done}", &p.done_items.to_string())
+                .replace("{total}", &confirmed.paths.len().to_string()));
         }
         p.current = path.display();
         report(p.clone());
         let gone = items.iter().rev().try_for_each(|(item, kind)| {
-            remove(item, *kind).map_err(|e| anyhow::anyhow!("delete {}: {e}", item.display()))
+            remove(item, *kind).map_err(|e| {
+                anyhow::anyhow!(tr("permanent_delete.delete_failed")
+                    .replace("{path}", &item.display().to_string())
+                    .replace("{error}", &e.to_string()))
+            })
         });
         if let Err(e) = gone {
             if p.done_items == 0 {
                 return Err(e);
             }
-            anyhow::bail!(
-                "{} of {} deleted permanently; stopped at {}: {e:#}",
-                p.done_items,
-                confirmed.paths.len(),
-                path.display()
-            );
+            anyhow::bail!(tr("permanent_delete.stopped")
+                .replace("{done}", &p.done_items.to_string())
+                .replace("{total}", &confirmed.paths.len().to_string())
+                .replace("{path}", &path.display())
+                .replace("{error}", &format!("{e:#}")));
         }
         p.done_items += 1;
     }
@@ -464,6 +458,28 @@ mod tests {
         assert_eq!(got, ["Eliminar permanentemente", "Escribe la confirmación"]);
         // The phrase to type is never translated.
         assert_eq!(prompt, "Escribe \"delete 3\" para confirmar:");
+    }
+
+    #[test]
+    fn permanent_delete_errors_speak_spanish() {
+        let d = tmp("es");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), b"hello").unwrap();
+        let paths = vec![VPath::local(d.join("a.txt"))];
+        let cancel = AtomicBool::new(false);
+        let m = measure(&paths, &cancel).unwrap();
+        std::fs::write(d.join("a.txt"), b"hello again").unwrap();
+        crate::i18n::set("es");
+        let es = run(&m, &|_| {}, &cancel).unwrap_err().to_string();
+        crate::i18n::set("en");
+        let en = run(&m, &|_| {}, &cancel).unwrap_err().to_string();
+        assert!(
+            es.starts_with("No se eliminó nada: los elementos cambiaron desde que confirmaste"),
+            "{es}"
+        );
+        assert!(en.starts_with("Nothing deleted: the items changed"), "{en}");
+        assert!(d.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
