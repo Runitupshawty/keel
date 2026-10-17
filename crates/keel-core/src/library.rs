@@ -704,6 +704,7 @@ impl Library {
         }
         crate::backup::sweep_scratch(root, &dir);
         let db = Pool::open(&dir.join("library.db"), Store::Library)?;
+        crate::backup::sweep_partial(&db)?;
         let id = match db.meta("id")? {
             Some(id) => id,
             None => {

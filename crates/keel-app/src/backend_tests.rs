@@ -1093,3 +1093,27 @@ fn plan_lines_follow_the_language() {
     assert!(lines[0].starts_with("Crear carpeta "), "{lines:?}");
     assert!(lines[1].starts_with("Copiar "), "{lines:?}");
 }
+
+#[test]
+fn a_retry_never_deletes_a_backup_from_an_earlier_attempt() {
+    let s = served();
+    let b = LibraryBackend::Daemon(Remote::connect(s.daemon.name()).unwrap());
+    let file = s.files.path().join("main.keelbackup");
+    std::fs::write(&file, b"older backup").unwrap();
+    // An earlier attempt's backup, placed before its rename over `file` failed.
+    let ext = keel_core::backup::EXTENSION;
+    let fresh = file.with_extension(format!("{}.{ext}", std::process::id()));
+    std::fs::write(&fresh, b"earlier backup").unwrap();
+    let e = b.backup(&file).unwrap_err();
+    assert!(
+        format!("{e:#}").contains(&fresh.display().to_string()),
+        "{e:#}"
+    );
+    assert_eq!(std::fs::read(&fresh).unwrap(), b"earlier backup");
+    assert_eq!(std::fs::read(&file).unwrap(), b"older backup");
+    // Moved away, the next backup replaces the old one.
+    std::fs::remove_file(&fresh).unwrap();
+    b.backup(&file).unwrap();
+    assert!(keel_core::backup::inspect(&file).is_ok());
+    assert!(!fresh.exists());
+}
