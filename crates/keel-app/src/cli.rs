@@ -358,6 +358,9 @@ pub struct DuArgs {
     /// Count every name of a hard-linked file (by default a file counts once).
     #[arg(long)]
     pub count_hardlinks_each: bool,
+    /// Scan at background CPU and disk priority.
+    #[arg(long)]
+    pub low_priority: bool,
     /// Exit 3 when the outputs were written but some folders could not be read or the
     /// scan was cut short.
     #[arg(long)]
@@ -1428,6 +1431,7 @@ mod tests {
             "--follow-junctions",
             "--follow-mount-points",
             "--count-hardlinks-each",
+            "--low-priority",
             "--strict",
             "-q",
         ])
@@ -1456,6 +1460,7 @@ mod tests {
                 follow_junctions: true,
                 follow_mount_points: true,
                 count_hardlinks_each: true,
+                low_priority: true,
                 strict: true,
                 quiet: true,
                 ..DuArgs::default()

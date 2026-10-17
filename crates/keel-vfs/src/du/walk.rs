@@ -145,18 +145,24 @@ pub(super) fn ext_of(name: &str) -> Option<String> {
     Some(ext.to_lowercase())
 }
 
-fn pool(threads: usize) -> Result<rayon::ThreadPool> {
-    let n = match threads {
+fn pool(opts: &ScanOptions) -> Result<rayon::ThreadPool> {
+    let n = match opts.threads {
         0 => std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .clamp(2, 16),
         n => n.clamp(1, 64),
     };
+    let low = opts.low_priority;
     rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         // One task per folder level: deep trees nest deeply.
         .stack_size(32 << 20)
         .thread_name(|i| format!("keel-du-{i}"))
+        .start_handler(move |_| {
+            if low {
+                super::priority::lower_this_thread();
+            }
+        })
         .build()
         .context("scan threads")
 }
@@ -425,6 +431,10 @@ impl<'a> Walker<'a> {
 
     /// Walks device folders, one device connection per job, one request at a time.
     fn devices(&self, backend: &dyn Backend, jobs: Vec<DeviceJob>, deadline: Option<Instant>) {
+        // Runs on a device thread of its own (`mtp::on_device_thread`), which ends with it.
+        if self.opts.low_priority {
+            super::priority::lower_this_thread();
+        }
         for job in jobs {
             match backend.open(&job.device_id) {
                 Ok(mut s) => self.device(&mut *s, job, deadline),
@@ -651,7 +661,7 @@ pub(super) fn scan_with(
         true => Vec::new(),
         false => mtp::on_device_thread(|| resolve(devices, &devs))?,
     };
-    let pool = pool(opts.threads)?;
+    let pool = pool(opts)?;
     handle.start();
     let started = now_ns().div_euclid(1_000_000_000);
     let mut nodes = vec![Node::new(NodeKind::Top, "")];
@@ -881,7 +891,7 @@ pub(super) fn refresh_with(
     let path = tree.path(id).context("the item has no path")?;
     let opts = tree.options.clone();
     let filters = Compiled::new(&opts.filters)?;
-    let pool = pool(opts.threads)?;
+    let pool = pool(&opts)?;
     handle.start();
     // The folders above, for loop detection when links are followed.
     let mut base = Vec::new();

@@ -509,7 +509,7 @@ keel du --scan <paths…> | --all-drives | --load-from <file> [--top N] [--save 
         [--save-permissions-to <file.csv>] [--report <file.html> [--mail]] [--bom] [--size-on-disk]
         [--exclude GLOB…] [--exclude-path PATH…] [--exclude-regex RE] [--min-size SIZE] [--older-than AGE] [--newer-than AGE]
         [--no-hidden] [--no-system] [--follow-links | --follow-symlinks --follow-junctions --follow-mount-points]
-        [--count-hardlinks-each] [--strict] [--quiet] [--json]
+        [--count-hardlinks-each] [--low-priority] [--strict] [--quiet] [--json]
 keel tag add|remove <tag> <paths…>
 keel tag import-obsidian <vault> [--dry-run] [--json]
 keel plan copy|move <src…> --to <dir> [--on-conflict skip|overwrite|rename] [--json]

@@ -776,8 +776,15 @@ fn the_window_follows_size_options_set_elsewhere() {
 
 #[test]
 fn scan_options_follow_the_settings() {
+    // The window scans at low priority by default; `keel du` only with --low-priority.
     let d = DuSettings::default().scan_options();
-    assert_eq!(d, ScanOptions::default());
+    assert_eq!(
+        d,
+        ScanOptions {
+            low_priority: true,
+            ..ScanOptions::default()
+        }
+    );
     let s = DuSettings {
         count_hard_links_once: false,
         follow_symlinks: true,
@@ -804,6 +811,7 @@ fn older_settings_without_scan_options_keep_the_defaults() {
     assert!(s.count_hard_links_once);
     assert!(!(s.follow_symlinks || s.follow_junctions || s.follow_mount_points));
     assert!(!s.exclude_links);
+    assert!(s.low_priority);
 }
 
 /// The window scans with Settings → Disk usage's options, taken in by `poll`.

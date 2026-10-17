@@ -61,6 +61,11 @@ pub fn settings_page(ui: &mut Ui, s: &mut DuSettings) {
         tr("settings.disk_usage_page.exclude_links"),
     )
     .on_hover_text(tr("settings.disk_usage_page.exclude_links_tip"));
+    ui.checkbox(
+        &mut s.low_priority,
+        tr("settings.disk_usage_page.low_priority"),
+    )
+    .on_hover_text(tr("settings.disk_usage_page.low_priority_tip"));
     ui.horizontal(|ui| {
         ui.label(tr("settings.disk_usage_page.exclude_names"));
         ui.add(egui::TextEdit::singleline(&mut s.exclude_names).hint_text("*.tmp; node_modules"))
@@ -173,6 +178,11 @@ mod tests {
         h.run();
         assert!(h.state().follow_symlinks);
         assert!(h.state().scan_options().follow_symlinks);
+        assert!(h.state().scan_options().low_priority);
+        h.get_by_label("Scan at low priority").click();
+        h.run();
+        assert!(!h.state().low_priority);
+        assert!(!h.state().scan_options().low_priority);
     }
 
     #[test]
@@ -186,6 +196,7 @@ mod tests {
             chart_free: false,
             follow_symlinks: true,
             count_hard_links_once: false,
+            low_priority: false,
             types_width: 111.0,
             treemap_size: 222.0,
             tree_height: 333.0,
