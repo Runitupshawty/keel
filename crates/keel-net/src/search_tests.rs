@@ -105,3 +105,26 @@ async fn forgetting_a_device_turns_its_search_off() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test]
+async fn search_drops_hits_a_host_should_never_send() {
+    let (_dirs, a, b, aid, bid) = two().await;
+    a.set_search_peers([bid]);
+    let (hits, _) = b.search(&aid, "evil", 10).await.unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+        ["shared/evil"]
+    );
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test]
+async fn search_reports_truncated_when_the_grant_check_drops_hits() {
+    let (_dirs, a, b, aid, bid) = two().await;
+    a.set_search_peers([bid]);
+    let (hits, truncated) = b.search(&aid, "edge", 10).await.unwrap();
+    assert_eq!((hits.len(), truncated), (10, true));
+    a.close().await;
+    b.close().await;
+}

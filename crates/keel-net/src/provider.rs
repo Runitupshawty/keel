@@ -58,7 +58,7 @@ fn file_target(p: &VPath) -> Result<(PeerId, String, String)> {
 
 /// A name the host sent that cannot be addressed back (or would escape a local folder
 /// when copied) is left out of listings.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('/') && scope::valid_path(name)
 }
 
