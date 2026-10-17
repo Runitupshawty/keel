@@ -299,11 +299,17 @@ pub(crate) fn scan<R: Read + Seek>(r: &mut R, limit: u64) -> Result<Scan> {
         .checked_mul(geo.cluster)
         .ok_or_else(|| corrupt("bad $MFT location"))?;
     read_at(r, mft_off, &mut rec).map_err(|_| corrupt("the $MFT could not be read"))?;
-    let mft = match fixup(&mut rec).then(|| parse_record(&rec)).flatten() {
+    let (mft, mft_cut) = match fixup(&mut rec).then(|| parse_record(&rec)).flatten() {
         Some(Record {
-            data: Some(DataAttr::NonResident { runs, .. }),
+            data: Some(DataAttr::NonResident { runs, size, .. }),
+            attr_list,
             ..
-        }) if !overlap(&runs) => runs,
+        }) if !overlap(&runs) => {
+            // Extension records hold the rest of a $MFT this piece does not cover.
+            let covered = runs.iter().map(|r| r.1).fold(0u64, u64::saturating_add);
+            let cut = attr_list || covered.saturating_mul(geo.cluster) < size;
+            (runs, cut)
+        }
         _ => return Err(corrupt("the $MFT record is damaged")),
     };
     let mut dirs: HashMap<u64, Dir> = HashMap::new();
@@ -395,6 +401,14 @@ pub(crate) fn scan<R: Read + Seek>(r: &mut R, limit: u64) -> Result<Scan> {
         }
     }
     let mut notes: Vec<String> = Vec::new();
+    // shortcut: extension records are not followed; walk the attribute list to read the rest.
+    if mft_cut {
+        notes.push(
+            "the $MFT is in several pieces; only its first piece was scanned, so some deleted \
+             files may be missing"
+                .into(),
+        );
+    }
     if alloc.is_none() {
         notes.push("$Bitmap could not be read: confidence unknown".into());
     }
