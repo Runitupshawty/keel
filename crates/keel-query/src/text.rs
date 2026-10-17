@@ -339,9 +339,135 @@ pub(crate) fn file_counts(os_path: Option<&std::path::Path>, path: &str) -> Opti
     reader_counts(open_text(os_path, path)?, CONTENT_CHUNK, CONTENT_MAX_BYTES)
 }
 
+/// Known file signatures for `file-signature:`: a name and the (offset, bytes) parts the
+/// file's first [`SIGNATURE_BYTES`] bytes must all hold. The first match names the file.
+const SIGNATURES: &[(&str, &[Magic])] = &[
+    ("jpg", &[(0, b"\xFF\xD8\xFF")]),
+    ("png", &[(0, b"\x89PNG\r\n\x1A\n")]),
+    ("gif", &[(0, b"GIF87a")]),
+    ("gif", &[(0, b"GIF89a")]),
+    ("bmp", &[(0, b"BM")]),
+    ("tif", &[(0, b"II*\0")]),
+    ("tif", &[(0, b"MM\0*")]),
+    ("webp", &[(0, b"RIFF"), (8, b"WEBP")]),
+    ("wav", &[(0, b"RIFF"), (8, b"WAVE")]),
+    ("pdf", &[(0, b"%PDF-")]),
+    ("zip", &[(0, b"PK\x03\x04")]),
+    ("zip", &[(0, b"PK\x05\x06")]),
+    ("7z", &[(0, b"7z\xBC\xAF\x27\x1C")]),
+    ("rar", &[(0, b"Rar!\x1A\x07")]),
+    ("gz", &[(0, b"\x1F\x8B")]),
+    ("exe", &[(0, b"MZ")]),
+    ("elf", &[(0, b"\x7FELF")]),
+    ("mp3", &[(0, b"ID3")]),
+    ("flac", &[(0, b"fLaC")]),
+    ("ogg", &[(0, b"OggS")]),
+    ("mp4", &[(4, b"ftyp")]),
+    ("sqlite", &[(0, b"SQLite format 3\0")]),
+    ("class", &[(0, b"\xCA\xFE\xBA\xBE")]),
+];
+
+/// Bytes a file holds at an offset.
+type Magic = (usize, &'static [u8]);
+
+/// `file-signature:` reads at most this many first bytes of a file.
+const SIGNATURE_BYTES: usize = 16;
+
+/// The signature name a `file-signature:` value means (lower case, aliases resolved), or
+/// `None` for a name not in [`SIGNATURES`].
+pub(crate) fn signature_name(value: &str) -> Option<&'static str> {
+    let v = value.to_ascii_lowercase();
+    let v = match v.as_str() {
+        "jpeg" => "jpg",
+        "tiff" => "tif",
+        "dll" => "exe",
+        v => v,
+    };
+    SIGNATURES.iter().map(|(n, _)| *n).find(|n| *n == v)
+}
+
+/// The signature name of the regular file at `path` from its first [`SIGNATURE_BYTES`]
+/// bytes, with [`file_contains`]' guards except the size cap (a 4 GB video still matches).
+pub(crate) fn file_signature(
+    os_path: Option<&std::path::Path>,
+    path: &str,
+) -> Option<&'static str> {
+    let mut head = [0u8; SIGNATURE_BYTES];
+    let n = fill(&mut open_file(os_path, path, u64::MAX)?, &mut head).ok()?;
+    signature_of(&head[..n])
+}
+
+fn signature_of(head: &[u8]) -> Option<&'static str> {
+    SIGNATURES.iter().find_map(|(name, parts)| {
+        parts
+            .iter()
+            .all(|(at, magic)| head.get(*at..at + magic.len()) == Some(*magic))
+            .then_some(*name)
+    })
+}
+
+/// CRC-32/IEEE lookup table (reflected polynomial 0xEDB88320), built at compile time.
+const CRC_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+/// The CRC-32 (as zip computes it) of the regular file at `path`, with [`file_counts`]'
+/// guards: folders, special files, unreadable files, cloud placeholders and files over
+/// [`CONTENT_MAX_BYTES`] give `None`.
+pub(crate) fn file_crc32(os_path: Option<&std::path::Path>, path: &str) -> Option<u32> {
+    reader_crc32(open_text(os_path, path)?, CONTENT_CHUNK, CONTENT_MAX_BYTES)
+}
+
+/// [`file_crc32`] over any reader, `chunk` bytes at a time; `None` for a read error or more
+/// than `max_bytes`.
+fn reader_crc32(r: impl Read, chunk: usize, max_bytes: u64) -> Option<u32> {
+    let mut r = r.take(max_bytes.saturating_add(1));
+    let mut buf = vec![0u8; chunk];
+    let (mut crc, mut read) = (0xFFFF_FFFFu32, 0u64);
+    loop {
+        let n = fill(&mut r, &mut buf).ok()?;
+        read += n as u64;
+        if read > max_bytes {
+            return None;
+        }
+        for &b in &buf[..n] {
+            crc = CRC_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        if n < buf.len() {
+            return Some(!crc);
+        }
+    }
+}
+
 /// The file at `path` (the real OS path when there is one), opened when it is a regular,
 /// local file of at most [`CONTENT_MAX_BYTES`].
 fn open_text(os_path: Option<&std::path::Path>, path: &str) -> Option<std::fs::File> {
+    open_file(os_path, path, CONTENT_MAX_BYTES)
+}
+
+/// The file at `path` (the real OS path when there is one), opened when it is a regular,
+/// local file of at most `max_bytes`.
+fn open_file(
+    os_path: Option<&std::path::Path>,
+    path: &str,
+    max_bytes: u64,
+) -> Option<std::fs::File> {
     // shortcut: the path can become a FIFO between `metadata` and `open` (the open would then
     // block); opening with O_NONBLOCK and checking the handle closes that, upgrade if a source
     // hands over paths an attacker can swap.
@@ -355,7 +481,7 @@ fn open_text(os_path: Option<&std::path::Path>, path: &str) -> Option<std::fs::F
         None => std::path::Path::new(path),
     };
     let m = std::fs::metadata(path).ok()?;
-    if !m.is_file() || placeholder(&m) || m.len() > CONTENT_MAX_BYTES {
+    if !m.is_file() || placeholder(&m) || m.len() > max_bytes {
         return None;
     }
     std::fs::File::open(path).ok()
@@ -763,6 +889,69 @@ mod tests {
         std::fs::write(&f, b"x y\nz").unwrap();
         assert_eq!(file_counts(Some(&d), ""), None);
         assert_eq!(file_counts(Some(&f), ""), Some((2, 3)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn crc32_matches_the_standard_check_value() {
+        assert_eq!(
+            reader_crc32(&b"123456789"[..], 4, u64::MAX),
+            Some(0xCBF4_3926)
+        );
+        assert_eq!(
+            reader_crc32(&b"123456789"[..], 9, u64::MAX),
+            Some(0xCBF4_3926)
+        );
+        assert_eq!(reader_crc32(&b""[..], 4, u64::MAX), Some(0));
+        assert_eq!(reader_crc32(&b"123456789"[..], 4, 8), None);
+        let d = std::env::temp_dir().join(format!("keel-query-crc-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("check.txt");
+        std::fs::write(&f, b"123456789").unwrap();
+        let e = d.join("empty");
+        std::fs::write(&e, b"").unwrap();
+        assert_eq!(file_crc32(Some(&f), ""), Some(0xCBF4_3926));
+        assert_eq!(file_crc32(Some(&e), ""), Some(0));
+        assert_eq!(file_crc32(Some(&d), ""), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn file_signature_reads_only_the_first_bytes() {
+        let d = std::env::temp_dir().join(format!("keel-query-sig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let w = |name: &str, bytes: &[u8]| {
+            let p = d.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let png = w("a.png", b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR");
+        let webp = w("a.webp", b"RIFF\x10\0\0\0WEBPVP8 ");
+        let wav = w("a.wav", b"RIFF\x10\0\0\0WAVEfmt ");
+        let mp4 = w("a.mp4", b"\0\0\0\x18ftypmp42");
+        let txt = w("a.txt", b"just some text");
+        let short = w("short", b"RI");
+        assert_eq!(file_signature(Some(&png), ""), Some("png"));
+        assert_eq!(file_signature(Some(&webp), ""), Some("webp"));
+        assert_eq!(file_signature(Some(&wav), ""), Some("wav"));
+        assert_eq!(file_signature(Some(&mp4), ""), Some("mp4"));
+        assert_eq!(file_signature(Some(&txt), ""), None);
+        assert_eq!(file_signature(Some(&short), ""), None);
+        assert_eq!(file_signature(Some(&d), ""), None);
+        #[cfg(unix)]
+        {
+            // A FIFO with no writer would block an open: it is never opened.
+            let fifo = d.join("pipe");
+            let ok = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if ok.is_ok_and(|s| s.success()) {
+                assert_eq!(file_signature(Some(&fifo), ""), None);
+            }
+        }
+        assert_eq!(signature_name("JPEG"), Some("jpg"));
+        assert_eq!(signature_name("tiff"), Some("tif"));
+        assert_eq!(signature_name("dll"), Some("exe"));
+        assert_eq!(signature_name("docx"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

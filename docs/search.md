@@ -244,6 +244,8 @@ content indexed, `L` reparse point, `M` recall on data access, `N` normal, `O` o
 | `utf16becontent:` | the file's text, read as UTF-16 big-endian, contains the value |
 | `line-count:` | the number of lines in the file's text: `line-count:>100`, `line-count:0` (an empty file); a last line without a newline counts |
 | `word-count:` | the number of words (runs of non-space characters, the text read as UTF-8) in the file's text: `word-count:10..50` |
+| `file-signature:` | the file's first bytes are that type's signature, whatever its extension: `file-signature:jpg;png`; alone, any known signature. Types: `jpg` (`jpeg`), `png`, `gif`, `bmp`, `tif` (`tiff`), `webp`, `wav`, `pdf`, `zip`, `7z`, `rar`, `gz`, `exe` (`dll`), `elf`, `mp3` (an ID3 tag), `flac`, `ogg`, `mp4`, `sqlite`, `class` |
+| `crc32:` | the CRC-32 of the file's bytes (as zip computes it), 8 hex digits: `crc32:cbf43926`, `crc32:0xCBF43926` |
 
 The value is a plain piece of text (quote it for spaces or `;`); `*` and `?` are ordinary
 characters here, not wildcards. It follows the term's case and diacritics settings like a name
@@ -259,6 +261,10 @@ functions: it would open the listed files.
 units); alone they match files with at least one line or word. They read the whole file under
 the same limits as `content:`, and a file with a NUL byte in its first 8 KiB counts as binary:
 it never matches, like a file that cannot be read.
+
+`file-signature:` reads only the first 16 bytes of a file, so it has no size limit; an unknown
+type name is an error. `crc32:` reads the whole file under the same limits as `content:`.
+Neither ever matches a folder.
 
 ### Tree functions
 
@@ -432,7 +438,7 @@ so a query never silently matches the wrong thing:
 | Functions | Why |
 |---|---|
 | `textplain:` | text read through a Windows IFilter (Task 73) |
-| `perceived-type:`, `content-type:`, `document-content-type:`, `file-signature:`, `shortcut-target:`, `volume-label:`, `location:`, `loc:`, `computer:`, `url:`, `owner:`, `protected:`, `offline:`, `online:`, `offline-availability:`, `offline-status:`, `is-running:`, `shared-with:`, `status:`, `content-status:`, `character-encoding:`, `page-count:`, `slide-count:`, `total-editing-time:`, `md5:`, `sha1:`, `sha256:`, `crc32:`, `crc64:`, `crc:`, `digital-signature-name:`, `digital-signature-timestamp:`, `version:`, `product-name:`, `product-version:`, `company:`, `copyright:`, `trademarks:`, `description:`, `details:`, `system-index:`, `si:` | file properties read from disk (Task 73) |
+| `perceived-type:`, `content-type:`, `document-content-type:`, `shortcut-target:`, `volume-label:`, `location:`, `loc:`, `computer:`, `url:`, `owner:`, `protected:`, `offline:`, `online:`, `offline-availability:`, `offline-status:`, `is-running:`, `shared-with:`, `status:`, `content-status:`, `character-encoding:`, `page-count:`, `slide-count:`, `total-editing-time:`, `md5:`, `sha1:`, `sha256:`, `crc64:`, `crc:`, `digital-signature-name:`, `digital-signature-timestamp:`, `version:`, `product-name:`, `product-version:`, `company:`, `copyright:`, `trademarks:`, `description:`, `details:`, `system-index:`, `si:` | file properties read from disk (Task 73) |
 | `width:`, `wide:`, `height:`, `high:`, `dimensions:`, `orientation:`, `bit-depth:`, `bpp:`, `horizontal-resolution:`, `vertical-resolution:`, `aspect-ratio:`, `camera-maker:`, `camera-model:`, `lens-model:`, `aperture:`, `f-stop:`, `max-aperture:`, `exposure-time:`, `exposure-bias:`, `exposure-program:`, `exif-version:`, `flash-mode:`, `focal-length:`, `35mm-focal-length:`, `iso-speed:`, `light-source:`, `metering-mode:`, `brightness:`, `contrast:`, `saturation:`, `white-balance:`, `subject-distance:`, `latitude:`, `longitude:`, `altitude:` | image properties (Task 73) |
 | `album:`, `album-artist:`, `artist:`, `authors:`, `composer:`, `conductor:`, `director:`, `producer:`, `writer:`, `genre:`, `mood:`, `title:`, `subtitle:`, `track:`, `year:`, `beats-per-minute:`, `bpm:`, `initial-key:`, `length:`, `duration:`, `audio-bitrate:`, `audio-bits-per-sample:`, `audio-channels:`, `audio-format:`, `audio-sample-rate:`, `audio-track-count:`, `video-bitrate:`, `video-format:`, `video-track-count:`, `subtitle-track-count:`, `total-bitrate:`, `frame-count:`, `frame-rate:`, `fps:`, `language:`, `part-of-a-compilation:`, `part-of-set:`, `period:`, `encoded-by:`, `publisher:`, `parental-rating:`, `parental-rating-reason:` | audio and video properties (Task 73) |
 | `subject:`, `comment:`, `category:`, `tags:`, `tag:`, `rating:`, `people:`, `last-author:`, `software:`, `from:`, `to:` | document properties (Task 73) |
