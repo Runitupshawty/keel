@@ -3067,3 +3067,25 @@ ext_tip = "Type an extension and press Enter: ext:<extension>"
 not_local = "The Windows menu works on files in one folder on this computer"
 select_first = "Select files or folders first"
 error = "More options: {error}"
+
+# Settings → Keyboard: why a key cannot be bound (keymap.rs, Chord::reserved).
+[keymap_reserved]
+cannot_bind = "{key} cannot be bound: {why}"
+clipboard = "it is the clipboard's (Copy, Cut, Paste)"
+clipboard_insert = "it is the clipboard's (Ctrl+Insert, Shift+Insert, Shift+Delete)"
+zoom = "it zooms the window (Ctrl+= / Ctrl+- / Ctrl+0)"
+tab = "Tab moves the keyboard focus"
+escape = "plain Esc closes dialogs, menus and the filter"
+types_text = "it types text (filter-on-typing); add Ctrl or Alt"
+
+# Windows: the notification-area icon (tray.rs).
+[tray]
+tooltip = "Keel"
+show = "Show Keel"
+new_window = "New window"
+exit = "Exit"
+failed = "Could not create the tray icon; closing will exit Keel"
+
+# Dragging files out to other apps (dragout.rs).
+[dragout]
+local_only = "Only local files can be dragged to other apps"

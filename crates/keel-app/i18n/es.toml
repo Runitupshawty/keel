@@ -431,6 +431,22 @@ settings = "Ajustes"
 "sidebar.pin" = "Añadir a la barra lateral"
 "filelist.open" = "Abrir lista de archivos…"
 "filelist.export" = "Exportar resultados…"
+palette = "Paleta de comandos"
+cancel = "Cancelar: cerrar el filtro o un cambio de nombre"
+"edit.undo" = "Deshacer"
+"go.backspace" = "Carpeta superior (en una búsqueda: borrar un carácter)"
+"select.toggle" = "Seleccionar o deseleccionar el elemento del cursor"
+"finder.space" = "Vista rápida, o seleccionar el elemento del cursor (Ajustes)"
+"terminal.leave" = "Salir del terminal"
+"cursor.up" = "Cursor arriba"
+"cursor.down" = "Cursor abajo"
+"cursor.left" = "Cursor a la izquierda"
+"cursor.right" = "Cursor a la derecha"
+"cursor.page_up" = "Cursor una página arriba"
+"cursor.page_down" = "Cursor una página abajo"
+"cursor.home" = "Cursor al primer elemento"
+"cursor.end" = "Cursor al último elemento"
+"file.shell_menu" = "Más opciones (el menú de Windows)"
 
 [settings.appearance_page]
 style = "Estilo"
@@ -3179,3 +3195,25 @@ ext_tip = "Escribe una extensión y pulsa Intro: ext:<extensión>"
 not_local = "El menú de Windows funciona con archivos de una sola carpeta de este equipo"
 select_first = "Selecciona primero archivos o carpetas"
 error = "Más opciones: {error}"
+
+# Settings → Keyboard: why a key cannot be bound (keymap.rs, Chord::reserved).
+[keymap_reserved]
+cannot_bind = "{key} no se puede asignar: {why}"
+clipboard = "es del portapapeles (Copiar, Cortar, Pegar)"
+clipboard_insert = "es del portapapeles (Ctrl+Insert, Shift+Insert, Shift+Delete)"
+zoom = "cambia el zoom de la ventana (Ctrl+= / Ctrl+- / Ctrl+0)"
+tab = "Tab mueve el foco del teclado"
+escape = "Esc sin modificadores cierra diálogos, menús y el filtro"
+types_text = "escribe texto (filtrar al escribir); añade Ctrl o Alt"
+
+# Windows: the notification-area icon (tray.rs).
+[tray]
+tooltip = "Keel"
+show = "Mostrar Keel"
+new_window = "Nueva ventana"
+exit = "Salir"
+failed = "No se pudo crear el icono de la bandeja; al cerrar se saldrá de Keel"
+
+# Dragging files out to other apps (dragout.rs).
+[dragout]
+local_only = "Solo se pueden arrastrar a otras aplicaciones los archivos locales"

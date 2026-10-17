@@ -188,30 +188,30 @@ impl Chord {
             )
     }
 
-    /// Why this chord can never be bound to `id`, if so.
+    /// Why this chord can never be bound to `id` (in the current language), if so.
     pub fn reserved(self, id: &str) -> Option<&'static str> {
         let plain = !self.command && !self.alt;
         // egui-winit turns these into clipboard events (with any extra modifier): the key
         // itself never arrives.
         if self.command && matches!(self.key, Key::C | Key::X | Key::V) {
-            return Some("it is the clipboard's (Copy, Cut, Paste)");
+            return Some(tr("keymap_reserved.clipboard"));
         }
         if (self.key == Key::Insert && (self.command || self.shift))
             || (self.key == Key::Delete && self.shift)
         {
-            return Some("it is the clipboard's (Ctrl+Insert, Shift+Insert, Shift+Delete)");
+            return Some(tr("keymap_reserved.clipboard_insert"));
         }
         if self.command && matches!(self.key, Key::Equals | Key::Plus | Key::Minus | Key::Num0) {
-            return Some("it zooms the window (Ctrl+= / Ctrl+- / Ctrl+0)");
+            return Some(tr("keymap_reserved.zoom"));
         }
         if plain && self.key == Key::Tab {
-            return Some("Tab moves the keyboard focus");
+            return Some(tr("keymap_reserved.tab"));
         }
         if plain && !self.shift && self.key == Key::Escape && id != ESCAPE_ID {
-            return Some("plain Esc closes dialogs, menus and the filter");
+            return Some(tr("keymap_reserved.escape"));
         }
         if plain && types_text(self.key) {
-            return Some("it types text (filter-on-typing); add Ctrl or Alt");
+            return Some(tr("keymap_reserved.types_text"));
         }
         None
     }
@@ -350,9 +350,10 @@ const HIDDEN: &[&str] = if cfg!(target_os = "macos") {
 
 /// The ids of the commands `commands()` registers only on some platforms (the NTFS
 /// compression is Windows-only): the i18n `[command]` tables translate them for every
-/// platform, so the key tests accept them where `commands()` lacks them.
+/// platform, so the key tests accept them where `commands()` lacks them (More options,
+/// the Windows menu, is Windows-only too).
 #[cfg(test)]
-pub const PLATFORM_ONLY_COMMANDS: &[&str] = &["file.compress_ntfs"];
+pub const PLATFORM_ONLY_COMMANDS: &[&str] = &["file.compress_ntfs", "file.shell_menu"];
 
 /// Every command, in the palette's order (context ones first, then the global ones), then
 /// the keys the palette does not list.
@@ -1089,7 +1090,9 @@ impl Keymap {
         let all = commands();
         let me = all.iter().find(|c| c.id == id).ok_or("no such command")?;
         if let Some(why) = chord.reserved(id) {
-            return Err(format!("{} cannot be bound: {why}", chord.label()));
+            return Err(tr("keymap_reserved.cannot_bind")
+                .replace("{key}", &chord.label())
+                .replace("{why}", why));
         }
         let mine = self.chords(me);
         if mine.contains(&chord) {
@@ -1656,6 +1659,42 @@ mod tests {
         let notice = page.notice.unwrap().0;
         assert!(notice.ends_with("ya es de este comando"), "{notice}");
         crate::i18n::set("en");
+    }
+
+    /// Settings → Keyboard lists every command, not only the palette's: each needs a
+    /// Spanish name (the Windows-only ones are checked by their ids).
+    #[test]
+    fn every_command_has_a_spanish_name() {
+        crate::i18n::set("es");
+        let ids = (commands()
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+            .into_iter())
+        .chain(PLATFORM_ONLY_COMMANDS.iter().copied());
+        let missing: Vec<_> = ids
+            .filter(|id| crate::i18n::command(id, "\u{0}") == "\u{0}")
+            .collect();
+        crate::i18n::set("en");
+        assert!(missing.is_empty(), "es.toml [command] lacks {missing:?}");
+    }
+
+    #[test]
+    fn reserved_reasons_are_translated() {
+        let ctrl_c = Chord::parse("Ctrl+C").unwrap();
+        crate::i18n::set("es");
+        let es = ctrl_c.reserved("go.up");
+        let err = Keymap::default().bind("go.up", ctrl_c, false).unwrap_err();
+        crate::i18n::set("en");
+        assert_eq!(es, Some("es del portapapeles (Copiar, Cortar, Pegar)"));
+        assert!(
+            err.ends_with("no se puede asignar: es del portapapeles (Copiar, Cortar, Pegar)"),
+            "{err}"
+        );
+        assert_eq!(
+            ctrl_c.reserved("go.up"),
+            Some("it is the clipboard's (Copy, Cut, Paste)")
+        );
     }
 
     const CMD: Modifiers = Modifiers::COMMAND;
