@@ -2293,7 +2293,7 @@ fn unsupported_functions_are_refused_with_the_reason() {
     for s in [
         "textplain:x",
         "horizontal-resolution:>100",
-        "artist:x",
+        "composer:x",
         "md5:x",
         "tag:x",
         "filelist-filename:x",

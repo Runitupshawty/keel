@@ -6,6 +6,7 @@ All notable changes to Keel are listed here. The format follows [Keep a Changelo
 
 ### Added
 
+- Search language: `artist:`, `album-artist:`, `album:`, `title:`, `genre:`, `comment:`, `track:` and `year:` read the tags of MP3 (ID3v2 and ID3v1) and FLAC (Vorbis comment) files: `artist:beatles`, `track:<5`, `year:1990..1999`. Text tags match like a name; files without the tag never match. See [Search](docs/search.md).
 - Search language: `filelist:"a.txt|b.txt|c d.pdf"` finds items whose whole name is one of the listed names (`|` or `;` between names; case, diacritics and wildcards apply per name). `filelist-filename:` and `filelist-full-path:` are still not supported. See [Search](docs/search.md).
 - Library sync carries collections: creating, renaming and deleting one, and putting items in or taking them out, reach your other synced devices (items land on the same content, or on the file in that device's folder). Item order stays per device; a received collection whose name you already use gets a free one (`Trip (2)`). A device on an older Keel is not sent them ([Devices](docs/devices.md)).
 - With the Everything backend, a query Keel's search language does not accept (`size:big`, an unclosed `<`) shows the problem and where it is beside the search box. Regex mode and the other backends are not checked yet.

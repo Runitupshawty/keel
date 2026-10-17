@@ -145,6 +145,8 @@ pub enum FnKind {
     Crc32,
     /// An image's size, read from its header (`width:>1000`, `orientation:portrait`).
     Image(ImageProp),
+    /// An MP3 or FLAC tag, read from its headers (`artist:beatles`, `year:1990..1999`).
+    Audio(AudioProp),
     /// A UI-state function (`sort:`, `columns:`, ...): recorded, never filters.
     Ui,
     /// Known, not evaluated yet: the reason (which task adds it).
@@ -164,6 +166,28 @@ pub enum ImageProp {
     BitDepth,
     /// Width divided by height (`aspect-ratio:16:9`).
     AspectRatio,
+}
+
+/// What [`FnKind::Audio`] tests: an ID3 or Vorbis comment tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioProp {
+    Artist,
+    AlbumArtist,
+    Album,
+    Title,
+    Genre,
+    Comment,
+    /// The track number (`3/12` is 3).
+    Track,
+    /// The year (the first 4 digits of the date).
+    Year,
+}
+
+impl AudioProp {
+    /// `track:` and `year:` take numbers; the others text.
+    pub fn is_number(self) -> bool {
+        matches!(self, AudioProp::Track | AudioProp::Year)
+    }
 }
 
 /// What [`FnKind::TextCount`] counts.
@@ -331,6 +355,46 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
         &["aspect-ratio"],
         K::Image(ImageProp::AspectRatio),
         "width divided by height, read from its header (`aspect-ratio:16:9`, `aspect-ratio:>1.5`)"
+    ),
+    f!(
+        &["artist"],
+        K::Audio(AudioProp::Artist),
+        "the MP3 (ID3) or FLAC artist tag contains the text (`artist:beatles`)"
+    ),
+    f!(
+        &["album-artist"],
+        K::Audio(AudioProp::AlbumArtist),
+        "the MP3 (ID3) or FLAC album artist tag contains the text"
+    ),
+    f!(
+        &["album"],
+        K::Audio(AudioProp::Album),
+        "the MP3 (ID3) or FLAC album tag contains the text"
+    ),
+    f!(
+        &["title"],
+        K::Audio(AudioProp::Title),
+        "the MP3 (ID3) or FLAC title tag contains the text"
+    ),
+    f!(
+        &["genre"],
+        K::Audio(AudioProp::Genre),
+        "the MP3 (ID3) or FLAC genre tag contains the text (`genre:rock`)"
+    ),
+    f!(
+        &["comment"],
+        K::Audio(AudioProp::Comment),
+        "the MP3 (ID3) or FLAC comment tag contains the text"
+    ),
+    f!(
+        &["track"],
+        K::Audio(AudioProp::Track),
+        "the MP3 (ID3) or FLAC track number (`track:<5`)"
+    ),
+    f!(
+        &["year"],
+        K::Audio(AudioProp::Year),
+        "the MP3 (ID3) or FLAC year tag (`year:1990..1999`)"
     ),
     f!(
         &["full-path", "fullpath"],
@@ -773,8 +837,8 @@ pub static UNSUPPORTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "album", "album-artist", "artist", "authors", "composer", "conductor", "director",
-            "producer", "writer", "genre", "mood", "title", "subtitle", "track", "year",
+            "authors", "composer", "conductor", "director",
+            "producer", "writer", "mood", "subtitle",
             "beats-per-minute", "bpm", "initial-key", "length", "duration", "audio-bitrate",
             "audio-bits-per-sample", "audio-channels", "audio-format", "audio-sample-rate",
             "audio-track-count", "video-bitrate", "video-format", "video-track-count",
@@ -786,7 +850,7 @@ pub static UNSUPPORTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "subject", "comment", "category", "tags", "tag", "rating", "people", "last-author",
+            "subject", "category", "tags", "tag", "rating", "people", "last-author",
             "software", "from", "to",
         ],
         "a document property (Phase 15, Task 73)",
