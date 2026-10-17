@@ -1156,7 +1156,18 @@ struct Node {
     path: VPath,
 }
 
-/// Every file and folder of `path` on `provider`, refusing links.
+/// Refuses a name from outside the zip that `safe_name` would change or reject (`a\b`
+/// would land as `a/b`, `x:y` would be hidden from the listing).
+fn plain_entry_name(name: &str) -> Result<()> {
+    ensure!(
+        safe_name(name).is_ok_and(|n| n == name),
+        "{name} cannot be a name inside a zip"
+    );
+    Ok(())
+}
+
+/// Every file and folder of `path` on `provider`, refusing links, special files and names
+/// a zip cannot hold.
 fn walk(
     provider: &dyn crate::Provider,
     path: &VPath,
@@ -1173,6 +1184,15 @@ fn walk(
         "copy/move of links is unsupported: {}",
         path.display()
     );
+    if let Some(local) = path.to_local_path() {
+        // A FIFO or device would block or never end when read (or opened by is_same_file).
+        let m = std::fs::symlink_metadata(&local)?;
+        ensure!(
+            m.is_file() || m.is_dir(),
+            "not a regular file or folder: {}",
+            path.display()
+        );
+    }
     let is_dir = e.kind == crate::Kind::Dir;
     nodes.push(Node {
         rel: rel.clone(),
@@ -1183,6 +1203,7 @@ fn walk(
     });
     if is_dir {
         for child in provider.list(path)? {
+            plain_entry_name(&child.name)?;
             walk(
                 provider,
                 &child.path,
@@ -1498,6 +1519,7 @@ pub(crate) fn transfer_into(
                 s.display()
             );
         }
+        plain_entry_name(s.name())?;
         let mut nodes = Vec::new();
         walk(&*provider, s, String::new(), &mut nodes, cancel, 0)?;
         for node in nodes.iter().filter(|n| !n.is_dir) {
