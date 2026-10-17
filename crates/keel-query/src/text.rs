@@ -463,7 +463,7 @@ fn open_text(os_path: Option<&std::path::Path>, path: &str) -> Option<std::fs::F
 
 /// The file at `path` (the real OS path when there is one), opened when it is a regular,
 /// local file of at most `max_bytes`.
-fn open_file(
+pub(crate) fn open_file(
     os_path: Option<&std::path::Path>,
     path: &str,
     max_bytes: u64,

@@ -309,3 +309,60 @@ fn unknown_signature_and_bad_crc_are_parse_errors() {
     assert_eq!(err("crc32:12").message, "crc32: needs 8 hex digits");
     assert!(err("file-signature:<png").message.contains('<'));
 }
+
+#[test]
+fn width_height_dimensions_orientation_match_real_files() {
+    let d = dir("image");
+    let png = file(
+        &d,
+        "a.png",
+        b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02",
+    );
+    let gif = file(&d, "b.gif", b"GIF89a\x02\0\x05\0");
+    let txt = file(&d, "c.txt", b"3x2");
+    let folder = Row::new(&d);
+    let rows = [&png, &gif, &txt, &folder];
+    let names = |q: &str| -> Vec<&str> {
+        rows.iter()
+            .filter(|r| hit(q, r))
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    assert_eq!(names("width:3"), ["a.png"]);
+    assert_eq!(names("wide:<3"), ["b.gif"]);
+    assert_eq!(names("height:>1"), ["a.png", "b.gif"]);
+    assert_eq!(names("high:4..6"), ["b.gif"]);
+    assert_eq!(names("width:"), ["a.png", "b.gif"]);
+    assert_eq!(names("dimensions:3x2"), ["a.png"]);
+    assert_eq!(names("dimensions:>=2x2"), ["a.png", "b.gif"]);
+    assert_eq!(names("dimensions:>2x2"), Vec::<&str>::new());
+    assert_eq!(names("dimensions:1x1..3x5"), ["a.png", "b.gif"]);
+    assert_eq!(names("dimensions:"), ["a.png", "b.gif"]);
+    assert_eq!(names("orientation:portrait"), ["b.gif"]);
+    assert_eq!(names("orientation:LANDSCAPE"), ["a.png"]);
+    assert_eq!(names("orientation:square"), Vec::<&str>::new());
+    assert_eq!(names("ext:png;gif !dimensions:3x2"), ["b.gif"]);
+    let err = |q: &str| parse(q, &Options::default()).unwrap_err();
+    let e = err("orientation:tall");
+    assert_eq!(e.kind, ErrorKind::Value);
+    assert_eq!(
+        e.message,
+        "orientation: `tall` is not landscape, portrait or square"
+    );
+    assert_eq!(err("dimensions:1920").kind, ErrorKind::Value);
+    assert_eq!(err("width:big").kind, ErrorKind::Value);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn image_functions_are_refused_in_file_lists() {
+    for q in [
+        "width:>1",
+        "height:2",
+        "dimensions:3x2",
+        "orientation:square",
+        "wide:",
+    ] {
+        assert!(parse(q, &Options::default()).unwrap().reads_files(), "{q}");
+    }
+}

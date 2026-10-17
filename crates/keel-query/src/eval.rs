@@ -11,8 +11,9 @@ use chrono::{Datelike, Timelike};
 
 use crate::date::{local_fields, month_name, time_of_day, weekday_name, DateCtx, DateVal};
 use crate::functions::{
-    self, Count, DatePart, Encoding, FnKind, NumProp, Rel, TextProp, FILTER_MACROS,
+    self, Count, DatePart, Encoding, FnKind, ImageProp, NumProp, Rel, TextProp, FILTER_MACROS,
 };
+use crate::image_size::image_size;
 use crate::modifiers::Modifier;
 use crate::parse::{Ast, Expr, Item, Term};
 use crate::props::{attr, name_of, normalize, parent_of, ChildCounts, DateProp, Props};
@@ -108,6 +109,78 @@ enum Test {
     Signature(Option<&'static str>),
     /// The file's CRC-32 is this.
     Crc32(u32),
+    /// The image's size, read from its header, passes the test.
+    Image(ImageTest),
+}
+
+/// A test on an image's width and height.
+enum ImageTest {
+    Width(NumTest),
+    Height(NumTest),
+    /// Width and height, each compared (`dimensions:>1920x1080`).
+    Both(NumTest, NumTest),
+    /// How the width compares with the height: landscape is `Greater`.
+    Orientation(std::cmp::Ordering),
+}
+
+impl ImageTest {
+    fn eval(&self, w: u32, h: u32) -> bool {
+        let (fw, fh) = (Some(f64::from(w)), Some(f64::from(h)));
+        match self {
+            ImageTest::Width(t) => t.eval(fw),
+            ImageTest::Height(t) => t.eval(fh),
+            ImageTest::Both(tw, th) => tw.eval(fw) && th.eval(fh),
+            ImageTest::Orientation(o) => w.cmp(&h) == *o,
+        }
+    }
+}
+
+/// An image function's value: a number for `width:` and `height:`, `WxH` for `dimensions:`
+/// (each side compared, `!=` negates the pair), a word for `orientation:`.
+fn image_test(prop: ImageProp, item: &Item) -> Result<Node, Error> {
+    let t = match prop {
+        ImageProp::Width => ImageTest::Width(num_test(item, &parse_number)?),
+        ImageProp::Height => ImageTest::Height(num_test(item, &parse_number)?),
+        ImageProp::Dimensions => {
+            let ne = item.op == Some(CmpOp::Ne);
+            let eq = Item {
+                op: if ne { None } else { item.op },
+                ..item.clone()
+            };
+            let side = |first: bool, v: &str| -> Result<NumVal, String> {
+                let (w, h) = v
+                    .split_once(['x', 'X'])
+                    .ok_or_else(|| format!("dimensions: `{v}` is not WIDTHxHEIGHT (1920x1080)"))?;
+                parse_number(if first { w } else { h })
+            };
+            let l = leaf(
+                Test::Image(ImageTest::Both(
+                    num_test(&eq, &|v| side(true, v))?,
+                    num_test(&eq, &|v| side(false, v))?,
+                )),
+                CONTENT_COST,
+            );
+            return Ok(if ne { Node::Not(Box::new(l)) } else { l });
+        }
+        ImageProp::Orientation => {
+            let v = item.text.trim().to_ascii_lowercase();
+            ImageTest::Orientation(match v.as_str() {
+                "landscape" => std::cmp::Ordering::Greater,
+                "portrait" => std::cmp::Ordering::Less,
+                "square" => std::cmp::Ordering::Equal,
+                _ => {
+                    return Err(value_err(
+                        item,
+                        format!("orientation: `{v}` is not landscape, portrait or square"),
+                    ))
+                }
+            })
+        }
+    };
+    if prop == ImageProp::Orientation {
+        return eq_or_ne(item, leaf(Test::Image(t), CONTENT_COST));
+    }
+    Ok(leaf(Test::Image(t), CONTENT_COST))
 }
 
 /// An `exists:` value: a full path, or names from the item's folder.
@@ -366,7 +439,13 @@ impl Compiler<'_> {
     pub fn term(&self, t: &Term) -> Result<Node, Error> {
         if matches!(
             t.function.as_ref().map(|f| f.kind),
-            Some(FnKind::Content(_) | FnKind::TextCount(_) | FnKind::Signature | FnKind::Crc32)
+            Some(
+                FnKind::Content(_)
+                    | FnKind::TextCount(_)
+                    | FnKind::Signature
+                    | FnKind::Crc32
+                    | FnKind::Image(_)
+            )
         ) {
             // Also when `$` makes it a per-item (dynamic) leaf: that compiles a Content leaf
             // later.
@@ -640,6 +719,14 @@ impl Compiler<'_> {
                 }
                 FnKind::TextCount(c) => leaf(Test::TextCount(c, NumTest::NonZero), CONTENT_COST),
                 FnKind::Signature => leaf(Test::Signature(None), CONTENT_COST),
+                FnKind::Image(p) => leaf(
+                    Test::Image(match p {
+                        ImageProp::Width => ImageTest::Width(NumTest::NonZero),
+                        ImageProp::Height => ImageTest::Height(NumTest::NonZero),
+                        _ => ImageTest::Both(NumTest::Known, NumTest::Known),
+                    }),
+                    CONTENT_COST,
+                ),
                 _ => Node::And(Vec::new()),
             });
         }
@@ -767,6 +854,7 @@ impl Compiler<'_> {
                     u32::from_str_radix(v, 16).map_err(|_| value_err(item, CRC32_VALUE.into()))?;
                 eq_or_ne(item, leaf(Test::Crc32(crc), CONTENT_COST))?
             }
+            FnKind::Image(prop) => image_test(prop, item)?,
             FnKind::Root
             | FnKind::Empty
             | FnKind::Ui
@@ -1568,6 +1656,9 @@ impl Test {
             }
             Test::Crc32(want) => {
                 !p.is_dir() && text::file_crc32(p.os_path(), p.path()) == Some(*want)
+            }
+            Test::Image(t) => {
+                !p.is_dir() && image_size(p.os_path(), p.path()).is_some_and(|(w, h)| t.eval(w, h))
             }
         }
     }

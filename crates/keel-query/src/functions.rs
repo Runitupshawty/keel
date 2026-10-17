@@ -143,10 +143,23 @@ pub enum FnKind {
     Signature,
     /// The CRC-32 of the file's bytes, read from disk (`crc32:cbf43926`).
     Crc32,
+    /// An image's size, read from its header (`width:>1000`, `orientation:portrait`).
+    Image(ImageProp),
     /// A UI-state function (`sort:`, `columns:`, ...): recorded, never filters.
     Ui,
     /// Known, not evaluated yet: the reason (which task adds it).
     Unsupported(&'static str),
+}
+
+/// What [`FnKind::Image`] tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageProp {
+    Width,
+    Height,
+    /// Width and height together (`dimensions:1920x1080`).
+    Dimensions,
+    /// Landscape, portrait or square.
+    Orientation,
 }
 
 /// What [`FnKind::TextCount`] counts.
@@ -284,6 +297,26 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
         &["crc32"],
         K::Crc32,
         "the CRC-32 of the file's bytes, 8 hex digits"
+    ),
+    f!(
+        &["width", "wide"],
+        K::Image(ImageProp::Width),
+        "the image's width in pixels, read from its header (`width:>1000`)"
+    ),
+    f!(
+        &["height", "high"],
+        K::Image(ImageProp::Height),
+        "the image's height in pixels, read from its header (`height:800..1024`)"
+    ),
+    f!(
+        &["dimensions"],
+        K::Image(ImageProp::Dimensions),
+        "the image's width and height, read from its header (`dimensions:1920x1080`)"
+    ),
+    f!(
+        &["orientation"],
+        K::Image(ImageProp::Orientation),
+        "the image is landscape, portrait or square, read from its header"
     ),
     f!(
         &["full-path", "fullpath"],
@@ -715,7 +748,7 @@ pub static UNSUPPORTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "width", "wide", "height", "high", "dimensions", "orientation", "bit-depth", "bpp",
+            "bit-depth", "bpp",
             "horizontal-resolution", "vertical-resolution", "aspect-ratio", "camera-maker",
             "camera-model", "lens-model", "aperture", "f-stop", "max-aperture", "exposure-time",
             "exposure-bias", "exposure-program", "exif-version", "flash-mode", "focal-length",
