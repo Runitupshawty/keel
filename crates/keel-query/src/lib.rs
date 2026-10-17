@@ -319,6 +319,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_files_with_count_functions() {
+        let opts = Options::default();
+        for text in [
+            "line-count:>1",
+            "!word-count:0",
+            "a | word-count:",
+            "line-count:$namelen:",
+        ] {
+            assert!(parse(text, &opts).unwrap().reads_files(), "{text}");
+        }
+    }
+
+    #[test]
     fn reads_files_only_with_content_functions() {
         let mut opts = Options::default();
         opts.macros

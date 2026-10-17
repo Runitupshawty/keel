@@ -10,7 +10,9 @@ use std::sync::Arc;
 use chrono::{Datelike, Timelike};
 
 use crate::date::{local_fields, month_name, time_of_day, weekday_name, DateCtx, DateVal};
-use crate::functions::{self, DatePart, Encoding, FnKind, NumProp, Rel, TextProp, FILTER_MACROS};
+use crate::functions::{
+    self, Count, DatePart, Encoding, FnKind, NumProp, Rel, TextProp, FILTER_MACROS,
+};
 use crate::modifiers::Modifier;
 use crate::parse::{Ast, Expr, Item, Term};
 use crate::props::{attr, name_of, normalize, parent_of, ChildCounts, DateProp, Props};
@@ -100,6 +102,8 @@ enum Test {
     PathList(HashSet<String>, Fold),
     /// The file's text contains the folded needle.
     Content(Encoding, String, Fold),
+    /// The file's line or word count passes the test.
+    TextCount(Count, NumTest),
 }
 
 /// An `exists:` value: a full path, or names from the item's folder.
@@ -347,7 +351,7 @@ impl Compiler<'_> {
     pub fn term(&self, t: &Term) -> Result<Node, Error> {
         if matches!(
             t.function.as_ref().map(|f| f.kind),
-            Some(FnKind::Content(_))
+            Some(FnKind::Content(_) | FnKind::TextCount(_))
         ) {
             // Also when `$` makes it a per-item (dynamic) leaf: that compiles a Content leaf
             // later.
@@ -612,6 +616,7 @@ impl Compiler<'_> {
                 FnKind::Content(enc) => {
                     leaf(Test::Content(enc, String::new(), s.fold), CONTENT_COST)
                 }
+                FnKind::TextCount(c) => leaf(Test::TextCount(c, NumTest::NonZero), CONTENT_COST),
                 _ => Node::And(Vec::new()),
             });
         }
@@ -713,6 +718,10 @@ impl Compiler<'_> {
                     }
                 }
             }
+            FnKind::TextCount(c) => leaf(
+                Test::TextCount(c, num_test(item, &parse_number)?),
+                CONTENT_COST,
+            ),
             FnKind::Root
             | FnKind::Empty
             | FnKind::Ui
@@ -1496,6 +1505,16 @@ impl Test {
             }
             Test::Content(enc, needle, fold) => {
                 !p.is_dir() && text::file_contains(p.os_path(), p.path(), *enc, needle, *fold)
+            }
+            // `unknown` is never built here: a file Keel cannot count never matches.
+            Test::TextCount(which, t) => {
+                !p.is_dir()
+                    && text::file_counts(p.os_path(), p.path()).is_some_and(|(lines, words)| {
+                        t.eval(Some(match which {
+                            Count::Lines => lines,
+                            Count::Words => words,
+                        } as f64))
+                    })
             }
         }
     }

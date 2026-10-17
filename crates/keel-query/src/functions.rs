@@ -137,10 +137,19 @@ pub enum FnKind {
     Set(SetFn),
     /// The file's text, read from disk, contains the value (`content:`, `utf16content:`).
     Content(Encoding),
+    /// The number of lines or words in the file's text, read from disk (`line-count:>100`).
+    TextCount(Count),
     /// A UI-state function (`sort:`, `columns:`, ...): recorded, never filters.
     Ui,
     /// Known, not evaluated yet: the reason (which task adds it).
     Unsupported(&'static str),
+}
+
+/// What [`FnKind::TextCount`] counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count {
+    Lines,
+    Words,
 }
 
 /// How a related item is found from the item, for [`FnKind::Related`].
@@ -251,6 +260,16 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
         &["utf16becontent"],
         K::Content(Encoding::Utf16Be),
         "the file's text, read as UTF-16 big-endian, contains the value"
+    ),
+    f!(
+        &["line-count"],
+        K::TextCount(Count::Lines),
+        "the number of lines in the file's text (`line-count:>100`)"
+    ),
+    f!(
+        &["word-count"],
+        K::TextCount(Count::Words),
+        "the number of words (runs of non-space characters) in the file's text"
     ),
     f!(
         &["full-path", "fullpath"],
@@ -673,7 +692,7 @@ pub static UNSUPPORTED: &[(&[&str], &str)] = &[
             "shortcut-target", "volume-label", "location", "loc", "computer", "url", "owner",
             "protected", "offline", "online", "offline-availability", "offline-status",
             "is-running", "shared-with", "status", "content-status", "character-encoding",
-            "line-count", "word-count", "page-count", "slide-count", "total-editing-time", "md5",
+            "page-count", "slide-count", "total-editing-time", "md5",
             "sha1", "sha256", "crc32", "crc64", "crc", "digital-signature-name",
             "digital-signature-timestamp", "version", "product-name", "product-version", "company",
             "copyright", "trademarks", "description", "details", "system-index", "si",

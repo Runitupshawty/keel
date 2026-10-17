@@ -773,11 +773,13 @@ fn file_list_refuses_content_queries() {
     std::fs::write(&file, b"hello world").unwrap();
     let text = format!("Filename,Size\n\"{}\",11\n", file.display());
     let s = FileListSearcher::new("test.efu", efu(&text));
-    let got = s.query(&Query {
-        text: "content:hello".into(),
-        ..Query::default()
-    });
+    for text in ["content:hello", "line-count:>1"] {
+        let got = s.query(&Query {
+            text: text.into(),
+            ..Query::default()
+        });
+        let err = got.expect_err("content functions must not open listed files");
+        assert!(err.to_string().contains("file list tab"), "{text}: {err}");
+    }
     let _ = std::fs::remove_file(&file);
-    let err = got.expect_err("content: must not open listed files");
-    assert!(err.to_string().contains("file list tab"), "{err}");
 }
