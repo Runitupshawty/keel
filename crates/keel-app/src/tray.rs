@@ -84,7 +84,9 @@ mod native {
                     hIcon: app_icon(),
                     ..Default::default()
                 };
-                for (dst, src) in icon.szTip.iter_mut().zip("Keel".encode_utf16()) {
+                // take(127): keep the tip's closing NUL.
+                let tip = crate::i18n::tr("tray.tooltip").encode_utf16().take(127);
+                for (dst, src) in icon.szTip.iter_mut().zip(tip) {
                     *dst = src;
                 }
                 let mut state = Box::new(State {
@@ -96,7 +98,7 @@ mod native {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut State) as isize);
                 if !Shell_NotifyIconW(NIM_ADD, &state.icon).as_bool() {
                     let _ = DestroyWindow(hwnd);
-                    return Err("Could not create the tray icon; closing will exit Keel".into());
+                    return Err(crate::i18n::tr("tray.failed").to_owned());
                 }
                 Ok(Self { hwnd, state, rx })
             }
@@ -152,9 +154,15 @@ mod native {
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         let mut event = None;
                         if let Ok(menu) = CreatePopupMenu() {
-                            let _ = AppendMenuW(menu, MF_STRING, 1, w!("Show Keel"));
-                            let _ = AppendMenuW(menu, MF_STRING, 2, w!("New window"));
-                            let _ = AppendMenuW(menu, MF_STRING, 3, w!("Exit"));
+                            // The UI thread's language (this window's messages run there).
+                            for (id, key) in
+                                [(1, "tray.show"), (2, "tray.new_window"), (3, "tray.exit")]
+                            {
+                                let wide: Vec<u16> =
+                                    crate::i18n::tr(key).encode_utf16().chain([0]).collect();
+                                let text = windows::core::PCWSTR(wide.as_ptr());
+                                let _ = AppendMenuW(menu, MF_STRING, id, text);
+                            }
                             let mut pos = POINT::default();
                             let _ = GetCursorPos(&mut pos);
                             let _ = SetForegroundWindow(hwnd);

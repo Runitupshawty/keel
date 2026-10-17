@@ -47,8 +47,7 @@ impl DragOut {
             .map(keel_vfs::VPath::to_local_path)
             .collect::<Option<Vec<_>>>()
         else {
-            s.toasts
-                .error("Only local files can be dragged to other apps");
+            s.toasts.error(crate::i18n::tr("dragout.local_only"));
             return;
         };
         self.left_at = at;
