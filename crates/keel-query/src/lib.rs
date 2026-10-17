@@ -26,6 +26,7 @@ use std::sync::Arc;
 mod date;
 mod eval;
 pub mod functions;
+mod image_size;
 mod lex;
 pub mod modifiers;
 mod parse;
