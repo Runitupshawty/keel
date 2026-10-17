@@ -509,7 +509,8 @@ pub fn args(
     if takes_even_volume(format) && !mutes(format, edit) {
         let mut af = Vec::new();
         if k != 1.0 {
-            af.push(format!("atempo={k}"));
+            // atempo keeps the first PTS unscaled; scale it like setpts so late sound stays in step.
+            af.push(format!("atempo={k},asetpts=PTS-STARTPTS+STARTPTS/{k}"));
         }
         if edit.even_volume {
             // shortcut: single-pass loudnorm, and 44.1 kHz sources become 48 kHz (loudnorm
@@ -2240,7 +2241,10 @@ mod tests {
             value(&mp4, "-vf"),
             "scale=-2:'min(720,trunc(ih/2)*2)',setpts=PTS/2"
         );
-        assert_eq!(value(&mp4, "-af"), "atempo=2");
+        assert_eq!(
+            value(&mp4, "-af"),
+            "atempo=2,asetpts=PTS-STARTPTS+STARTPTS/2"
+        );
         let half = Edit {
             speed: Speed::Half,
             ..Edit::default()
@@ -2256,7 +2260,10 @@ mod tests {
             &[],
         ));
         assert!(value(&webm, "-vf").ends_with(",setpts=PTS/0.5"), "{webm:?}");
-        assert_eq!(value(&webm, "-af"), "atempo=0.5");
+        assert_eq!(
+            value(&webm, "-af"),
+            "atempo=0.5,asetpts=PTS-STARTPTS+STARTPTS/0.5"
+        );
         let faster = Edit {
             speed: Speed::OneAndHalf,
             ..Edit::default()
@@ -2271,7 +2278,10 @@ mod tests {
             o,
             &[],
         ));
-        assert_eq!(value(&mp3, "-af"), "atempo=1.5");
+        assert_eq!(
+            value(&mp3, "-af"),
+            "atempo=1.5,asetpts=PTS-STARTPTS+STARTPTS/1.5"
+        );
         assert!(!mp3.contains(&"-vf".into()), "{mp3:?}");
         // GIF has no sound; the speed comes before the palette steps.
         let gif = strings(args(
@@ -2377,8 +2387,64 @@ mod tests {
             &[],
         ));
         let chain = &a[a.iter().position(|s| s == "-af").unwrap() + 1];
-        assert!(chain.starts_with("atempo=1.5,loudnorm="), "{chain}");
+        assert!(
+            chain.starts_with("atempo=1.5,asetpts=PTS-STARTPTS+STARTPTS/1.5,loudnorm="),
+            "{chain}"
+        );
         assert_eq!(a.iter().filter(|s| *s == "-af").count(), 1, "{a:?}");
+    }
+
+    #[test]
+    fn speed_keeps_a_late_audio_start_in_step() {
+        let (Some(ffmpeg), Some(ffprobe)) = (
+            keel_core::find_tool("ffmpeg"),
+            keel_core::find_tool("ffprobe"),
+        ) else {
+            eprintln!("skipped: ffmpeg or ffprobe is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("late.mkv");
+        // Sound starts 2 s after the picture, as in TS camcorder files.
+        let status = Command::new(ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=duration=4:size=64x48:rate=10")
+            .args(["-itsoffset", "2", "-f", "lavfi", "-i", "sine=duration=2"])
+            .args(["-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not make the test clip");
+        let edit = Edit {
+            speed: Speed::Double,
+            ..Edit::default()
+        };
+        let written = run(
+            std::slice::from_ref(&clip),
+            Format::Mp4,
+            None,
+            Trim::default(),
+            edit,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let start = |stream: &str| -> f64 {
+            let out = Command::new(&ffprobe)
+                .args(["-v", "error", "-select_streams", stream])
+                .args(["-show_entries", "stream=start_time"])
+                .args(["-of", "default=nw=1:nk=1"])
+                .arg(&written[0])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{stream}: {text}"))
+        };
+        let (video, audio) = (start("v:0"), start("a:0"));
+        assert!(video.abs() < 0.15, "video starts at {video}");
+        assert!((audio - 1.0).abs() < 0.15, "audio starts at {audio}");
     }
 
     #[test]
