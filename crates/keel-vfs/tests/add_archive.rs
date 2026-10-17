@@ -194,3 +194,125 @@ fn adding_replaces_an_entry_spelled_another_way() {
         assert_eq!(read(archive, want), "new");
     }
 }
+
+#[cfg(feature = "zip")]
+fn zip_with(path: &Path, entries: &[&str]) {
+    let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    for name in entries {
+        if let Some(dir) = name.strip_suffix('/') {
+            writer
+                .add_directory(dir, zip::write::SimpleFileOptions::default())
+                .unwrap();
+        } else {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut writer, b"old").unwrap();
+        }
+    }
+    writer.finish().unwrap();
+}
+
+/// Opening a FIFO blocks until a writer shows up: it is refused before anything opens it.
+#[cfg(all(unix, feature = "zip"))]
+#[test]
+fn add_to_zip_refuses_a_fifo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("f.zip");
+    zip_with(&archive, &["old.txt"]);
+    let original = fs::read(&archive).unwrap();
+    let folder = tmp.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let fifo = folder.join("pipe");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(add(&archive, &[folder], "").map_err(|e| e.to_string()));
+    });
+    let err = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("add_to_zip blocked on the FIFO")
+        .unwrap_err();
+    assert!(err.contains("not a regular file"), "{err}");
+    assert_eq!(fs::read(tmp.path().join("f.zip")).unwrap(), original);
+    assert_eq!(leftovers(tmp.path()), 0);
+}
+
+#[cfg(feature = "zip")]
+#[test]
+fn add_to_zip_refuses_a_folder_named_like_an_old_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("z.zip");
+    zip_with(&archive, &["x"]);
+    let original = fs::read(&archive).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("x")).unwrap();
+    fs::write(src.join("x").join("a"), "new").unwrap();
+    let err = add(&archive, &[src.join("x")], "").unwrap_err();
+    assert!(
+        err.to_string().contains("a file and a folder named x"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&archive).unwrap(), original);
+    assert_eq!(leftovers(tmp.path()), 0);
+}
+
+#[cfg(feature = "zip")]
+#[test]
+fn add_to_zip_refuses_a_file_named_like_an_old_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("z.zip");
+    // `x` is only implied by `x/a`; an explicit `y/` entry clashes too.
+    zip_with(&archive, &["x/a", "y/"]);
+    let original = fs::read(&archive).unwrap();
+    for name in ["x", "y"] {
+        let src = tmp.path().join(name);
+        fs::write(&src, "new").unwrap();
+        let err = add(&archive, &[src], "").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("a file and a folder named {name}")),
+            "{err}"
+        );
+        assert_eq!(fs::read(&archive).unwrap(), original);
+    }
+    assert_eq!(leftovers(tmp.path()), 0);
+}
+
+#[cfg(feature = "zip")]
+#[test]
+fn a_cancelled_add_to_zip_leaves_only_the_zip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("out");
+    fs::create_dir(&dir).unwrap();
+    let archive = dir.join("c.zip");
+    zip_with(&archive, &["old.txt"]);
+    let original = fs::read(&archive).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    fs::write(src.join("b.txt"), "b").unwrap();
+    let cancel = AtomicBool::new(false);
+    let result = add_to_archive(
+        &archive,
+        &[src],
+        "",
+        &|p| {
+            if p.done_items >= 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        &cancel,
+    );
+    assert!(result.is_err());
+    let left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["c.zip"]);
+    assert_eq!(fs::read(&archive).unwrap(), original);
+}

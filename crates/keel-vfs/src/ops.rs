@@ -2897,6 +2897,12 @@ fn collect_add(archive: &Path, exists: bool, src: &[PathBuf], inner_dir: &str) -
             let item = item?;
             let meta = fs::symlink_metadata(item.path())?;
             ensure_regular(item.path(), &meta)?;
+            // Before `is_same_file`, which opens the path and would block on a FIFO.
+            anyhow::ensure!(
+                meta.is_dir() || meta.is_file(),
+                "not a regular file or folder: {}",
+                item.path().display()
+            );
             anyhow::ensure!(
                 !(exists && same_file::is_same_file(item.path(), archive)?),
                 "cannot add an archive to itself"
@@ -2963,9 +2969,9 @@ impl io::Read for Feed<'_> {
 }
 
 /// A staging file path; the file is removed on drop unless committed.
-#[cfg(any(feature = "sevenz", feature = "tar"))]
+#[cfg(any(feature = "zip", feature = "sevenz", feature = "tar"))]
 struct Staging(Option<PathBuf>);
-#[cfg(any(feature = "sevenz", feature = "tar"))]
+#[cfg(any(feature = "zip", feature = "sevenz", feature = "tar"))]
 impl Drop for Staging {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
@@ -3080,10 +3086,15 @@ fn rewrite_archive(
     Ok(())
 }
 
+/// Same margin as `zipedit::ZIP64_FROM`: deflate of an incompressible file can grow past 4 GiB.
+#[cfg(feature = "zip")]
+const ZIP64_FROM: u64 = 0xF000_0000;
+
 /// Adds files and folders (recursively, as `<inner_dir>/<name>/...`) to the zip at
 /// `zip_path`, creating it if missing. Entries with the same name are replaced, all others
-/// are copied over without recompression. The new zip is written beside the old one and
-/// renamed over it, so cancel or an error leaves the original untouched.
+/// are copied over without recompression. The new zip is staged beside the old one
+/// (`.keel-partial-<pid>-<n>`), fsynced and renamed over it, so cancel or an error leaves
+/// the original untouched and no staging file behind.
 #[cfg(feature = "zip")]
 pub fn add_to_zip(
     zip_path: &Path,
@@ -3103,46 +3114,83 @@ pub fn add_to_zip(
         Err(e) => return Err(e.into()),
     };
     let files = collect_add(&zip_path, exists, src, inner_dir)?;
+    // Old entries that stay, checked against the new names before anything is staged.
+    let mut old = None;
+    let mut keep = Vec::new();
+    if exists {
+        let mut archive = zip::ZipArchive::new(io::BufReader::new(fs::File::open(&zip_path)?))?;
+        fn ancestors(n: &str) -> impl Iterator<Item = &str> {
+            n.match_indices('/').map(move |(i, _)| &n[..i])
+        }
+        let new_files: std::collections::HashSet<&str> = files
+            .keys()
+            .filter(|k| !k.ends_with('/'))
+            .map(String::as_str)
+            .collect();
+        let mut new_dirs = std::collections::HashSet::new();
+        for key in files.keys() {
+            if let Some(dir) = key.strip_suffix('/') {
+                new_dirs.insert(dir);
+            }
+            new_dirs.extend(ancestors(key.trim_end_matches('/')));
+        }
+        for index in 0..archive.len() {
+            let entry = archive.by_index_raw(index)?;
+            let name = crate::archive::replaced_key(entry.name());
+            let name = name.trim_end_matches('/');
+            let key = if entry.is_dir() {
+                format!("{name}/")
+            } else {
+                name.to_owned()
+            };
+            if files.contains_key(&key) {
+                continue;
+            }
+            let own = if entry.is_dir() {
+                new_files.contains(name)
+            } else {
+                new_dirs.contains(name)
+            };
+            let clash = own
+                .then_some(name)
+                .or_else(|| ancestors(name).find(|a| new_files.contains(a)));
+            if let Some(name) = clash {
+                anyhow::bail!("the archive would hold a file and a folder named {name}");
+            }
+            keep.push(index);
+        }
+        old = Some(archive);
+    }
     let mut state = add_progress(&files)?;
     progress(state.clone());
     let parent = zip_path.parent().context("zip has no parent folder")?;
-    // A new zip gets the usual umask-filtered mode, not the temp file's private 0600.
-    #[cfg(unix)]
-    let partial = tempfile::Builder::new()
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
-        .tempfile_in(parent);
-    #[cfg(not(unix))]
-    let partial = tempfile::NamedTempFile::new_in(parent);
-    let mut partial = partial?;
-    // An existing zip keeps its mode bits (only those: ACLs and xattrs are not copied).
-    #[cfg(unix)]
+    let leaf = zip_path.file_name().context("zip has no name")?;
+    let staged = parent.join(partial_name(&leaf.to_string_lossy()));
+    // Declared before `out` so the handle closes before the file is removed (Windows).
+    let mut staging = Staging(None);
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .with_context(|| format!("create {}", staged.display()))?;
+    staging.0 = Some(staged.clone());
     if exists {
-        let mode = fs::metadata(&zip_path)?.permissions();
-        partial.as_file().set_permissions(mode)?;
+        // Keeps the mode bits of the old zip (a new file gets the umask default).
+        out.set_permissions(fs::metadata(&zip_path)?.permissions())?;
     }
-    let mut output = zip::ZipWriter::new(io::BufWriter::new(partial.as_file_mut()));
-    if exists {
-        let mut old = zip::ZipArchive::new(io::BufReader::new(fs::File::open(&zip_path)?))?;
+    let mut output = zip::ZipWriter::new(io::BufWriter::new(&mut out));
+    if let Some(mut old) = old {
         output.set_raw_comment(old.comment().into());
-        for index in 0..old.len() {
+        for index in keep {
             check_cancel(cancel)?;
-            let entry = old.by_index_raw(index)?;
-            let key = crate::archive::replaced_key(entry.name());
-            let key = if entry.is_dir() {
-                format!("{key}/")
-            } else {
-                key
-            };
-            if !files.contains_key(&key) {
-                output.raw_copy_file(entry)?;
-            }
+            output.raw_copy_file(old.by_index_raw(index)?)?;
         }
     }
     for (name, (path, meta)) in files {
         check_cancel(cancel)?;
         state.current = name.clone();
         let mut options =
-            zip::write::SimpleFileOptions::default().large_file(meta.len() >= u32::MAX as u64);
+            zip::write::SimpleFileOptions::default().large_file(meta.len() >= ZIP64_FROM);
         if let Some(time) = meta.modified().ok().and_then(zip_time) {
             options = options.last_modified_time(time);
         }
@@ -3168,8 +3216,10 @@ pub fn add_to_zip(
     }
     output.finish()?.into_inner().map_err(|e| e.into_error())?;
     check_cancel(cancel)?;
-    partial.as_file().sync_all()?;
-    partial.persist(&zip_path)?;
+    out.sync_all()?;
+    drop(out);
+    fs::rename(&staged, &zip_path).with_context(|| format!("replace {}", zip_path.display()))?;
+    staging.0 = None;
     Ok(())
 }
 
