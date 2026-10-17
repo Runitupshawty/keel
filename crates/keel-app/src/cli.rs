@@ -895,6 +895,14 @@ pub enum TagCmd {
         #[arg(required = true)]
         paths: Vec<String>,
     },
+    /// Tag the notes of an Obsidian vault with the tags written in them (#tag and
+    /// frontmatter tags:); notes must be in the library.
+    ImportObsidian {
+        vault: PathBuf,
+        /// Print each tag with how many notes carry it; tag nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -2075,6 +2083,14 @@ mod tests {
                 paths: vec!["a.pdf".into()]
             })
         );
+        assert_eq!(
+            cmd(&["tag", "import-obsidian", "v", "--dry-run"]),
+            Command::Tag(TagCmd::ImportObsidian {
+                vault: "v".into(),
+                dry_run: true
+            })
+        );
+        assert!(parse(&["tag", "import-obsidian"]).is_err());
         assert_eq!(
             cmd(&[
                 "plan",
