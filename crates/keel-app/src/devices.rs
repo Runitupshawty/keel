@@ -59,6 +59,9 @@ pub struct DeviceSettings {
     /// Seconds between library sync pulls from each device (applies when the node
     /// opens; 10 s to an hour).
     pub sync_secs: u64,
+    /// Devices (ids) that may search this one's files (`[devices] search`, shared with
+    /// keel-daemon; answers only cover what each was granted).
+    pub search: Vec<String>,
     /// `enabled` is the user's choice (the Settings switch sets this). Configs saved while
     /// Devices defaulted on carry `enabled = true` without it: `migrate` turns those off.
     pub explicit: bool,
@@ -74,12 +77,20 @@ impl Default for DeviceSettings {
             relay: true,
             sync: Vec::new(),
             sync_secs: keel_api::config::DEFAULT_SYNC_SECS,
+            search: Vec::new(),
             explicit: false,
         }
     }
 }
 
 impl DeviceSettings {
+    /// A forgotten device leaves every per-device list.
+    pub fn forget(&mut self, id: &str) {
+        for list in [&mut self.auto_accept, &mut self.sync, &mut self.search] {
+            list.retain(|a| a != id);
+        }
+    }
+
     /// Once, for a config saved while Devices defaulted on: an `enabled = true` the user
     /// never chose becomes off (and the next save records `explicit = true`).
     pub fn migrate(&mut self) {
@@ -608,6 +619,8 @@ pub struct Devices {
     inbox: Option<PathBuf>,
     /// The library sync list the node has (None: not given yet).
     sync_set: Option<Vec<String>>,
+    /// The search list the node has (None: not given yet).
+    search_set: Option<Vec<String>>,
     /// The last library sync pull from each device.
     pub last_sync: HashMap<PeerId, i64>,
     /// A pull changed the library since the last frame (tags and listings read again).
@@ -653,6 +666,7 @@ impl Devices {
             auto_accept: Arc::default(),
             inbox: None,
             sync_set: None,
+            search_set: None,
             last_sync: HashMap::new(),
             synced: false,
             next_ping: Instant::now(),
@@ -714,6 +728,10 @@ impl Devices {
                 node.set_sync_peers(s.sync.iter().filter_map(|id| id.parse().ok().map(PeerId)));
                 self.sync_set = Some(s.sync.clone());
             }
+            if self.search_set.as_ref() != Some(&s.search) {
+                node.set_search_peers(s.search.iter().filter_map(|id| id.parse().ok().map(PeerId)));
+                self.search_set = Some(s.search.clone());
+            }
         }
     }
 
@@ -741,6 +759,7 @@ impl Devices {
         self.grants.clear();
         self.offers.clear();
         self.sync_set = None;
+        self.search_set = None;
         self.last_sync.clear();
         // Devices off, another profile or a failed open: no device names stay behind.
         note_peers(&[]);
@@ -1266,8 +1285,7 @@ impl AppState {
             }
             DevCmd::ForgetConfirmed(peer) => {
                 let id = peer.0.to_string();
-                self.settings.devices.auto_accept.retain(|a| *a != id);
-                self.settings.devices.sync.retain(|a| *a != id);
+                self.settings.devices.forget(&id);
                 if let Err(e) = node.forget_peer(&peer) {
                     let what = tr("devices_ui.could_not_forget");
                     self.toasts.error(format!("{what}: {e:#}"));
@@ -1348,9 +1366,14 @@ const SETTLE: Duration = Duration::from_secs(1);
 
 /// Settings → Devices as `devices.settings_set` takes it: the label and the inbox when set
 /// (else the daemon keeps its own: drops land in the same folder whether or not a window
-/// is attached), the always-accept list and relays.
+/// is attached), the always-accept list, relays, and the library sync and search lists.
 pub fn settings_params(ds: &DeviceSettings) -> serde_json::Value {
-    let mut p = json!({"auto_accept": ds.auto_accept, "relay": ds.relay, "sync": ds.sync});
+    let mut p = json!({
+        "auto_accept": ds.auto_accept,
+        "relay": ds.relay,
+        "sync": ds.sync,
+        "search": ds.search,
+    });
     if !ds.label.trim().is_empty() {
         p["label"] = ds.label.trim().into();
     }
@@ -1482,8 +1505,7 @@ impl AppState {
             }
             DevCmd::ForgetConfirmed(peer) => {
                 let id = peer.0.to_string();
-                self.settings.devices.auto_accept.retain(|a| *a != id);
-                self.settings.devices.sync.retain(|a| *a != id);
+                self.settings.devices.forget(&id);
                 run(
                     self,
                     tr("devices_ui.could_not_forget"),
@@ -2015,18 +2037,22 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
     for p in &d.peers {
         let id = p.id.0.to_string();
         let mut on = ds.sync.contains(&id);
+        let mut search = ds.search.contains(&id);
         ui.horizontal(|ui| {
             ui.label(&p.label);
             let switch = ui
                 .checkbox(&mut on, tr("settings.devices_page.sync_switch"))
                 .on_hover_text(tr("settings.devices_page.sync_tip"));
             if switch.changed() {
-                ds.sync.retain(|a| *a != id);
-                if on {
-                    ds.sync.push(id.clone());
-                }
+                set_listed(&mut ds.sync, &id, on);
             }
             ui.weak(sync_note(on, d.last_sync.get(&p.id).copied(), now));
+            let switch = ui
+                .checkbox(&mut search, tr("settings.devices_page.search_switch"))
+                .on_hover_text(tr("settings.devices_page.search_tip"));
+            if switch.changed() {
+                set_listed(&mut ds.search, &id, search);
+            }
         });
     }
     if let Some(node) = &d.node {
@@ -2035,6 +2061,14 @@ pub fn settings_page(ui: &mut egui::Ui, s: &mut crate::settings::Settings, d: &D
     } else if let Some((id, _)) = &d.remote_self {
         ui.add_space(6.0);
         ui.weak(tr("settings.devices_page.device_id_daemon").replace("{id}", id));
+    }
+}
+
+/// Adds `id` to a per-device list or takes it out.
+fn set_listed(list: &mut Vec<String>, id: &str, on: bool) {
+    list.retain(|a| a != id);
+    if on {
+        list.push(id.to_owned());
     }
 }
 
@@ -2488,6 +2522,75 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(10)).is_err(),
             "ends with the node"
         );
+    }
+
+    #[test]
+    fn settings_params_send_the_search_list() {
+        let mut ds = DeviceSettings::default();
+        assert_eq!(settings_params(&ds)["search"], json!([]), "off by default");
+        ds.search = vec![peer(4).0.to_string()];
+        assert_eq!(
+            settings_params(&ds)["search"],
+            json!([peer(4).0.to_string()])
+        );
+    }
+
+    #[test]
+    fn the_search_switch_adds_and_removes_a_device() {
+        use egui_kittest::kittest::Queryable;
+        crate::i18n::set("en");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut d = Devices::new(tx, egui::Context::default());
+        d.peers.push(Peer {
+            id: peer(5),
+            label: "Desk".into(),
+            last_seen: None,
+            link: Link::Lan,
+            storage: None,
+        });
+        let mut h = egui_kittest::Harness::new_ui_state(
+            move |ui, s: &mut crate::settings::Settings| settings_page(ui, s, &d),
+            crate::settings::Settings::default(),
+        );
+        let id = peer(5).0.to_string();
+        h.get_by_label("Can search my files").click();
+        h.run();
+        assert_eq!(h.state().devices.search, std::slice::from_ref(&id));
+        assert!(h.state().devices.sync.is_empty(), "sync stays off");
+        h.get_by_label("Can search my files").click();
+        h.run();
+        assert!(h.state().devices.search.is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_device_turns_its_search_off() {
+        let (a, b) = (peer(6).0.to_string(), peer(7).0.to_string());
+        let mut ds = DeviceSettings {
+            auto_accept: vec![a.clone()],
+            sync: vec![a.clone(), b.clone()],
+            search: vec![a.clone(), b.clone()],
+            ..DeviceSettings::default()
+        };
+        ds.forget(&a);
+        assert!(ds.auto_accept.is_empty());
+        assert_eq!(ds.sync, std::slice::from_ref(&b));
+        assert_eq!(ds.search, [b]);
+    }
+
+    #[test]
+    fn device_settings_read_the_search_key() {
+        let id = peer(8).0.to_string();
+        let text = format!("[devices]\nsearch = [\"{id}\"]\n");
+        let (s, dropped) = crate::settings::parse_lenient(&text).unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(s.devices.search, std::slice::from_ref(&id));
+        // keel-daemon reads the same key from the same file.
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profiles").join("p");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("config.toml"), &text).unwrap();
+        let cfg = keel_api::config::HostConfig::read("p", dir.path().into(), dir.path().into());
+        assert_eq!(cfg.search, [id]);
     }
 
     #[test]

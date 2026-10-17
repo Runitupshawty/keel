@@ -758,6 +758,9 @@ fn devices_go_through_the_daemons_node() {
     // The library sync switch too (`devices.settings_set` `sync`).
     st.settings.devices.sync = vec![peer.0.to_string()];
     pump_devices(&mut st, "the sync switch", |_| node.syncs_with(&peer));
+    // And the search switch (`devices.settings_set` `search`).
+    st.settings.devices.search = vec![peer.0.to_string()];
+    pump_devices(&mut st, "the search switch", |_| node.searches_with(&peer));
     pump_devices(&mut st, "the sidebar", |s| {
         s.devices
             .remote_self
