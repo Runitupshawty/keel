@@ -67,8 +67,9 @@ pub struct UserCleanup {
     /// Run one after another, each waiting for the last to exit, as a job with progress
     /// and Cancel; off: start them all and do not wait.
     pub wait: bool,
-    /// The expanded command was shown and confirmed once; a changed command line asks
-    /// again.
+    /// Ignored: older config.toml files have it, it is no longer written. What was
+    /// confirmed is kept per machine in [`Confirmed`].
+    #[serde(skip_serializing)]
     pub confirmed: bool,
 }
 
@@ -121,6 +122,63 @@ impl UserCleanup {
     }
 }
 
+/// The exact command lines confirmed on this machine for the current profile: a changed
+/// command asks again. Kept out of config.toml (which can be copied to another machine)
+/// in `cleanups_confirmed.json` next to the profile's session.json. Only the running app
+/// (`open`) reads and writes the file; tests keep it in memory.
+#[derive(Default)]
+pub struct Confirmed {
+    lines: std::collections::BTreeSet<String>,
+    /// The profile the file belongs to (None: memory only).
+    profile: Option<String>,
+}
+
+impl Confirmed {
+    fn file(profile: &str) -> Option<PathBuf> {
+        Some(crate::profiles::session_path(profile)?.with_file_name("cleanups_confirmed.json"))
+    }
+
+    /// Reads `profile`'s confirmed lines (from now on written back there).
+    pub fn open(&mut self, profile: &str) {
+        self.lines = Self::file(profile)
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        self.profile = Some(profile.to_owned());
+    }
+
+    /// Follows a profile switch.
+    pub fn follow(&mut self, profile: &str) {
+        if self.profile.as_deref().is_some_and(|p| p != profile) {
+            self.open(profile);
+        }
+    }
+
+    /// Whether `c` shows its expanded commands before running.
+    pub fn asks(&self, c: &UserCleanup) -> bool {
+        c.ask || !self.lines.contains(&c.command)
+    }
+
+    /// `command` was shown and confirmed.
+    pub fn add(&mut self, command: &str) {
+        if !self.lines.insert(command.to_owned()) {
+            return;
+        }
+        let Some(file) = self.profile.as_deref().and_then(Self::file) else {
+            return;
+        };
+        // A lost race between two writes only means one cleanup asks again.
+        let Ok(bytes) = serde_json::to_vec_pretty(&self.lines) else {
+            return;
+        };
+        crate::worker::spawn("keel-cleanups-confirmed", move || {
+            if let Err(e) = crate::settings::write_atomic(&file, &bytes) {
+                tracing::error!("save confirmed cleanups: {e:#}");
+            }
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetKind {
     File,
@@ -145,14 +203,14 @@ pub struct Target {
 }
 
 impl Target {
-    /// The placeholders for local `path` (`dir`: a folder; a folder with no parent is a
-    /// drive).
+    /// The placeholders for local `path` (`dir`: a folder; a folder with no parent or a
+    /// mount point is a drive).
     pub fn of(path: &Path, dir: bool) -> Target {
         let full = path.to_string_lossy().into_owned();
-        let kind = match (dir, path.parent()) {
-            (false, _) => TargetKind::File,
-            (true, None) => TargetKind::Drive,
-            (true, Some(_)) => TargetKind::Folder,
+        let kind = match dir {
+            false => TargetKind::File,
+            true if is_drive(path) => TargetKind::Drive,
+            true => TargetKind::Folder,
         };
         let trimmed = match full.trim_end_matches(std::path::is_separator) {
             "" => full.clone(),
@@ -185,6 +243,11 @@ impl Target {
             ext,
         }
     }
+}
+
+/// Folder `path` is a drive: the root of one, or a mounted volume.
+pub fn is_drive(path: &Path) -> bool {
+    path.parent().is_none() || keel_vfs::du::is_drive_root(path)
 }
 
 /// How the program reads what it is given.
@@ -1168,19 +1231,40 @@ pub fn run(
                     let _ = child.wait();
                 });
             }
-            Ok(child) => match child.wait_with_output() {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    let said = String::from_utf8_lossy(&out.stderr);
-                    let last = said.lines().rev().find(|l| !l.trim().is_empty());
-                    failed.push(match (out.status.code(), last) {
-                        (Some(code), Some(l)) => format!("exit code {code}: {}", l.trim()),
-                        (Some(code), None) => format!("exit code {code}: {}", e.line()),
-                        (None, _) => format!("stopped: {}", e.line()),
-                    });
+            Ok(mut child) => {
+                let said = child.stderr.take().map(stderr_tail);
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(None) if cancel.load(Ordering::Relaxed) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            anyhow::bail!("operation cancelled");
+                        }
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                        Ok(Some(status)) => break Ok(status),
+                        Err(err) => break Err(err),
+                    }
+                };
+                match status {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        // A background child can keep stderr open: never wait on it long.
+                        let said = said.map(|(text, done)| {
+                            let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                            let text = text.lock().unwrap_or_else(|e| e.into_inner());
+                            String::from_utf8_lossy(&text).into_owned()
+                        });
+                        let said = said.unwrap_or_default();
+                        let last = said.lines().rev().find(|l| !l.trim().is_empty());
+                        failed.push(match (status.code(), last) {
+                            (Some(code), Some(l)) => format!("exit code {code}: {}", l.trim()),
+                            (Some(code), None) => format!("exit code {code}: {}", e.line()),
+                            (None, _) => format!("stopped: {}", e.line()),
+                        });
+                    }
+                    Err(err) => failed.push(format!("{}: {err}", e.argv[0])),
                 }
-                Err(err) => failed.push(format!("{}: {err}", e.argv[0])),
-            },
+            }
         }
         progress.done_items += 1;
     }
@@ -1195,6 +1279,38 @@ pub fn run(
             p.runs.len()
         ),
     }
+}
+
+#[cfg(test)]
+#[path = "cleanups_run_tests.rs"]
+mod run_tests;
+
+/// The last bytes of a run's stderr kept for its failure message.
+const STDERR_TAIL: usize = 16 * 1024;
+
+/// Reads `from` on a thread of its own, keeping its last `STDERR_TAIL` bytes; the
+/// receiver disconnects once it ends (nobody joins it: a background grandchild can hold
+/// the pipe open long after the run).
+type Tail = (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+fn stderr_tail(mut from: impl std::io::Read + Send + 'static) -> Tail {
+    let text = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let out = text.clone();
+    crate::worker::spawn("keel-cleanup-stderr", move || {
+        let _done = done;
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = from.read(&mut chunk) {
+            let mut text = out.lock().unwrap_or_else(|e| e.into_inner());
+            text.extend_from_slice(&chunk[..n]);
+            let over = text.len().saturating_sub(STDERR_TAIL);
+            text.drain(..over);
+        }
+    });
+    (text, ended)
 }
 
 /// The confirmation dialog's body: every expanded command line; Some(action) on Run.
@@ -1310,16 +1426,12 @@ pub fn settings_page(ui: &mut egui::Ui, list: &mut Vec<UserCleanup>) {
                     .named(crate::i18n::tr("cleanups.title"));
                 ui.end_row();
                 ui.label(crate::i18n::tr("cleanups.command_line"));
-                let r = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut c.command)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(320.0),
-                    )
-                    .named(crate::i18n::tr("cleanups.command_line"));
-                if r.changed() {
-                    c.confirmed = false;
-                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut c.command)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(320.0),
+                )
+                .named(crate::i18n::tr("cleanups.command_line"));
                 ui.end_row();
                 ui.label("");
                 ui.weak(crate::i18n::tr("cleanups.placeholders"));
@@ -1686,7 +1798,6 @@ mod tests {
             title: "Delete .bak".into(),
             command: r#"cmd /c del /q "%d\*.bak""#.into(),
             recurse: true,
-            confirmed: true,
             ..UserCleanup::default()
         };
         let s = crate::settings::Settings {

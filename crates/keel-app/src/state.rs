@@ -362,6 +362,8 @@ pub struct AppState {
     pub finder: crate::finder::Finder,
     /// Task 76: bookmarks, filters and search history.
     pub find: crate::bookmarks::Find,
+    /// The cleanup command lines confirmed on this machine (`cleanups::Confirmed`).
+    pub cleanups_confirmed: crate::cleanups::Confirmed,
     /// Settings → Search index: the page's edits and the offline roots it marks.
     pub search_page: crate::search_settings::SearchPage,
 }
@@ -497,6 +499,7 @@ impl AppState {
             sizes: Default::default(),
             finder: Default::default(),
             find: Default::default(),
+            cleanups_confirmed: Default::default(),
         };
         state.dropzone.set_items(session.stash); // Task 23
         state.jobs.one_per_drive = state.settings.one_transfer_per_drive;
@@ -2237,17 +2240,17 @@ impl AppState {
                     Err(why) => self.toasts.error(why),
                     // The expanded commands are shown before the first run, and every
                     // time with "Ask before running".
-                    Ok(prep) if c.ask || !c.confirmed => {
+                    Ok(prep) if self.cleanups_confirmed.asks(&c) => {
                         self.dialog = Some(Dialog::Cleanup(Box::new(prep)));
                     }
                     Ok(prep) => self.run(p, Action::CleanupConfirmed(Box::new(prep))),
                 }
             }
             Action::CleanupConfirmed(prep) => {
-                if let Some(c) = (self.settings.cleanups.get_mut(prep.index))
-                    .filter(|c| c.command == prep.cleanup.command)
+                if (self.settings.cleanups.get(prep.index))
+                    .is_some_and(|c| c.command == prep.cleanup.command)
                 {
-                    c.confirmed = true;
+                    self.cleanups_confirmed.add(&prep.cleanup.command);
                 }
                 self.jobs.cleanup(*prep, self.tx.clone());
             }

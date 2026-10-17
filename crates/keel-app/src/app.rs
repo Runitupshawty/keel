@@ -148,6 +148,7 @@ impl App {
         // Task 76: the search history file (tests keep theirs in memory).
         if persist.is_some() {
             state.find.history.open(&crate::profiles::current());
+            state.cleanups_confirmed.open(&crate::profiles::current());
         }
         // --- Task 29 ---: the library opens on a worker (not in tests: no persist).
         if persist.is_some() && state.settings.library.enabled {
