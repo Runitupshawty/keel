@@ -121,6 +121,7 @@ mod dragout;
 mod hotkey;
 mod index_ui;
 mod journal_cli; // Phase 15: `keel journal`
+mod obsidian_cli; // Backlog 10: `keel tag import-obsidian`
 mod omissions;
 mod quick_search;
 mod single_instance;

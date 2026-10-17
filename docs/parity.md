@@ -73,7 +73,7 @@ Keel column: **Has** (where it is documented), **Part** (what is missing), **Lac
 | Feature | Spacedrive | Source | Keel |
 | --- | --- | --- | --- |
 | Sources: folder, drive, NAS, other node, cloud bucket | described | [SD-README] | **Has**: local, SFTP, cloud, `node://` ([library.md](library.md#library)) |
-| Source adapters (Gmail, Obsidian, GitHub) | mockup | [SD-WEB] | **Lacks** (spec Phase 9 stretch) |
+| Source adapters (Gmail, Obsidian, GitHub) | mockup | [SD-WEB] | **Part**: Obsidian note tags import (`keel tag import-obsidian`, [library.md](library.md#library)); no Gmail or GitHub |
 | Live index kept current by watchers | described | [SD-README] | **Has**: local sources watched live; remote and cloud polled or change feeds |
 | Stable identity across moves, BLAKE3 content ids, duplicates confirmed by full hash | described | [SD-README] | **Has** |
 | Portable source store, kept on the source itself if wanted ("provider exit") | described | [SD-README], [SD-DIR] | **Part**: one store per source that can move between libraries; always under the data folder, never on the source |

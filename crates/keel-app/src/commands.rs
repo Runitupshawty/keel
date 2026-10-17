@@ -105,9 +105,9 @@ pub(crate) fn connect(cfg: &HostConfig, wait: Duration) -> anyhow::Result<Box<dy
 }
 
 /// An error the user caused (exit 2).
-struct Usage(String);
+pub(crate) struct Usage(String);
 
-enum Fail {
+pub(crate) enum Fail {
     Api(ApiError),
     Usage(Usage),
     /// Already printed (exit 1).
@@ -239,6 +239,10 @@ pub fn run(cmd: Command, profile: &str, json: bool) -> i32 {
             };
         }
         Command::Daemon(d) => return daemon(d, &cfg, json, &mut out),
+        // Backlog 10: exits PARTIAL when some tags failed; a dry run opens no library.
+        Command::Tag(TagCmd::ImportObsidian { vault, dry_run }) => {
+            return crate::obsidian_cli::run(&vault, dry_run, &cfg, json, &mut out)
+        }
         Command::Mcp { allow_execute } => return mcp(&cfg, allow_execute),
         // The disk usage scanner needs no library.
         Command::Du {
@@ -485,7 +489,7 @@ fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, Fail> {
 }
 
 /// Previews `method`, then executes that exact preview.
-fn confirm(
+pub(crate) fn confirm(
     b: &mut dyn Backend,
     method: &str,
     params: Value,
@@ -1164,6 +1168,7 @@ fn command(
             let (method, tag, paths) = match t {
                 TagCmd::Add { tag, paths } => ("tags.add", tag, paths),
                 TagCmd::Remove { tag, paths } => ("tags.remove", tag, paths),
+                TagCmd::ImportObsidian { .. } => unreachable!("run handles it"),
             };
             let done = confirm(
                 b,

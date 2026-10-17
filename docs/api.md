@@ -511,6 +511,7 @@ keel du --scan <paths…> | --all-drives | --load-from <file> [--top N] [--save 
         [--no-hidden] [--no-system] [--follow-links | --follow-symlinks --follow-junctions --follow-mount-points]
         [--count-hardlinks-each] [--strict] [--quiet] [--json]
 keel tag add|remove <tag> <paths…>
+keel tag import-obsidian <vault> [--dry-run] [--json]
 keel plan copy|move <src…> --to <dir> [--on-conflict skip|overwrite|rename] [--json]
 keel plan delete <paths…> [--json]
 keel plan merge <folders…> --into <dir> [--on-conflict skip|overwrite|rename] [--json]

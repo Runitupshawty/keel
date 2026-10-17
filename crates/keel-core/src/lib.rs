@@ -43,6 +43,8 @@ mod library;
 /// `keel:` links (the URL protocol): search or show a folder, nothing else.
 pub mod link;
 mod media;
+/// Obsidian vaults: the tags written in a note (`keel tag import-obsidian`).
+pub mod obsidian;
 mod oplog;
 #[cfg(test)]
 mod perf_tests;
