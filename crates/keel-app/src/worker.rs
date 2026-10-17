@@ -276,14 +276,17 @@ type SearchJob = (
     u64,
 );
 
-/// One search thread for the whole app. Queries wait their turn (Everything serves one
-/// at a time); a query whose tab has moved on to a newer one is dropped unrun, so typing
-/// never piles stale queries up behind a slow one. Hits the backend left without a size
-/// and date (Keel's NTFS index above its stat limit, after Load more) get them here.
-/// Most results is capped by settings (`search_tab::MAX_RESULTS`), so the stats stay
-/// bounded.
+/// Two search threads: one for local backends, one for paired devices (a device query can
+/// wait on the network for a minute, and must not hold up every other tab's search).
+/// Queries on each thread wait their turn (Everything serves one at a time); a query whose
+/// tab has moved on to a newer one is dropped unrun, so typing never piles stale queries
+/// up behind a slow one. Hits the backend left without a size and date (Keel's NTFS index
+/// above its stat limit, after Load more) get them here. Most results is capped by
+/// settings (`search_tab::MAX_RESULTS`), so the stats stay bounded.
 pub struct SearchWorker {
     jobs: Sender<SearchJob>,
+    /// Paired device queries (`DeviceSearch`); the main queue when its thread failed.
+    device_jobs: Sender<SearchJob>,
     /// Request numbers still wanted (each search tab's newest).
     live: Arc<Mutex<HashSet<u64>>>,
 }
@@ -292,26 +295,22 @@ impl SearchWorker {
     pub fn new(tx: Sender<Msg>, ctx: egui::Context) -> Self {
         let (jobs, rx) = crossbeam_channel::unbounded::<SearchJob>();
         let live: Arc<Mutex<HashSet<u64>>> = Arc::default();
+        let (wanted, tx2, ctx2) = (live.clone(), tx.clone(), ctx.clone());
+        spawn("keel-search", move || serve(rx, wanted, tx2, ctx2));
+        let (device_jobs, device_rx) = crossbeam_channel::unbounded::<SearchJob>();
         let wanted = live.clone();
-        spawn("keel-search", move || {
-            while let Ok((searcher, query, applied, omissions, id)) = rx.recv() {
-                if !wanted.lock().contains(&id) {
-                    continue;
-                }
-                let mut result = searcher.query(&query).map(|mut hits| {
-                    hits.retain(|h| applied.keeps(h.path.name(), h.is_dir));
-                    omissions.apply(hits)
-                });
-                if let Ok(hits) = &mut result {
-                    if wanted.lock().contains(&id) {
-                        fill_missing_meta(hits);
-                    }
-                }
-                wanted.lock().remove(&id);
-                send(&tx, &ctx, Msg::Search { id, result });
-            }
-        });
-        Self { jobs, live }
+        let device_jobs = if spawn("keel-device-search", move || {
+            serve(device_rx, wanted, tx, ctx)
+        }) {
+            device_jobs
+        } else {
+            jobs.clone()
+        };
+        Self {
+            jobs,
+            device_jobs,
+            live,
+        }
     }
 
     /// Queues query `id`, superseding `replaces` (the tab's previous request).
@@ -329,7 +328,37 @@ impl SearchWorker {
             live.remove(&replaces);
             live.insert(id);
         }
-        let _ = self.jobs.send((searcher, query, applied, omissions, id));
+        let queue = if searcher.name() == "device" {
+            &self.device_jobs
+        } else {
+            &self.jobs
+        };
+        let _ = queue.send((searcher, query, applied, omissions, id));
+    }
+}
+
+/// One search thread's loop: runs each still-wanted query in turn.
+fn serve(
+    rx: Receiver<SearchJob>,
+    wanted: Arc<Mutex<HashSet<u64>>>,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+) {
+    while let Ok((searcher, query, applied, omissions, id)) = rx.recv() {
+        if !wanted.lock().contains(&id) {
+            continue;
+        }
+        let mut result = searcher.query(&query).map(|mut hits| {
+            hits.retain(|h| applied.keeps(h.path.name(), h.is_dir));
+            omissions.apply(hits)
+        });
+        if let Ok(hits) = &mut result {
+            if wanted.lock().contains(&id) {
+                fill_missing_meta(hits);
+            }
+        }
+        wanted.lock().remove(&id);
+        send(&tx, &ctx, Msg::Search { id, result });
     }
 }
 
@@ -580,5 +609,55 @@ mod tests {
         }
         assert_eq!(answered, [1, 3, 4]);
         assert_eq!(*slow.0.lock(), ["a", "x", "abc"]);
+    }
+
+    /// A paired device's search (up to a minute on a slow or offline device) runs on its
+    /// own thread, so another tab's search answers meanwhile.
+    #[test]
+    fn a_slow_device_search_does_not_hold_up_other_searches() {
+        struct Device(Receiver<()>);
+        impl Searcher for Device {
+            fn query(&self, _: &Query) -> anyhow::Result<Vec<keel_search::Hit>> {
+                let _ = self.0.recv();
+                Ok(Vec::new())
+            }
+            fn available(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &'static str {
+                "device"
+            }
+        }
+        struct Fast;
+        impl Searcher for Fast {
+            fn query(&self, _: &Query) -> anyhow::Result<Vec<keel_search::Hit>> {
+                Ok(Vec::new())
+            }
+            fn available(&self) -> bool {
+                true
+            }
+        }
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let worker = SearchWorker::new(tx, egui::Context::default());
+        let (release, held) = crossbeam_channel::unbounded();
+        let (applied, omissions) = (Default::default(), Default::default());
+        worker.search(Arc::new(Device(held)), q("a"), applied, omissions, 1, 0);
+        let (applied, omissions) = (Default::default(), Default::default());
+        worker.search(Arc::new(Fast), q("b"), applied, omissions, 2, 0);
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the fast search answers")
+        {
+            Msg::Search { id, .. } => assert_eq!(id, 2),
+            _ => panic!("unexpected message"),
+        }
+        release.send(()).unwrap();
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the device answers")
+        {
+            Msg::Search { id, .. } => assert_eq!(id, 1),
+            _ => panic!("unexpected message"),
+        }
     }
 }
