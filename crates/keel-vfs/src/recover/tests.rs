@@ -700,7 +700,7 @@ fn file_names_are_made_safe() {
 
 #[test]
 fn safe_file_name_caps_bytes_not_chars() {
-    let safe = safe_file_name(&format!("{}.jpg", "写".repeat(100)));
+    let safe = safe_file_name(&format!("{}.jpg", "\u{5199}".repeat(100)));
     let len = if cfg!(windows) {
         safe.encode_utf16().count()
     } else {
