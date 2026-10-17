@@ -73,19 +73,28 @@ impl BulkRename {
     }
 
     /// A problem with the settings themselves (not with one name).
+    #[cfg(test)]
     pub fn error(&self) -> Option<String> {
+        self.check().err()
+    }
+
+    /// The settings problem, else the find matcher (compiled once; None without a find).
+    fn check(&self) -> Result<Option<regex::Regex>, String> {
         if self.start.trim().parse::<i64>().is_err() {
-            return Some(tr("bulk_rename.start_not_number").to_owned());
+            return Err(tr("bulk_rename.start_not_number").to_owned());
         }
         if self.step.trim().parse::<i64>().is_err() {
-            return Some(tr("bulk_rename.step_not_number").to_owned());
+            return Err(tr("bulk_rename.step_not_number").to_owned());
         }
-        if self.regex && !self.find.is_empty() {
-            if let Err(e) = self.matcher() {
-                return Some(tr("bulk_rename.bad_regex").replace("{error}", &e.to_string()));
+        if self.find.is_empty() {
+            return Ok(None);
+        }
+        match self.matcher() {
+            Err(e) if self.regex => {
+                Err(tr("bulk_rename.bad_regex").replace("{error}", &e.to_string()))
             }
+            m => Ok(m.ok()),
         }
-        None
     }
 
     fn matcher(&self) -> Result<regex::Regex, regex::Error> {
@@ -116,14 +125,22 @@ impl BulkRename {
         apply_case(&name, self.case)
     }
 
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<Row> {
         let matcher = if self.find.is_empty() {
             None
         } else {
             self.matcher().ok()
         };
+        self.rows_with(matcher.as_ref())
+    }
+
+    /// shortcut: names are compared with a plain case fold, so an NFC / NFD sibling clash
+    /// (café typed two ways on macOS) is not shown here; execute routes it through a temp
+    /// name and the rename itself reports it. Use real normalisation if a crate is allowed.
+    fn rows_with(&self, matcher: Option<&regex::Regex>) -> Vec<Row> {
         let news: Vec<String> = (0..self.items.len())
-            .map(|i| self.new_name(i, matcher.as_ref()))
+            .map(|i| self.new_name(i, matcher))
             .collect();
         let key = |i: usize| (self.items[i].path.parent(), fold_name(&news[i], self.fold));
         let mut seen: HashMap<(Option<VPath>, String), usize> = HashMap::new();
@@ -140,6 +157,8 @@ impl BulkRename {
                     Some(tr("bulk_rename.empty_name").to_owned())
                 } else if let Some(why) = crate::dialogs::invalid_name_for(&news[i], self.windows) {
                     Some(why)
+                } else if too_long(&news[i], self.windows) {
+                    Some(tr("bulk_rename.too_long").to_owned())
                 } else if seen[&key(i)] > 1 {
                     Some(tr("bulk_rename.same_name").to_owned())
                 } else if exists {
@@ -157,21 +176,32 @@ impl BulkRename {
     }
 
     /// `(item, new name)` for the items that change, or None while anything is wrong.
+    #[cfg(test)]
     pub fn renames(&self) -> Option<Vec<(VPath, String)>> {
-        if self.error().is_some() {
-            return None;
-        }
-        let rows = self.rows();
+        let matcher = self.check().ok()?;
+        self.renames_from(&self.rows_with(matcher.as_ref()))
+    }
+
+    fn renames_from(&self, rows: &[Row]) -> Option<Vec<(VPath, String)>> {
         if rows.iter().any(|r| r.problem.is_some()) {
             return None;
         }
         let out: Vec<_> = rows
-            .into_iter()
+            .iter()
             .zip(&self.items)
             .filter(|(r, _)| r.old != r.new)
-            .map(|(r, it)| (it.path.clone(), r.new))
+            .map(|(r, it)| (it.path.clone(), r.new.clone()))
             .collect();
         (!out.is_empty()).then_some(out)
+    }
+}
+
+/// Longer than a file name may be: 255 bytes, or 255 UTF-16 units on Windows.
+fn too_long(name: &str, windows: bool) -> bool {
+    if windows {
+        name.encode_utf16().count() > 255
+    } else {
+        name.len() > 255
     }
 }
 
@@ -304,24 +334,43 @@ pub struct Outcome {
 
 /// Runs `renames` through `rename`. An item whose target is another renamed item's current
 /// name goes through a temporary name first: blocked -> temp, the rest -> final, temp -> final.
+/// Temp -> final runs from the end of each chain back, so an item that has to go back to its
+/// own name finds it free.
 pub fn execute(
     renames: &[(VPath, String)],
     fold: bool,
     mut rename: impl FnMut(&VPath, &VPath) -> anyhow::Result<()>,
 ) -> Outcome {
+    // Over-matching (accent-blind) only routes an item through a temp name, which is harmless.
+    let key = |dir: Option<VPath>, name: &str| {
+        let name = if fold {
+            keel_vfs::fold_key(name)
+        } else {
+            name.to_owned()
+        };
+        (dir, name)
+    };
+    let holders: HashMap<_, usize> = renames
+        .iter()
+        .enumerate()
+        .map(|(i, (from, _))| (key(from.parent(), from.name()), i))
+        .collect();
+    let pid = std::process::id();
+    // holder[i]: the renamed item that currently holds item i's target.
+    let mut holder = vec![None; renames.len()];
     let slots: Vec<Slot> = renames
         .iter()
         .enumerate()
         .map(|(i, (from, name))| {
             let dir = from.parent().unwrap_or_else(|| from.clone());
-            let key = fold_name(name, fold);
-            let blocked = renames.iter().enumerate().any(|(j, (other, _))| {
-                j != i && other.parent() == from.parent() && fold_name(other.name(), fold) == key
-            });
+            holder[i] = holders
+                .get(&key(from.parent(), name))
+                .copied()
+                .filter(|&j| j != i);
             Slot {
                 from: from.clone(),
                 to: dir.join(name),
-                tmp: blocked.then(|| dir.join(&format!("{}.keel-tmp-{i}", from.name()))),
+                tmp: holder[i].map(|_| dir.join(&format!(".keel-tmp-{pid}-{i}"))),
             }
         })
         .collect();
@@ -331,19 +380,16 @@ pub fn execute(
         renamed: 0,
     };
     let mut ok = vec![true; slots.len()];
-    let mut step = |out: &mut Outcome, a: &VPath, b: &VPath| -> Result<(), String> {
-        match rename(a, b) {
-            Ok(()) => {
-                out.done.push((a.clone(), b.clone()));
-                Ok(())
-            }
-            Err(e) => Err(format!("{}: {e:#}", a.name())),
-        }
+    let mut step = |out: &mut Outcome, a: &VPath, b: &VPath| -> anyhow::Result<()> {
+        rename(a, b)?;
+        out.done.push((a.clone(), b.clone()));
+        Ok(())
     };
+    let fail = |s: &Slot, e: anyhow::Error| format!("{}: {e:#}", s.from.name());
     for (i, s) in slots.iter().enumerate() {
         if let Some(tmp) = &s.tmp {
             if let Err(e) = step(&mut out, &s.from, tmp) {
-                out.failed.push(e);
+                out.failed.push(fail(s, e));
                 ok[i] = false;
             }
         }
@@ -351,24 +397,53 @@ pub fn execute(
     for (i, s) in slots.iter().enumerate() {
         if s.tmp.is_none() {
             if let Err(e) = step(&mut out, &s.from, &s.to) {
-                out.failed.push(e);
+                out.failed.push(fail(s, e));
                 ok[i] = false;
             }
         }
     }
-    for (i, s) in slots.iter().enumerate() {
+    for i in settle_order(&holder, &slots) {
+        let s = &slots[i];
         let Some(tmp) = s.tmp.as_ref().filter(|_| ok[i]) else {
             continue;
         };
         if let Err(e) = step(&mut out, tmp, &s.to) {
-            out.failed.push(e);
+            out.failed.push(fail(s, e));
             ok[i] = false;
             // Put it back under its own name rather than leave the temporary one.
-            let _ = step(&mut out, tmp, &s.from);
+            if let Err(e) = step(&mut out, tmp, &s.from) {
+                out.failed
+                    .push(format!("{}: left as {} ({e:#})", s.from.name(), tmp.name()));
+            }
         }
     }
     out.renamed = ok.iter().filter(|b| **b).count();
     out
+}
+
+/// The temp -> final order: an item runs after the blocked item holding its target, so a
+/// chain goes tail first. A cycle (a swap) has no tail; its members, all on temp names by
+/// then, run in index order.
+fn settle_order(holder: &[Option<usize>], slots: &[Slot]) -> Vec<usize> {
+    let blocked = |j: usize| slots[j].tmp.is_some();
+    let mut seen = vec![false; slots.len()];
+    let mut order = Vec::new();
+    for i in (0..slots.len()).filter(|&i| blocked(i)) {
+        let mut path = Vec::new();
+        let mut at = Some(i);
+        while let Some(j) = at.filter(|&j| blocked(j) && !seen[j]) {
+            seen[j] = true;
+            path.push(j);
+            at = holder[j];
+        }
+        if at == Some(i) {
+            path.sort_unstable();
+        } else {
+            path.reverse();
+        }
+        order.extend(path);
+    }
+    order
 }
 
 /// The steps that undo `done`: reversed and swapped.
@@ -474,24 +549,26 @@ pub fn ui(
             ui.end_row();
         });
     ui.add_space(6.0);
-    let error = m.error();
-    let rows = if error.is_some() {
-        Vec::new()
-    } else {
-        m.rows()
+    let (error, rows) = match m.check() {
+        Err(e) => (Some(e), Vec::new()),
+        Ok(matcher) => (None, m.rows_with(matcher.as_ref())),
     };
     if let Some(e) = &error {
         ui.colored_label(ui.visuals().error_fg_color, e);
     }
     let bad = ui.visuals().error_fg_color;
-    egui::ScrollArea::vertical()
-        .max_height(240.0)
-        .show(ui, |ui| {
+    let row_height = ui.text_style_height(&egui::TextStyle::Body);
+    egui::ScrollArea::vertical().max_height(240.0).show_rows(
+        ui,
+        row_height,
+        rows.len(),
+        |ui, range| {
             egui::Grid::new("bulk-rename-preview")
                 .num_columns(4)
                 .striped(true)
+                .start_row(range.start)
                 .show(ui, |ui| {
-                    for r in &rows {
+                    for r in &rows[range] {
                         ui.label(&r.old);
                         ui.label("→");
                         match &r.problem {
@@ -507,9 +584,14 @@ pub fn ui(
                         ui.end_row();
                     }
                 });
-        });
+        },
+    );
     ui.add_space(8.0);
-    let renames = m.renames();
+    let renames = if error.is_none() {
+        m.renames_from(&rows)
+    } else {
+        None
+    };
     let mut out = None;
     ui.horizontal(|ui| {
         let apply = ui.add_enabled(
@@ -664,6 +746,11 @@ mod tests {
         }
     }
 
+    /// The temp name execute gives item `i`.
+    fn tmp(i: usize) -> String {
+        format!(".keel-tmp-{}-{i}", std::process::id())
+    }
+
     fn strings(v: &[&str]) -> RefCell<Vec<String>> {
         RefCell::new(v.iter().map(|s| s.to_string()).collect())
     }
@@ -677,13 +764,14 @@ mod tests {
         let (fs, log) = (strings(&["a", "b"]), strings(&[]));
         let out = execute(&renames, false, fake_rename(&fs, &log, ""));
         assert!(out.failed.is_empty() && out.renamed == 2);
+        let (t0, t1) = (tmp(0), tmp(1));
         assert_eq!(
             *log.borrow(),
             [
-                "a>a.keel-tmp-0",
-                "b>b.keel-tmp-1",
-                "a.keel-tmp-0>b",
-                "b.keel-tmp-1>a"
+                format!("a>{t0}"),
+                format!("b>{t1}"),
+                format!("{t0}>b"),
+                format!("{t1}>a")
             ]
         );
         assert_eq!(*fs.borrow(), ["b", "a"]);
@@ -693,10 +781,10 @@ mod tests {
         assert_eq!(
             *log2.borrow(),
             [
-                "a>b.keel-tmp-1",
-                "b>a.keel-tmp-0",
-                "b.keel-tmp-1>b",
-                "a.keel-tmp-0>a"
+                format!("a>{t1}"),
+                format!("b>{t0}"),
+                format!("{t1}>b"),
+                format!("{t0}>a")
             ]
         );
         assert_eq!(*fs.borrow(), ["a", "b"]);
@@ -712,9 +800,15 @@ mod tests {
         ];
         let (fs, log) = (strings(&["a", "b", "x"]), strings(&[]));
         let out = execute(&renames, false, fake_rename(&fs, &log, ""));
+        let t0 = tmp(0);
         assert_eq!(
             *log.borrow(),
-            ["a>a.keel-tmp-0", "b>c", "x>y", "a.keel-tmp-0>b"]
+            [
+                format!("a>{t0}"),
+                "b>c".into(),
+                "x>y".into(),
+                format!("{t0}>b")
+            ]
         );
         assert_eq!(out.renamed, 3);
         let (fs, log) = (strings(&["a", "b", "x"]), strings(&[]));
@@ -735,6 +829,123 @@ mod tests {
             "{es}"
         );
         assert_eq!(all, "Renombrado: 3 elementos");
+    }
+
+    #[test]
+    fn a_failed_chain_link_puts_every_item_back_under_its_own_name() {
+        // 1 -> 2 -> 3 -> 4, and 3 -> 4 fails.
+        let renames = vec![
+            (dir().join("1.jpg"), "2.jpg".to_owned()),
+            (dir().join("2.jpg"), "3.jpg".to_owned()),
+            (dir().join("3.jpg"), "4.jpg".to_owned()),
+        ];
+        let (fs, log) = (strings(&["1.jpg", "2.jpg", "3.jpg"]), strings(&[]));
+        let out = execute(&renames, false, fake_rename(&fs, &log, "4.jpg"));
+        assert_eq!(
+            *fs.borrow(),
+            ["1.jpg", "2.jpg", "3.jpg"],
+            "{:?}",
+            log.borrow()
+        );
+        assert_eq!(out.renamed, 0);
+        assert_eq!(
+            out.failed,
+            ["3.jpg: refused", "2.jpg: exists", "1.jpg: exists"]
+        );
+    }
+
+    #[test]
+    fn a_put_back_that_fails_names_the_temp_file() {
+        let renames = vec![
+            (dir().join("a"), "b".to_owned()),
+            (dir().join("b"), "a".to_owned()),
+        ];
+        let (fs, log) = (strings(&["a", "b"]), strings(&[]));
+        let mut inner = fake_rename(&fs, &log, "");
+        // Nothing may land on `a` or `b` again: both temp -> final and the put-back fail.
+        let out = execute(&renames, false, |a: &VPath, b: &VPath| {
+            anyhow::ensure!(!["a", "b"].contains(&b.name()), "refused");
+            inner(a, b)
+        });
+        assert_eq!(out.renamed, 0);
+        assert_eq!(
+            out.failed,
+            [
+                "a: refused".to_owned(),
+                format!("a: left as {} (refused)", tmp(0)),
+                "b: refused".to_owned(),
+                format!("b: left as {} (refused)", tmp(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn temp_names_stay_short_for_long_names() {
+        let long = "x".repeat(250);
+        let renames = vec![
+            (dir().join(&long), "b".to_owned()),
+            (dir().join("b"), "c".to_owned()),
+        ];
+        let out = execute(&renames, false, |_, _| Ok(()));
+        let temp = out.done[0].1.name();
+        assert!(temp.starts_with(".keel-tmp-") && temp.len() < 40, "{temp}");
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn an_nfd_holder_blocks_an_nfc_target_on_macos() {
+        let renames = vec![
+            (dir().join("x"), "caf\u{e9}".to_owned()),
+            (dir().join("cafe\u{301}"), "y".to_owned()),
+        ];
+        let out = execute(&renames, true, |_, _| Ok(()));
+        let steps: Vec<_> = out
+            .done
+            .iter()
+            .map(|(a, b)| format!("{}>{}", a.name(), b.name()))
+            .collect();
+        let t0 = tmp(0);
+        assert_eq!(
+            steps,
+            [
+                format!("x>{t0}"),
+                "cafe\u{301}>y".into(),
+                format!("{t0}>caf\u{e9}")
+            ]
+        );
+    }
+
+    #[test]
+    fn blocked_check_scales() {
+        // One long chain f0 -> f1 -> ... in one folder: every item but the last is blocked.
+        let n = 20_000;
+        let renames: Vec<_> = (0..n)
+            .map(|i| (dir().join(&format!("f{i}")), format!("f{}", i + 1)))
+            .collect();
+        let started = std::time::Instant::now();
+        let out = execute(&renames, false, |_, _| Ok(()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(out.renamed, n);
+        // The chain settles tail first: f19998's temp goes to f19999 before f0's goes to f1.
+        let last = &out.done[out.done.len() - 1];
+        assert_eq!(last.1.name(), "f1");
+    }
+
+    #[test]
+    fn a_name_over_255_bytes_is_a_problem() {
+        let mut m = model(&["a.txt"]);
+        m.pattern = "\u{e9}".repeat(128); // 256 bytes, 128 UTF-16 units
+        assert_eq!(
+            m.rows()[0].problem.as_deref(),
+            Some("Name is too long (more than 255 bytes)")
+        );
+        assert!(m.renames().is_none());
+        m.windows = true;
+        assert_eq!(m.rows()[0].problem, None);
+        m.pattern = "x".repeat(255);
+        assert_eq!(m.rows()[0].problem, None);
+        m.pattern = "x".repeat(256);
+        assert!(m.rows()[0].problem.is_some());
     }
 
     #[test]
