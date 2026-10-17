@@ -602,6 +602,9 @@ pub enum VideoCmd {
         /// Bring the sound to a common loudness (mp4, m4a, mp3, opus, flac, wav, webm).
         #[arg(long)]
         even_volume: bool,
+        /// Play 0.5, 1.5 or 2 times as fast; the sound keeps its pitch (not for mkv or png).
+        #[arg(long, value_enum, default_value = "1")]
+        speed: crate::video_convert::Speed,
     },
     /// Join the files, in this order, into one file beside the first: `<first name> -
     /// joined.<ext>`, or `<first name> - joined 2.<ext>` and so on when that name is taken,
@@ -2667,7 +2670,7 @@ mod tests {
     #[test]
     fn video_convert_parses() {
         use crate::image_convert::Crop;
-        use crate::video_convert::{Quality, Turn};
+        use crate::video_convert::{Quality, Speed, Turn};
         let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
         assert_eq!(
             cmd(&[
@@ -2703,6 +2706,7 @@ mod tests {
                 crop: Some(Crop::SixteenNine),
                 mute: true,
                 even_volume: true,
+                speed: Speed::Normal,
             })
         );
         assert_eq!(
@@ -2718,6 +2722,7 @@ mod tests {
                 crop: None,
                 mute: false,
                 even_volume: false,
+                speed: Speed::Normal,
             })
         );
         assert_eq!(VideoSize::Original.max_height(), None);
@@ -2726,6 +2731,26 @@ mod tests {
         assert!(parse(&["video", "convert", "--to", "mp4"]).is_err());
         assert!(parse(&["video", "convert", "a.mov", "--to", "mp4", "--size", "900"]).is_err());
         assert!(parse(&["video", "convert", "a.mov", "--to", "mp4", "--turn", "none"]).is_err());
+    }
+
+    #[test]
+    fn video_convert_parses_speed() {
+        use crate::video_convert::Speed;
+        let speed = |value: &str| match parse(&[
+            "video", "convert", "a.mov", "--to", "mp4", "--speed", value,
+        ])
+        .map(|c| c.command)
+        {
+            Ok(Some(Command::Video(VideoCmd::Convert { speed, .. }))) => Some(speed),
+            _ => None,
+        };
+        assert_eq!(speed("0.5"), Some(Speed::Half));
+        assert_eq!(speed("1"), Some(Speed::Normal));
+        assert_eq!(speed("1.5"), Some(Speed::OneAndHalf));
+        assert_eq!(speed("2"), Some(Speed::Double));
+        for bad in ["3", "0", "double", "-1"] {
+            assert_eq!(speed(bad), None, "{bad}");
+        }
     }
 
     #[test]
