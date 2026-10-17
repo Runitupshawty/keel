@@ -12,7 +12,8 @@ use keel_api::client::Client;
 use keel_api::config::HostConfig;
 use keel_api::host::{Host, NetSetup};
 use keel_api::types::{
-    ChildSize, FolderSizes, Hit, JobInfo, PlanPreview, RestoredLibrary, RestoredSourceInfo,
+    ChildSize, DeviceSearchResult, FolderSizes, Hit, JobInfo, PlanPreview, RestoredLibrary,
+    RestoredSourceInfo,
 };
 use keel_api::{ApiError, Backend};
 use keel_core::JobStatus;
@@ -230,6 +231,7 @@ pub fn run(cmd: Command, profile: &str, json: bool) -> i32 {
             max,
             etp: Some(server),
             etp_tls,
+            ..
         } => {
             return match etp_search(&cfg, &query, max, &server, etp_tls, json, &mut out) {
                 Ok(()) => OK,
@@ -1071,6 +1073,37 @@ fn command(
     out: &mut Out,
 ) -> Result<Option<Value>, Fail> {
     let doc = match cmd {
+        Command::Search {
+            query,
+            max,
+            device: Some(device),
+            ..
+        } => {
+            if query.is_empty() {
+                return Err(Usage("the search text is empty".into()).into());
+            }
+            let mut params = json!({"device": device, "text": query});
+            if let Some(max) = max {
+                params["max"] = json!(max.min(500));
+            }
+            let found = b.call("devices.search", params)?;
+            if json {
+                return Ok(Some(found));
+            }
+            let found = parse::<DeviceSearchResult>(found)?;
+            for h in &found.hits {
+                let size = if h.is_dir {
+                    "<dir>".to_owned()
+                } else {
+                    h.size.to_string()
+                };
+                let _ = writeln!(out, "{size:>12}  {}", h.url);
+            }
+            if found.truncated {
+                eprintln!("keel: more files matched; raise --max (at most 500)");
+            }
+            None
+        }
         Command::Search { query, max, .. } => {
             let hits = b.call("search", json!({"query": query, "max": max}))?;
             if json {
