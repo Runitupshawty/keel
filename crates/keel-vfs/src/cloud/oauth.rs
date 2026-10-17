@@ -67,7 +67,9 @@ impl Endpoints {
             CloudKind::Dropbox => Self {
                 auth: "https://www.dropbox.com/oauth2/authorize".into(),
                 token: "https://api.dropboxapi.com/oauth2/token".into(),
-                scope: "files.content.read files.content.write files.metadata.read",
+                // Sharing: shared links (share.rs); account_info: space usage.
+                scope: "files.content.read files.content.write files.metadata.read \
+                        sharing.read sharing.write account_info.read",
                 extra: &[("token_access_type", "offline")],
             },
             CloudKind::S3 | CloudKind::WebDav | CloudKind::AzureBlob => {
