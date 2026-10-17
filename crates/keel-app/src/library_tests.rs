@@ -1778,3 +1778,25 @@ fn a_node_tab_searches_the_device() {
     run(&mut s);
     assert_eq!(s.tab(0).error.as_deref(), Some("The library is not open"));
 }
+
+#[test]
+fn library_job_titles_follow_the_language() {
+    let row = |kind: &str| JobRow {
+        kind: kind.into(),
+        status: JobStatus::Failed,
+        progress: 0.0,
+        ended: None,
+    };
+    crate::i18n::set("es");
+    assert_eq!(row("index").title(), "Biblioteca: indexando");
+    assert_eq!(row("other").title(), "Tarea de la biblioteca");
+    assert_eq!(
+        row("hash").failed_text(),
+        "Biblioteca: calculando el hash del contenido: falló"
+    );
+    crate::i18n::set("en");
+    assert_eq!(
+        row("hash").failed_text(),
+        "Library: hashing contents failed"
+    );
+}
