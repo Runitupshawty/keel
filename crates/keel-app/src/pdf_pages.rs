@@ -210,18 +210,20 @@ pub fn run(
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     anyhow::ensure!(
         is_pdf(&VPath::local(src)),
-        "Not a local PDF: {}",
-        src.display()
+        "{}",
+        tr("tool_jobs.not_local_pdf").replace("{path}", &src.display().to_string())
     );
     anyhow::ensure!(
         op != PageOp::Remove || pages.is_some(),
-        "List the pages to remove"
+        "{}",
+        tr("tool_jobs.pages_to_remove")
     );
     anyhow::ensure!(
         op != PageOp::Extract || pages.is_some(),
-        "List the pages to extract"
+        "{}",
+        tr("tool_jobs.pages_to_extract")
     );
-    let dir = src.parent().context("The PDF has no folder")?;
+    let dir = src.parent().context(tr("tool_jobs.no_folder"))?;
     let stem = cut_stem(
         &src.file_stem()
             .map_or("document".into(), |s| s.to_string_lossy()),
@@ -233,12 +235,13 @@ pub fn run(
         PageOp::Number(_) => "numbered",
         PageOp::Stamp { .. } => "stamped",
     };
-    let out = reserve(dir, &stem, tag)
-        .with_context(|| format!("Could not create a PDF in {}", dir.display()))?;
+    let out = reserve(dir, &stem, tag).with_context(|| {
+        tr("tool_jobs.pdf_create_failed").replace("{dir}", &dir.display().to_string())
+    })?;
     let file = out.file_name().unwrap_or_default().to_string_lossy();
     report(Progress {
         total_items: 1,
-        current: format!("Writing {file}"),
+        current: tr("tool_jobs.writing").replace("{file}", &file),
         ..Progress::default()
     });
     let partial = dir.join(format!(".{file}.keel-partial"));
@@ -274,7 +277,7 @@ pub fn run(
             report(Progress {
                 total_items: 1,
                 done_items: 1,
-                current: format!("Wrote {file}"),
+                current: tr("tool_jobs.wrote").replace("{file}", &file),
                 ..Progress::default()
             });
             Ok((out, count))
@@ -282,7 +285,7 @@ pub fn run(
         Err(e) => {
             let _ = std::fs::remove_file(&partial);
             let _ = std::fs::remove_file(&out);
-            Err(e.context(format!("Could not write {file}")))
+            Err(e.context(tr("tool_jobs.write_failed").replace("{file}", &file)))
         }
     }
 }
@@ -290,6 +293,40 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_page_job_messages_speak_spanish() {
+        let errors = |lang: &str| {
+            crate::i18n::set(lang);
+            let (report, cancel) = (|_: Progress| {}, AtomicBool::new(false));
+            let err = |src: &str, op| run(Path::new(src), op, None, &report, &cancel).unwrap_err();
+            let doc = PathBuf::from("/no/such/a.txt").display().to_string();
+            let not_pdf = err("/no/such/a.txt", PageOp::Rotate(90)).to_string();
+            [
+                not_pdf.replace(&doc, "{path}"),
+                err("/no/such/a.pdf", PageOp::Remove).to_string(),
+                err("/no/such/a.pdf", PageOp::Extract).to_string(),
+            ]
+        };
+        let es = errors("es");
+        crate::i18n::set("en");
+        assert_eq!(
+            es,
+            [
+                "No es un PDF local: {path}",
+                "Indica las páginas a quitar",
+                "Indica las páginas a extraer",
+            ]
+        );
+        assert_eq!(
+            errors("en"),
+            [
+                "Not a local PDF: {path}",
+                "List the pages to remove",
+                "List the pages to extract",
+            ]
+        );
+    }
 
     #[test]
     fn pdf_dialogs_speak_spanish() {

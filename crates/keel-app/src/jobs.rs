@@ -1229,7 +1229,7 @@ impl DriveLock {
             if !told {
                 told = true;
                 report(Progress {
-                    current: "Waiting for another transfer on this drive…".into(),
+                    current: tr("jobs.waiting_drive").into(),
                     ..Progress::default()
                 });
             }
@@ -1325,7 +1325,9 @@ pub fn spawn_plan(
     tx: Sender<Msg>,
     ctx: egui::Context,
 ) -> bool {
+    let lang = crate::i18n::current();
     spawn("keel-plan", move || {
+        crate::i18n::set(lang);
         let from_clipboard = matches!(
             source,
             Source::Clipboard(_)
@@ -1342,10 +1344,7 @@ pub fn spawn_plan(
                 &tx,
                 &ctx,
                 Msg::PlanFailed {
-                    text: format!(
-                        "Planning the transfer failed: internal error: {}",
-                        panic_text(&*panic)
-                    ),
+                    text: tr("jobs.plan_panicked").replace("{error}", panic_text(&*panic)),
                     from_clipboard,
                 },
             );
@@ -1411,7 +1410,7 @@ pub fn plan(source: Source, dst: VPath, router: &Router, tx: &Sender<Msg>, ctx: 
                     tx,
                     ctx,
                     Msg::PlanFailed {
-                        text: "The clipboard holds no files".into(),
+                        text: tr("jobs.clipboard_empty").into(),
                         from_clipboard: true,
                     },
                 );
@@ -1428,7 +1427,7 @@ pub fn plan(source: Source, dst: VPath, router: &Router, tx: &Sender<Msg>, ctx: 
     {
         let into_same = dst.split_archive().map(|(a, _)| a) == Some(picked.archive.clone());
         if mv && !into_same {
-            let text = "Moving out of an archive is not supported: copy, then delete".into();
+            let text = tr("jobs.archive_move").into();
             return send(
                 tx,
                 ctx,
@@ -1457,11 +1456,11 @@ pub fn plan(source: Source, dst: VPath, router: &Router, tx: &Sender<Msg>, ctx: 
         .filter(|p| !p.parent().is_some_and(|parent| same_dir(&parent, &dst)))
         .collect();
     if src.is_empty() {
-        let text = if mv {
-            "Already in this folder"
+        let text = tr(if mv {
+            "jobs.already_here"
         } else {
-            "Copying into the same folder is not supported yet"
-        };
+            "jobs.copy_same_folder"
+        });
         send(
             tx,
             ctx,
@@ -1859,6 +1858,63 @@ mod tests {
         let (number, note) = page_op_text(&PageOp::Number(1), "a.pdf");
         assert_eq!(number, "Numbering pages of a.pdf");
         assert_eq!(note, "Numbered {count} pages into {name}");
+    }
+
+    #[test]
+    fn transfer_messages_speak_spanish() {
+        let texts = |lang: &str| {
+            crate::i18n::set(lang);
+            [
+                "jobs.waiting_drive",
+                "jobs.clipboard_empty",
+                "jobs.already_here",
+            ]
+            .map(tr)
+        };
+        let es = texts("es");
+        let en = texts("en");
+        // The planning thread speaks the language of the thread that asked.
+        let planned = |lang: &str, mv: bool| {
+            crate::i18n::set(lang);
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let dir = std::env::temp_dir();
+            let src = Source::Paths(vec![VPath::local(dir.join("x"))], mv);
+            let ctx = egui::Context::default();
+            assert!(spawn_plan(
+                src,
+                VPath::local(&dir),
+                Arc::new(Router::new()),
+                tx,
+                ctx
+            ));
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Msg::PlanFailed { text, .. } => text,
+                _ => panic!("planning a drop into its own folder did not fail"),
+            }
+        };
+        assert_eq!(planned("es", true), "Ya está en esta carpeta");
+        assert_eq!(
+            planned("es", false),
+            "Todavía no se puede copiar en la misma carpeta"
+        );
+        crate::i18n::set("en");
+        assert_eq!(planned("en", true), "Already in this folder");
+        assert_eq!(
+            es,
+            [
+                "Esperando a otra transferencia en esta unidad…",
+                "El portapapeles no contiene archivos",
+                "Ya está en esta carpeta",
+            ]
+        );
+        assert_eq!(
+            en,
+            [
+                "Waiting for another transfer on this drive…",
+                "The clipboard holds no files",
+                "Already in this folder",
+            ]
+        );
     }
 
     #[test]
