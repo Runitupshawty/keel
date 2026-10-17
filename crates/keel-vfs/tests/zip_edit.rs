@@ -611,3 +611,95 @@ fn overwrite_never_replaces_a_file_the_same_move_adds() {
     assert_eq!(tree(&zip)["notes.txt"], b"from a");
     assert_eq!(fs::read(b.join("notes.txt")).unwrap(), b"from b");
 }
+
+/// Pastes the local `names` from `src` into the zip root.
+fn paste_local(tmp: &Path, src: &Path, names: &[&str], mv: bool) -> anyhow::Result<()> {
+    let from: Vec<VPath> = names.iter().map(|n| VPath::local(src.join(n))).collect();
+    transfer(
+        &from,
+        &at(&tmp.join("a.zip"), ""),
+        mv,
+        Conflict::Skip,
+        &|_| {},
+        &no_cancel(),
+        &router(tmp),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn pasting_a_backslash_name_into_a_zip_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip = tmp.path().join("a.zip");
+    zip_file(&zip, &[("a/b.txt", b"kept")]);
+    let before = fs::read(&zip).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a\\b.txt"), b"other").unwrap();
+    let err = paste_local(tmp.path(), &src, &["a\\b.txt"], false).unwrap_err();
+    assert!(format!("{err:#}").contains("a\\b.txt"), "{err:#}");
+    assert_eq!(fs::read(&zip).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn pasting_a_name_with_a_colon_into_a_zip_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip = tmp.path().join("a.zip");
+    zip_file(&zip, &[("keep.txt", b"keep")]);
+    let before = fs::read(&zip).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("x:y"), b"hidden").unwrap();
+    let err = paste_local(tmp.path(), &src, &["x:y"], false).unwrap_err();
+    assert!(format!("{err:#}").contains("x:y"), "{err:#}");
+    assert_eq!(fs::read(&zip).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn pasting_a_folder_holding_a_bad_name_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip = tmp.path().join("a.zip");
+    zip_file(&zip, &[("keep.txt", b"keep")]);
+    let before = fs::read(&zip).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("folder")).unwrap();
+    fs::write(src.join("folder/ok.txt"), b"ok").unwrap();
+    fs::write(src.join("folder/bad:name"), b"bad").unwrap();
+    for mv in [false, true] {
+        let err = paste_local(tmp.path(), &src, &["folder"], mv).unwrap_err();
+        assert!(format!("{err:#}").contains("bad:name"), "{err:#}");
+        assert_eq!(fs::read(&zip).unwrap(), before);
+        assert!(src.join("folder/ok.txt").exists() && src.join("folder/bad:name").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pasting_a_fifo_into_a_zip_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip = tmp.path().join("a.zip");
+    zip_file(&zip, &[("keep.txt", b"keep")]);
+    let before = fs::read(&zip).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let ok = std::process::Command::new("mkfifo")
+        .arg(src.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    // Off-thread so a regression fails the test instead of hanging it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tmp_path = tmp.path().to_owned();
+    std::thread::spawn(move || {
+        let _ =
+            tx.send(paste_local(&tmp_path, &src, &["pipe"], false).map_err(|e| format!("{e:#}")));
+    });
+    let err = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("pasting a FIFO hung")
+        .unwrap_err();
+    assert!(err.contains("not a regular file"), "{err}");
+    assert_eq!(fs::read(&zip).unwrap(), before);
+}
