@@ -385,23 +385,16 @@ fn locate(ctx: &Ctx, p: &VPath) -> Result<(SourceId, String)> {
 /// The indexed record at `path`.
 pub(crate) fn record_at(ctx: &Ctx, path: &str) -> Result<LibraryHit> {
     let p = vpath(path)?;
-    let (source, rel) = locate(ctx, &p)?;
+    let (_, rel) = locate(ctx, &p)?;
     if rel.is_empty() {
         return Err(ApiError::invalid_params(format!(
             "{path} is a source root, not a record"
         )));
     }
-    let (parent, name) = rel.rsplit_once('/').unwrap_or(("", &rel));
-    let children = ctx
-        .lib
-        .list_children(&source, parent)
-        .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-    children
-        .iter()
-        .find(|h| h.name == name)
-        .or_else(|| children.iter().find(|h| h.name.eq_ignore_ascii_case(name)))
-        .cloned()
-        .ok_or_else(|| ApiError::not_found(format!("{path} is not in the library index yet")))
+    // The index resolves names case-blind only on a case-blind source.
+    let missing = || ApiError::not_found(format!("{path} is not in the library index yet"));
+    let record = ctx.lib.record_at(&p)?.ok_or_else(missing)?;
+    ctx.lib.record(&record)?.ok_or_else(missing)
 }
 
 fn records(ctx: &Ctx, paths: &[String]) -> Result<Vec<LibraryHit>> {
@@ -784,6 +777,15 @@ fn tag_named(ctx: &Ctx, name: &str) -> Result<Option<keel_core::Tag>> {
     let name = name.trim();
     if name.is_empty() {
         return Err(ApiError::invalid_params("empty tag name"));
+    }
+    // `tags()` leaves out the reserved Favorites row.
+    if name.eq_ignore_ascii_case("Favorites") {
+        return Ok(Some(keel_core::Tag {
+            id: FAVORITES,
+            name: "Favorites".into(),
+            color: None,
+            parent: None,
+        }));
     }
     let tags = ctx.lib.tags()?;
     Ok(tags
@@ -1345,18 +1347,34 @@ fn tag_changes(action: &str, hits: &[LibraryHit], detail: &str) -> Vec<Change> {
         .collect()
 }
 
-/// `tags.add`'s paths: none only creates the tag.
-fn tag_targets(ctx: &Ctx, p: &TagParams) -> Result<Vec<LibraryHit>> {
-    match p.paths.is_empty() {
-        true => Ok(Vec::new()),
-        false => records(ctx, &p.paths),
+/// `tags.add`'s paths (none only creates the tag) and, with `skip_missing`, the paths left
+/// out because they are not indexed.
+fn tag_targets(ctx: &Ctx, p: &TagParams) -> Result<(Vec<LibraryHit>, Vec<String>)> {
+    if p.paths.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
+    if p.skip_missing != Some(true) {
+        return Ok((records(ctx, &p.paths)?, Vec::new()));
+    }
+    let (mut hits, mut skipped) = (Vec::new(), Vec::new());
+    for path in &p.paths {
+        match record_at(ctx, path) {
+            Ok(h) => hits.push(h),
+            Err(e) if e.code == ApiError::NOT_FOUND => skipped.push(path.clone()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((hits, skipped))
 }
 
+/// Skipped paths listed one by one in a preview; past it one warning counts the rest.
+const SKIPPED_LISTED: usize = 20;
+
 fn tags_add_preview(ctx: &Ctx, p: &TagParams) -> Result<Preview> {
-    let hits = tag_targets(ctx, p)?;
+    let (hits, skipped) = tag_targets(ctx, p)?;
     let mut warnings = Vec::new();
-    if tag_named(ctx, &p.tag)?.is_none() {
+    let all_skipped = hits.is_empty() && !skipped.is_empty();
+    if !all_skipped && tag_named(ctx, &p.tag)?.is_none() {
         warnings.push(warning(
             "creates_tag",
             None,
@@ -1366,7 +1384,24 @@ fn tags_add_preview(ctx: &Ctx, p: &TagParams) -> Result<Preview> {
             ),
         ));
     }
-    let summary = match hits.is_empty() {
+    for path in skipped.iter().take(SKIPPED_LISTED) {
+        warnings.push(warning(
+            "not_indexed",
+            Some(path.clone()),
+            format!("{path} is not in the library index yet; skipped"),
+        ));
+    }
+    if skipped.len() > SKIPPED_LISTED {
+        warnings.push(warning(
+            "not_indexed",
+            None,
+            format!(
+                "and {} more paths are not indexed",
+                skipped.len() - SKIPPED_LISTED
+            ),
+        ));
+    }
+    let summary = match hits.is_empty() && !all_skipped {
         true => format!("Create tag {}", p.tag.trim()),
         false => format!("Tag {} item(s) with {}", hits.len(), p.tag.trim()),
     };
@@ -1379,7 +1414,11 @@ fn tags_add_preview(ctx: &Ctx, p: &TagParams) -> Result<Preview> {
 }
 
 fn tags_add(ctx: &Ctx, p: TagParams) -> Result<Tagged> {
-    let hits = tag_targets(ctx, &p)?;
+    let (hits, skipped) = tag_targets(ctx, &p)?;
+    // Every path skipped: no record would get the tag, so it is not created either.
+    if hits.is_empty() && !skipped.is_empty() {
+        return Ok(Tagged { records: 0 });
+    }
     let tag = tag_or_create(ctx, &p.tag, p.color.as_deref())?;
     ctx.lib.set_tag(tag, &refs(&hits), true)?;
     Ok(Tagged {

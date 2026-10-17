@@ -1,7 +1,8 @@
 //! `keel tag import-obsidian <VAULT> [--dry-run]` (Backlog 10, first slice): tags each note
 //! of an Obsidian vault with the tags written in it (`#tag` and frontmatter `tags:`), one
-//! `tags.add` per tag, previewed and executed the way `keel tag add` is. Notes must be
-//! indexed. `--dry-run` prints each tag with its note count and needs no library.
+//! `tags.add` per tag (in chunks), previewed and executed the way `keel tag add` is. Notes
+//! that are not indexed are skipped and counted. `--dry-run` prints each tag with its note
+//! count and needs no library.
 
 use crate::commands::{confirm, connect, Fail, FAILED, OK, PARTIAL, USAGE};
 use keel_api::config::HostConfig;
@@ -16,6 +17,9 @@ use std::path::{Path, PathBuf};
 const MAX_NOTES: usize = 100_000;
 /// Larger notes are skipped.
 const MAX_NOTE_BYTES: u64 = 4 << 20;
+
+/// Paths per `tags.add`, so one common tag stays far below the request size and wait limits.
+const CHUNK: usize = 1000;
 
 /// Tag (lowercase) -> (the first spelling seen, the absolute paths of its notes).
 type Grouped = BTreeMap<String, (String, Vec<String>)>;
@@ -57,19 +61,37 @@ fn import(b: &mut dyn Backend, grouped: &Grouped, json: bool, out: &mut Box<dyn 
     let mut failed = false;
     let mut done = Vec::new();
     for (tag, paths) in grouped.values() {
-        let params = json!({"tag": tag, "paths": paths});
-        match confirm(b, "tags.add", params, json, out) {
-            Ok(result) => done.push(json!({"tag": tag, "notes": paths.len(), "result": result})),
-            Err(e) => {
-                failed = true;
-                let msg = match e {
-                    Fail::Api(e) => e.message,
-                    _ => "failed".to_owned(),
-                };
-                eprintln!("keel: {tag}: {msg}");
-                done.push(json!({"tag": tag, "notes": paths.len(), "error": msg}));
+        let (mut records, mut skipped, mut error) = (0, 0, None);
+        for params in requests(tag, paths) {
+            let sent = params["paths"].as_array().map_or(0, Vec::len);
+            match confirm(b, "tags.add", params, json, out) {
+                Ok(result) => {
+                    let n = result["records"].as_u64().unwrap_or(0) as usize;
+                    records += n;
+                    skipped += sent.saturating_sub(n);
+                }
+                Err(e) => {
+                    error = Some(match e {
+                        Fail::Api(e) => e.message,
+                        _ => "failed".to_owned(),
+                    });
+                    break;
+                }
             }
         }
+        if skipped > 0 && !json {
+            let _ = writeln!(out, "{tag}: {skipped} notes not indexed, skipped");
+        }
+        let mut row = json!({"tag": tag, "notes": paths.len(), "skipped": skipped});
+        match error {
+            Some(msg) => {
+                failed = true;
+                eprintln!("keel: {tag}: {msg}");
+                row["error"] = json!(msg);
+            }
+            None => row["result"] = json!({ "records": records }),
+        }
+        done.push(row);
     }
     if json {
         print_json(&json!({ "tags": done }), out);
@@ -79,6 +101,15 @@ fn import(b: &mut dyn Backend, grouped: &Grouped, json: bool, out: &mut Box<dyn 
     } else {
         OK
     }
+}
+
+/// One tag's `tags.add` params, at most `CHUNK` paths each; notes that are not indexed are
+/// skipped by the API rather than failing the tag.
+fn requests(tag: &str, paths: &[String]) -> Vec<Value> {
+    paths
+        .chunks(CHUNK)
+        .map(|chunk| json!({"tag": tag, "paths": chunk, "skip_missing": true}))
+        .collect()
 }
 
 fn print_dry_run(grouped: &Grouped, json: bool, out: &mut Box<dyn Write>) {
@@ -214,6 +245,21 @@ mod tests {
         let found = notes(dir.path()).unwrap();
         let root = std::path::absolute(dir.path()).unwrap();
         assert_eq!(found, [root.join("a.md"), root.join("sub/b.MD")]);
+    }
+
+    #[test]
+    fn obsidian_import_sends_chunks_with_skip_missing() {
+        let paths: Vec<String> = (0..2500).map(|i| format!("/v/{i}.md")).collect();
+        let sent = requests("Work", &paths);
+        let sizes: Vec<usize> = sent
+            .iter()
+            .map(|p| p["paths"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [1000, 1000, 500]);
+        assert!(sent
+            .iter()
+            .all(|p| p["skip_missing"] == true && p["tag"] == "Work"));
+        assert_eq!(sent[2]["paths"][0], "/v/2000.md");
     }
 
     #[test]

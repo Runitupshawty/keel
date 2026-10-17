@@ -106,7 +106,7 @@ user is working) also act directly: they change no file.
 | `views.create` | preview | Save a view: `name` and `query` required, every other `views.list` field optional (`layout` defaults to `details`, `backend` to `library`, `position` to last in its folder). A `library` view's query must parse as a `search` query; a bad sort, column name, folder or backend, or a `shortcut` another view has, is refused at the preview. Answers the saved view |
 | `views.update` | preview | Change view `id`: omitted fields stay as they are (`""` clears `shortcut`, `folder`, `filter` or `sort`). Checked as `views.create`; answers the view |
 | `views.delete` | preview | Delete view `id` (the files it finds are never touched); answers the deleted view |
-| `tags.add` / `tags.remove` | preview | Tag / untag indexed paths (`tags.add` creates a missing tag, with `color` when given; with no paths it only creates the tag) |
+| `tags.add` / `tags.remove` | preview | Tag / untag indexed paths (`tags.add` creates a missing tag, with `color` when given; with no paths it only creates the tag; `tags.add` with `skip_missing: true` skips paths that are not indexed and lists them as `not_indexed` warnings instead of failing; the name Favorites, in any case, is the Favorites tag) |
 | `tags.set` | preview | Exactly these tags on the paths (Favorites kept) |
 | `favorites.list` | read | Favorites |
 | `favorites.set` | preview | Add to (or with `on: false` remove from) Favorites |
