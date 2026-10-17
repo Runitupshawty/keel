@@ -297,7 +297,7 @@ impl Source {
             return false;
         };
         let same = match self.store.meta("root_id").ok().flatten() {
-            Some(was) => crate::fsid::root_ids(&root).contains(&was),
+            Some(was) => crate::fsid::same_root(&was, &crate::fsid::root_ids(&root)),
             None => true,
         };
         let filled = std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some());
@@ -315,7 +315,7 @@ impl Source {
         match self.store.meta("root_id").ok().flatten() {
             Some(was) => {
                 let now = crate::fsid::root_ids(&root);
-                !now.is_empty() && !now.contains(&was)
+                !now.is_empty() && !crate::fsid::same_root(&was, &now)
             }
             None => false,
         }

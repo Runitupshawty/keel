@@ -791,9 +791,9 @@ impl Indexer {
                 // A link root indexed before 0.7.0 stored the link's own id.
                 let link_id = || {
                     (src.def.root.to_local_path())
-                        .is_some_and(|p| crate::fsid::root_ids(&p).contains(&was))
+                        .is_some_and(|p| crate::fsid::same_root(&was, &crate::fsid::root_ids(&p)))
                 };
-                if *now_id != was && !link_id() {
+                if !crate::fsid::same_root(&was, std::slice::from_ref(now_id)) && !link_id() {
                     return Err(Offline(
                         OfflineReason::RootMismatch,
                         format!(
