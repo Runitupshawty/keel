@@ -1098,8 +1098,11 @@ impl AppState {
             return;
         };
         tab.loading = false;
-        // A remote or file list tab says nothing about the platform search backend.
-        let remote = crate::remotes::is_network(&tab.dir) || tab.filelist.is_some();
+        // A remote, file list or paired device tab says nothing about the platform search
+        // backend (a device's error text is the device's, not this machine's).
+        let remote = crate::remotes::is_network(&tab.dir)
+            || tab.filelist.is_some()
+            || tab.dir.scheme == "node";
         match result {
             Ok(hits) => {
                 tab.snippets = (hits.iter())

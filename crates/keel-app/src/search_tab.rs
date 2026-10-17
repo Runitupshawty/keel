@@ -1140,6 +1140,33 @@ mod tests {
         assert!(other.reveal);
     }
 
+    /// A paired device's answer (hits, or an error text the device chose, even "not
+    /// running") never sets or clears this machine's search backend message.
+    #[test]
+    fn a_device_tab_never_touches_the_search_backend_message() {
+        let root = VPath::local(std::env::temp_dir());
+        let mut state = AppState::new(egui::Context::default(), Arc::new(Router::new()), root);
+        state.run(0, Action::Search);
+        let tab = state.tab_mut(0);
+        tab.dir = VPath::parse("node://abc/docs").unwrap();
+        if let TabKind::Search { req, .. } = &mut tab.kind {
+            *req = 99;
+        }
+        state.search_reason = Some("x".into());
+        state.apply(Msg::Search {
+            id: 99,
+            result: Ok(vec![]),
+        });
+        assert_eq!(state.search_reason.as_deref(), Some("x"));
+        let not_running = crate::i18n::tr("search_tab.not_running");
+        state.apply(Msg::Search {
+            id: 99,
+            result: Err(anyhow::anyhow!("{not_running}")),
+        });
+        assert_eq!(state.search_reason.as_deref(), Some("x"));
+        assert_eq!(state.tab(0).error.as_deref(), Some(not_running));
+    }
+
     /// A pane's search: Esc, Backspace to empty and the × go back to its folder tab, or show
     /// the folder in the search tab when that tab is gone or moved; Ctrl+F, the toolbar's
     /// search and a bookmark open their own tab; it is not bookmarked.
