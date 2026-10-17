@@ -486,8 +486,11 @@ pub fn safe_file_name(name: &str) -> String {
             c if c.is_control() => '_',
             c => c,
         })
-        .take(240)
         .collect();
+    if name_len(&s) > 240 {
+        let (stem, ext) = split_ext(&s);
+        s = format!("{}{ext}", cut(stem, 240 - name_len(ext)));
+    }
     while s.ends_with(['.', ' ']) {
         s.pop();
     }
@@ -503,6 +506,39 @@ pub fn safe_file_name(name: &str) -> String {
         s.insert(0, '_');
     }
     s
+}
+
+/// A name's length as the file system counts it: UTF-16 units on Windows, bytes elsewhere.
+pub(crate) fn name_len(s: &str) -> usize {
+    if cfg!(windows) {
+        s.encode_utf16().count()
+    } else {
+        s.len()
+    }
+}
+
+/// `s` cut on a character boundary to at most `max` units of [`name_len`].
+pub(crate) fn cut(s: &str, max: usize) -> &str {
+    let mut n = 0;
+    for (i, c) in s.char_indices() {
+        n += if cfg!(windows) {
+            c.len_utf16()
+        } else {
+            c.len_utf8()
+        };
+        if n > max {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+/// Stem and extension (from the last `.`, kept only when it is at most 16 bytes long).
+pub(crate) fn split_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 16 => name.split_at(i),
+        _ => (name, ""),
+    }
 }
 
 // --- shared readers ---

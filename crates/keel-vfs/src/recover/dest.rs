@@ -6,7 +6,7 @@
 //! Windows it is held without delete sharing, so that folder cannot be renamed away.
 
 use super::source::volume_of_file;
-use super::{RecoverError, Result, VolumeId};
+use super::{cut, name_len, split_ext, RecoverError, Result, VolumeId};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,18 +33,22 @@ impl DestDir {
     /// A new file `name` in the folder, or `name (2).ext` and so on (never over a file):
     /// its name, its path and the file.
     pub fn create_free(&self, name: &str) -> Result<(String, PathBuf, File)> {
-        let (stem, ext) = match name.rfind('.') {
-            Some(i) if i > 0 => (&name[..i], &name[i..]),
-            _ => (name, ""),
-        };
-        for n in 1..10_000 {
-            let free = match n {
-                1 => name.to_owned(),
-                n => format!("{stem} ({n}){ext}"),
+        let (stem, ext) = split_ext(name);
+        // How much stem the folder's file system takes, learnt from a name-too-long error.
+        let mut room = usize::MAX;
+        let mut n = 1;
+        while n < 10_000 {
+            let tail = match n {
+                1 => ext.to_owned(),
+                n => format!(" ({n}){ext}"),
             };
+            // 255 bytes (UTF-16 units on Windows) is the longest name file systems take.
+            let base = cut(stem, room.min(255usize.saturating_sub(name_len(&tail))));
+            let free = format!("{base}{tail}");
             match sys::create_new(&self.handle, &free) {
                 Ok(f) => return Ok((free.clone(), self.path.join(&free), f)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) if too_long(&e) && !base.is_empty() => room = name_len(base) / 2,
                 Err(e) => return Err(e.into()),
             }
         }
@@ -58,6 +62,14 @@ impl DestDir {
     pub fn remove(&self, name: &str, file: File) {
         sys::remove(&self.handle, name, file);
     }
+}
+
+fn too_long(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::ENAMETOOLONG) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::InvalidFilename
 }
 
 #[cfg(unix)]
@@ -432,5 +444,19 @@ mod tests {
             DestDir::open(dir.path(), own),
             Err(RecoverError::SameVolume)
         ));
+    }
+
+    #[test]
+    fn create_free_keeps_numbered_names_within_255_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = DestDir::open(dir.path(), VolumeId(u64::MAX)).unwrap();
+        // 254 bytes: fits, but ` (2)` on top would not.
+        let name = format!("{}.jpg", "a".repeat(250));
+        let (first, ..) = d.create_free(&name).unwrap();
+        assert_eq!(first, name);
+        let (second, path, _) = d.create_free(&name).unwrap();
+        assert!(second.len() <= 255, "{} bytes", second.len());
+        assert!(second.ends_with(" (2).jpg"), "{second}");
+        assert!(path.exists());
     }
 }

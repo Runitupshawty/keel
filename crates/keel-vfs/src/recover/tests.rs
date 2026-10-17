@@ -697,3 +697,36 @@ fn file_names_are_made_safe() {
     assert_eq!(safe_file_name("COMX"), "COMX");
     assert_eq!(safe_file_name("tab\there"), "tab_here");
 }
+
+#[test]
+fn safe_file_name_caps_bytes_not_chars() {
+    let safe = safe_file_name(&format!("{}.jpg", "写".repeat(100)));
+    let len = if cfg!(windows) {
+        safe.encode_utf16().count()
+    } else {
+        safe.len()
+    };
+    assert!(len <= 240, "{len}: {safe}");
+    assert!(safe.ends_with(".jpg"), "{safe}");
+}
+
+#[test]
+fn a_fragmented_mft_is_noted() {
+    let mut nt = NtfsImg::new();
+    let gone = nt.add_file(NT_ROOT, "gone.txt", None, b"gone", false);
+    nt.delete(gone);
+    let mut img = nt.image();
+    // Record 0's first attribute ($STANDARD_INFORMATION) retyped as an $ATTRIBUTE_LIST.
+    let cluster = usize::from(u16::from_le_bytes([img[11], img[12]])) * usize::from(img[13]);
+    let mft = u64::from_le_bytes(img[0x30..0x38].try_into().unwrap()) as usize * cluster;
+    let first = mft + usize::from(u16::from_le_bytes([img[mft + 0x14], img[mft + 0x15]]));
+    assert_eq!(img[first], 0x10);
+    img[first] = 0x20;
+    let (s, _) = scan_image(img);
+    assert_eq!(names(&s), ["gone.txt"]);
+    assert!(
+        s.notes.iter().any(|n| n.contains("several pieces")),
+        "{:?}",
+        s.notes
+    );
+}
