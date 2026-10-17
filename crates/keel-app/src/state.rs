@@ -2137,9 +2137,12 @@ impl AppState {
             #[cfg(windows)]
             Action::OpenWithSystem(path) => {
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                // Workers speak English: the text is taken in the window's language here.
+                let failed = crate::i18n::tr("open_with_system.error").to_owned();
                 worker::spawn("keel-launch", move || {
                     if let Err(e) = platform::open_with_chooser(&path) {
-                        worker::send(&tx, &ctx, Msg::Toast(format!("Open with: {e}")));
+                        let text = failed.replace("{error}", &e.to_string());
+                        worker::send(&tx, &ctx, Msg::Toast(text));
                     }
                 });
             }

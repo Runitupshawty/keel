@@ -1080,8 +1080,9 @@ impl VideoPlayer {
         let (done, total) = self.download?;
         let size = crate::view_details::size_text_of;
         Some(match total {
-            0 => "Downloading…".into(),
-            _ => format!("Downloading… {} of {}", size(done), size(total)),
+            0 => crate::i18n::tr("video_player.downloading").into(),
+            _ => (crate::i18n::tr("video_player.downloading_of").replace("{done}", &size(done)))
+                .replace("{total}", &size(total)),
         })
     }
 

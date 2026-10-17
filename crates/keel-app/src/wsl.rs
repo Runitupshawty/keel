@@ -60,10 +60,8 @@ pub fn one_distro(paths: &[VPath]) -> Option<String> {
 
 /// The prompt before deleting `n` items in distribution `distro` (no Recycle Bin there).
 pub fn delete_text(n: usize, distro: &str) -> String {
-    format!(
-        "Delete {} in {distro} (WSL) permanently? WSL folders have no Recycle Bin; this cannot be undone.",
-        crate::jobs::items(n)
-    )
+    (crate::i18n::tr("wsl_delete.question").replace("{items}", &crate::i18n::items(n)))
+        .replace("{distro}", distro)
 }
 
 /// The Windows path of `path` as seen inside distribution `distro`: a relative path is

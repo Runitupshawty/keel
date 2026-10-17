@@ -596,8 +596,8 @@ enum Save {
 /// `SAVE_DEBOUNCE` after the last change, and once more when the app exits.
 pub struct Persist {
     tx: Option<Sender<Save>>,
-    /// The first failed write of the run, for a toast.
-    errors: Receiver<String>,
+    /// The first failed write of the run, for a toast: what (a `persist` key) and why.
+    errors: Receiver<(&'static str, String)>,
     thread: Option<JoinHandle<()>>,
     last_settings: Settings,
     last_session: Option<Session>,
@@ -607,7 +607,7 @@ impl Persist {
     /// `settings` and `session` are what is on disk already (nothing to write yet).
     pub fn new(settings: Settings, session: Option<Session>) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded::<Save>();
-        let (err_tx, errors) = crossbeam_channel::bounded::<String>(1);
+        let (err_tx, errors) = crossbeam_channel::bounded::<(&str, String)>(1);
         let thread = std::thread::Builder::new()
             .name("keel-persist".into())
             .spawn(move || {
@@ -618,15 +618,20 @@ impl Persist {
                     |settings: &mut Option<(Settings, PathBuf)>,
                      session: &mut Option<(Session, PathBuf)>| {
                         let failed = [
-                            ("settings", settings.take().map(|(s, p)| s.save_to(&p))),
-                            ("the open tabs", session.take().map(|(s, p)| s.save_to(&p))),
+                            (
+                                "persist.settings",
+                                settings.take().map(|(s, p)| s.save_to(&p)),
+                            ),
+                            (
+                                "persist.open_tabs",
+                                session.take().map(|(s, p)| s.save_to(&p)),
+                            ),
                         ];
                         for (what, result) in failed {
                             if let Some(Err(e)) = result {
                                 tracing::error!("save {what}: {e:#}");
                                 if !std::mem::replace(&mut reported, true) {
-                                    let _ =
-                                        err_tx.try_send(format!("Could not save {what}: {e:#}"));
+                                    let _ = err_tx.try_send((what, format!("{e:#}")));
                                 }
                             }
                         }
@@ -687,9 +692,10 @@ impl Persist {
         }
     }
 
-    /// A failed write, once per run.
+    /// A failed write, once per run, in the window's language (the worker's is English).
     pub fn error(&self) -> Option<String> {
-        self.errors.try_recv().ok()
+        let (what, e) = self.errors.try_recv().ok()?;
+        Some(save_failed(what, &e))
     }
 
     /// On exit: queue the final state, then wait for the worker to write it.
@@ -700,6 +706,11 @@ impl Persist {
             let _ = thread.join();
         }
     }
+}
+
+/// "Could not save <what>: <error>"; `what` is a `persist` key.
+fn save_failed(what: &str, error: &str) -> String {
+    (tr("persist.failed").replace("{what}", tr(what))).replace("{error}", error)
 }
 
 /// "Saved to <config.toml>".
@@ -1080,6 +1091,18 @@ pub fn window(
 #[cfg(test)]
 mod tests {
     use super::{ArchiveFormat, ArchiveSettings, OpenWith, Settings};
+
+    #[test]
+    fn save_errors_follow_the_language() {
+        crate::i18n::set("es");
+        let es = super::save_failed("persist.open_tabs", "disk full");
+        crate::i18n::set("en");
+        assert_eq!(es, "No se pudo guardar las pestañas abiertas: disk full");
+        assert_eq!(
+            super::save_failed("persist.settings", "disk full"),
+            "Could not save settings: disk full"
+        );
+    }
 
     #[test]
     fn appearance_page_speaks_spanish() {

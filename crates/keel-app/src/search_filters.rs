@@ -7,6 +7,7 @@
 //! matching Kind chip's term; a custom filter's search text is put in front of the query
 //! and its match toggles are added to the tab's.
 
+use crate::i18n::tr;
 use keel_core::{KindFilter, MatchToggles};
 
 /// The built-in filters, in the combo's order; the first is no filter.
@@ -46,19 +47,15 @@ const SEARCH_MAX: usize = 2048;
 pub fn check(f: &CustomFilter, others: &[CustomFilter]) -> Result<(), String> {
     let name = f.name.trim();
     if name.is_empty() || name != f.name || name.chars().count() > NAME_MAX {
-        return Err(format!(
-            "The name must not be empty, start or end with spaces, or be longer than {NAME_MAX} characters"
-        ));
+        return Err(tr("search_filters.bad_name").replace("{max}", &NAME_MAX.to_string()));
     }
     if BUILTIN.iter().any(|b| b.eq_ignore_ascii_case(name))
         || others.iter().any(|o| o.name.eq_ignore_ascii_case(name))
     {
-        return Err(format!("A filter named \"{name}\" exists already"));
+        return Err(tr("search_filters.name_exists").replace("{name}", name));
     }
     if f.search.chars().count() > SEARCH_MAX || f.search.chars().any(char::is_control) {
-        return Err(format!(
-            "The search must be one line of at most {SEARCH_MAX} characters"
-        ));
+        return Err(tr("search_filters.bad_search").replace("{max}", &SEARCH_MAX.to_string()));
     }
     Ok(())
 }
