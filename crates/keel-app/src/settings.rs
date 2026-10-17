@@ -482,6 +482,7 @@ pub fn parse_lenient(text: &str) -> Result<(Settings, Vec<String>), String> {
     s.sidebar.spaces = spaces;
     s.sidebar.normalize();
     s.devices.migrate();
+    s.devices.normalize();
     // A hand-edited keymap: unknown commands and bad keys are left out, and an essential
     // command (the palette, Esc) never ends up without a key.
     dropped.extend(

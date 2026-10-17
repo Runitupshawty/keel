@@ -144,11 +144,32 @@ impl Node {
                 }
                 Ok((hits, truncated))
             }
-            Response::Denied(why) => bail!("the device refused: {why}"),
-            Response::Error(e) => bail!("the device failed: {e}"),
+            Response::Denied(why) => bail!("the device refused: {}", peer_text(&why)),
+            Response::Error(e) => bail!("the device failed: {}", peer_text(&e)),
             _ => bail!("unexpected answer to a search"),
         }
     }
+}
+
+/// A paired device's refusal or error text, safe for a terminal or a banner: control and
+/// bidi characters dropped, whitespace collapsed, at most 200 characters.
+fn peer_text(s: &str) -> String {
+    const MAX: usize = 200;
+    let bidi = |c: char| matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let kept: String = s
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|&c| !c.is_control() && !bidi(c))
+        .collect();
+    let mut out = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.is_empty() {
+        return "no reason given".into();
+    }
+    if let Some((cut, _)) = out.char_indices().nth(MAX) {
+        out.truncate(cut);
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -189,5 +210,21 @@ mod tests {
         ] {
             assert!(!sane_hit(&bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_peer_reason_is_cleaned_and_capped() {
+        let dirty = "no\x1b[2J\x1b]0;pwned\x07 \u{202e}way\n\r\t  back";
+        let clean = peer_text(dirty);
+        assert!(
+            !clean.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{clean:?}"
+        );
+        assert_eq!(clean, "no[2J]0;pwned way back");
+        let long = peer_text(&"é".repeat(5000));
+        assert!(long.chars().count() <= 201 && long.ends_with('…'), "{long}");
+        assert_eq!(peer_text(""), "no reason given");
+        assert_eq!(peer_text(" \n\u{200e} "), "no reason given");
+        assert_eq!(peer_text("search is off"), "search is off");
     }
 }

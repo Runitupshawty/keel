@@ -100,6 +100,30 @@ impl DeviceSettings {
         }
     }
 
+    /// On load: each per-device list keeps trimmed, readable device ids once each, in
+    /// order (what keel-daemon applies), so a typo is ignored with a warning instead of
+    /// failing every settings change at the daemon.
+    pub fn normalize(&mut self) {
+        for (name, list) in [
+            ("auto_accept", &mut self.auto_accept),
+            ("sync", &mut self.sync),
+            ("search", &mut self.search),
+        ] {
+            let mut kept: Vec<String> = Vec::with_capacity(list.len());
+            for raw in list.drain(..) {
+                let id = raw.trim();
+                if id.parse::<keel_net::NodeId>().is_err() {
+                    if !id.is_empty() {
+                        tracing::warn!(list = name, id = %raw, "ignored an unreadable device id in [devices]");
+                    }
+                } else if !kept.iter().any(|k| k == id) {
+                    kept.push(id.to_owned());
+                }
+            }
+            *list = kept;
+        }
+    }
+
     pub fn inbox_dir(&self) -> Option<PathBuf> {
         inbox_in(&self.inbox, downloads(), keel_core::data_dir())
     }
@@ -2563,6 +2587,17 @@ mod tests {
     }
 
     #[test]
+    fn device_lists_are_trimmed_deduped_and_cleaned_on_load() {
+        let parse = |text: &str| crate::settings::parse_lenient(text).unwrap().0.devices;
+        let id = peer(9).0.to_string();
+        let ds = parse(&format!(
+            "[devices]\nsearch = [\" {id} \", \"{id}\", \"typo\", \"\"]\nsync = [\"typo\"]\n"
+        ));
+        assert_eq!(ds.search, [id]);
+        assert!(ds.sync.is_empty(), "{ds:?}");
+    }
+
+    #[test]
     fn forgetting_a_device_turns_its_search_off() {
         let (a, b) = (peer(6).0.to_string(), peer(7).0.to_string());
         let mut ds = DeviceSettings {
@@ -2579,7 +2614,8 @@ mod tests {
 
     #[test]
     fn device_settings_read_the_search_key() {
-        let id = peer(8).0.to_string();
+        // A readable id: loading drops ids that are not a valid device key ([8; 32] is not).
+        let id = peer(9).0.to_string();
         let text = format!("[devices]\nsearch = [\"{id}\"]\n");
         let (s, dropped) = crate::settings::parse_lenient(&text).unwrap();
         assert!(dropped.is_empty());
