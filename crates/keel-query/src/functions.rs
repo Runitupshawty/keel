@@ -139,6 +139,10 @@ pub enum FnKind {
     Content(Encoding),
     /// The number of lines or words in the file's text, read from disk (`line-count:>100`).
     TextCount(Count),
+    /// The file's first bytes are a known type's signature (`file-signature:png`).
+    Signature,
+    /// The CRC-32 of the file's bytes, read from disk (`crc32:cbf43926`).
+    Crc32,
     /// A UI-state function (`sort:`, `columns:`, ...): recorded, never filters.
     Ui,
     /// Known, not evaluated yet: the reason (which task adds it).
@@ -270,6 +274,16 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
         &["word-count"],
         K::TextCount(Count::Words),
         "the number of words (runs of non-space characters) in the file's text"
+    ),
+    f!(
+        &["file-signature"],
+        K::Signature,
+        "the file's first bytes are that type's signature (`file-signature:jpg;png`)"
+    ),
+    f!(
+        &["crc32"],
+        K::Crc32,
+        "the CRC-32 of the file's bytes, 8 hex digits"
     ),
     f!(
         &["full-path", "fullpath"],
@@ -688,12 +702,12 @@ pub static UNSUPPORTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "perceived-type", "content-type", "document-content-type", "file-signature",
+            "perceived-type", "content-type", "document-content-type",
             "shortcut-target", "volume-label", "location", "loc", "computer", "url", "owner",
             "protected", "offline", "online", "offline-availability", "offline-status",
             "is-running", "shared-with", "status", "content-status", "character-encoding",
             "page-count", "slide-count", "total-editing-time", "md5",
-            "sha1", "sha256", "crc32", "crc64", "crc", "digital-signature-name",
+            "sha1", "sha256", "crc64", "crc", "digital-signature-name",
             "digital-signature-timestamp", "version", "product-name", "product-version", "company",
             "copyright", "trademarks", "description", "details", "system-index", "si",
         ],

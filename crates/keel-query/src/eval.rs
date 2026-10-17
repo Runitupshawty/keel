@@ -104,6 +104,10 @@ enum Test {
     Content(Encoding, String, Fold),
     /// The file's line or word count passes the test.
     TextCount(Count, NumTest),
+    /// The file's signature is this one, or any known one (`None`).
+    Signature(Option<&'static str>),
+    /// The file's CRC-32 is this.
+    Crc32(u32),
 }
 
 /// An `exists:` value: a full path, or names from the item's folder.
@@ -261,6 +265,17 @@ pub(crate) fn settings(mods: &[Modifier], o: &Options) -> Settings {
     s
 }
 
+const CRC32_VALUE: &str = "crc32: needs 8 hex digits";
+
+/// `l` for `=` (or no operator), its negation for `!=`; `<` and `>` are errors.
+fn eq_or_ne(item: &Item, l: Node) -> Result<Node, Error> {
+    match item.op {
+        None | Some(CmpOp::Eq) => Ok(l),
+        Some(CmpOp::Ne) => Ok(Node::Not(Box::new(l))),
+        Some(_) => Err(value_err(item, "this function takes no `<` or `>`".into())),
+    }
+}
+
 fn leaf(test: Test, cost: u32) -> Node {
     Node::Leaf(Box::new(Leaf { test, cost }))
 }
@@ -351,7 +366,7 @@ impl Compiler<'_> {
     pub fn term(&self, t: &Term) -> Result<Node, Error> {
         if matches!(
             t.function.as_ref().map(|f| f.kind),
-            Some(FnKind::Content(_) | FnKind::TextCount(_))
+            Some(FnKind::Content(_) | FnKind::TextCount(_) | FnKind::Signature | FnKind::Crc32)
         ) {
             // Also when `$` makes it a per-item (dynamic) leaf: that compiles a Content leaf
             // later.
@@ -591,6 +606,13 @@ impl Compiler<'_> {
             _ => {}
         }
         if t.items.is_empty() {
+            if kind == FnKind::Crc32 {
+                return Err(Error {
+                    span: t.span.clone(),
+                    kind: ErrorKind::Value,
+                    message: CRC32_VALUE.into(),
+                });
+            }
             return Ok(match kind {
                 FnKind::Text(p) => leaf(
                     Test::Text(
@@ -617,6 +639,7 @@ impl Compiler<'_> {
                     leaf(Test::Content(enc, String::new(), s.fold), CONTENT_COST)
                 }
                 FnKind::TextCount(c) => leaf(Test::TextCount(c, NumTest::NonZero), CONTENT_COST),
+                FnKind::Signature => leaf(Test::Signature(None), CONTENT_COST),
                 _ => Node::And(Vec::new()),
             });
         }
@@ -722,6 +745,28 @@ impl Compiler<'_> {
                 Test::TextCount(c, num_test(item, &parse_number)?),
                 CONTENT_COST,
             ),
+            FnKind::Signature => {
+                let name = match item.text.as_str() {
+                    "" => None,
+                    v => Some(text::signature_name(v).ok_or_else(|| {
+                        value_err(item, format!("file-signature: unknown type `{v}`"))
+                    })?),
+                };
+                eq_or_ne(item, leaf(Test::Signature(name), CONTENT_COST))?
+            }
+            FnKind::Crc32 => {
+                let v = item.text.as_str();
+                let v = v
+                    .strip_prefix("0x")
+                    .or_else(|| v.strip_prefix("0X"))
+                    .unwrap_or(v);
+                if v.len() != 8 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(value_err(item, CRC32_VALUE.into()));
+                }
+                let crc =
+                    u32::from_str_radix(v, 16).map_err(|_| value_err(item, CRC32_VALUE.into()))?;
+                eq_or_ne(item, leaf(Test::Crc32(crc), CONTENT_COST))?
+            }
             FnKind::Root
             | FnKind::Empty
             | FnKind::Ui
@@ -1515,6 +1560,14 @@ impl Test {
                             Count::Words => words,
                         } as f64))
                     })
+            }
+            Test::Signature(want) => {
+                !p.is_dir()
+                    && text::file_signature(p.os_path(), p.path())
+                        .is_some_and(|got| want.is_none_or(|w| w == got))
+            }
+            Test::Crc32(want) => {
+                !p.is_dir() && text::file_crc32(p.os_path(), p.path()) == Some(*want)
             }
         }
     }

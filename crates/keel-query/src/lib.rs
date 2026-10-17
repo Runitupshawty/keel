@@ -220,8 +220,8 @@ impl Query {
     }
 
     /// Whether evaluating the query opens files: it has a content function (`content:`,
-    /// `utf8content:`, `utf16content:`, `utf16becontent:`, `ansicontent:`), typed or from a
-    /// macro.
+    /// `utf8content:`, `utf16content:`, `utf16becontent:`, `ansicontent:`, `line-count:`,
+    /// `word-count:`, `file-signature:`, `crc32:`), typed or from a macro.
     pub fn reads_files(&self) -> bool {
         self.reads_files
     }

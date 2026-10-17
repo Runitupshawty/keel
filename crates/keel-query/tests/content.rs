@@ -247,3 +247,65 @@ fn count_functions_read_lines_and_words() {
     assert!(parse("word-count:1kb", &Options::default()).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn file_signature_and_crc32_queries_filter_rows() {
+    let d = dir("signature");
+    let png = file(&d, "a.png", b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR");
+    let jpg = file(&d, "b.bin", b"\xFF\xD8\xFF\xE0\0\x10JFIF");
+    let txt = file(&d, "c.txt", b"123456789");
+    // The row shows another name: the OS path is what is read.
+    let shown = Row {
+        name: "shown.png".into(),
+        path: d.join("shown.png").to_string_lossy().into_owned(),
+        dir: false,
+        os: Some(d.join("a.png")),
+    };
+    let rows = [&png, &jpg, &txt, &shown];
+    let names = |q: &str| -> Vec<&str> {
+        rows.iter()
+            .filter(|r| hit(q, r))
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    assert_eq!(names("file-signature:png"), ["a.png", "shown.png"]);
+    assert_eq!(
+        names("file-signature:jpeg;png"),
+        ["a.png", "b.bin", "shown.png"]
+    );
+    assert_eq!(names("file-signature:JPG"), ["b.bin"]);
+    assert_eq!(names("file-signature:"), ["a.png", "b.bin", "shown.png"]);
+    assert_eq!(names("!file-signature:png"), ["b.bin", "c.txt"]);
+    assert_eq!(names("crc32:cbf43926"), ["c.txt"]);
+    assert_eq!(names("crc32:0xCBF43926"), ["c.txt"]);
+    assert_eq!(names("crc32:00000000"), Vec::<&str>::new());
+    assert!(!hit("file-signature:", &Row::new(&d)));
+    assert!(!hit("crc32:00000000", &Row::new(&d)));
+    assert!(parse("crc32:cbf43926", &Options::default())
+        .unwrap()
+        .reads_files());
+    assert!(parse("file-signature:png", &Options::default())
+        .unwrap()
+        .reads_files());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn unknown_signature_and_bad_crc_are_parse_errors() {
+    let err = |q: &str| parse(q, &Options::default()).unwrap_err();
+    let e = err("file-signature:docx");
+    assert_eq!(e.kind, ErrorKind::Value);
+    assert_eq!(e.message, "file-signature: unknown type `docx`");
+    for q in [
+        "crc32:cbf4392",
+        "crc32:cbf439260",
+        "crc32:xyz43926",
+        "crc32:",
+        "crc32:>cbf43926",
+    ] {
+        let e = err(q);
+        assert_eq!(e.kind, ErrorKind::Value, "{q}");
+    }
+    assert_eq!(err("crc32:12").message, "crc32: needs 8 hex digits");
+    assert!(err("file-signature:<png").message.contains('<'));
+}
