@@ -13,15 +13,15 @@ use crate::date::{local_fields, month_name, time_of_day, weekday_name, DateCtx, 
 use crate::functions::{
     self, Count, DatePart, Encoding, FnKind, ImageProp, NumProp, Rel, TextProp, FILTER_MACROS,
 };
-use crate::image_size::image_size;
+use crate::image_size::{image_info, ImageInfo};
 use crate::modifiers::Modifier;
 use crate::parse::{Ast, Expr, Item, Term};
 use crate::props::{attr, name_of, normalize, parent_of, ChildCounts, DateProp, Props};
 use crate::text::{self, decode_hex, soundex, Anchors, Fold, RegexFlags, TextMatch, Wild};
 use crate::tree::{NodeId, Tree};
 use crate::values::{
-    number_from_text, parse_number, parse_size, split_range, CmpOp, NumParse, NumTest, NumVal,
-    Parsed,
+    number_from_text, parse_number, parse_plain, parse_size, split_range, CmpOp, NumParse, NumTest,
+    NumVal, Parsed,
 };
 use crate::{Error, ErrorKind, Options};
 
@@ -121,26 +121,51 @@ enum ImageTest {
     Both(NumTest, NumTest),
     /// How the width compares with the height: landscape is `Greater`.
     Orientation(std::cmp::Ordering),
+    /// Bits per pixel; unknown when the header does not say.
+    BitDepth(NumTest),
+    /// Width divided by height; a height of 0 never matches.
+    AspectRatio(NumTest),
 }
 
 impl ImageTest {
-    fn eval(&self, w: u32, h: u32) -> bool {
+    fn eval(&self, i: &ImageInfo) -> bool {
+        let (w, h) = (i.w, i.h);
         let (fw, fh) = (Some(f64::from(w)), Some(f64::from(h)));
         match self {
             ImageTest::Width(t) => t.eval(fw),
             ImageTest::Height(t) => t.eval(fh),
             ImageTest::Both(tw, th) => tw.eval(fw) && th.eval(fh),
             ImageTest::Orientation(o) => w.cmp(&h) == *o,
+            ImageTest::BitDepth(t) => i.bits.is_some() && t.eval(i.bits.map(f64::from)),
+            ImageTest::AspectRatio(t) => h != 0 && t.eval(Some(f64::from(w) / f64::from(h))),
         }
     }
 }
 
-/// An image function's value: a number for `width:` and `height:`, `WxH` for `dimensions:`
-/// (each side compared, `!=` negates the pair), a word for `orientation:`.
+/// An `aspect-ratio:` value: a number, `W:H` or `W/H`; `=` matches within 0.01.
+fn parse_ratio(v: &str) -> Result<NumVal, String> {
+    let bad = || format!("aspect-ratio: `{v}` is not a ratio (16:9, 16/9 or 1.78)");
+    let pos = |s: &str| parse_plain(s).filter(|n| *n > 0.0 && n.is_finite());
+    let r = match v.split_once([':', '/']) {
+        Some((w, h)) => pos(w).zip(pos(h)).map(|(w, h)| w / h),
+        None => parse_plain(v).filter(|n| *n >= 0.0 && n.is_finite()),
+    }
+    .ok_or_else(bad)?;
+    Ok(NumVal {
+        eq: (r - 0.01, r + 0.01),
+        cmp: (r, r),
+    })
+}
+
+/// An image function's value: a number for `width:`, `height:` and `bit-depth:`, `WxH` for
+/// `dimensions:` (each side compared, `!=` negates the pair), a word for `orientation:`, a
+/// ratio for `aspect-ratio:`.
 fn image_test(prop: ImageProp, item: &Item) -> Result<Node, Error> {
     let t = match prop {
         ImageProp::Width => ImageTest::Width(num_test(item, &parse_number)?),
         ImageProp::Height => ImageTest::Height(num_test(item, &parse_number)?),
+        ImageProp::BitDepth => ImageTest::BitDepth(num_test(item, &parse_number)?),
+        ImageProp::AspectRatio => ImageTest::AspectRatio(num_test(item, &parse_ratio)?),
         ImageProp::Dimensions => {
             let ne = item.op == Some(CmpOp::Ne);
             let eq = Item {
@@ -723,6 +748,8 @@ impl Compiler<'_> {
                     Test::Image(match p {
                         ImageProp::Width => ImageTest::Width(NumTest::NonZero),
                         ImageProp::Height => ImageTest::Height(NumTest::NonZero),
+                        ImageProp::BitDepth => ImageTest::BitDepth(NumTest::NonZero),
+                        ImageProp::AspectRatio => ImageTest::AspectRatio(NumTest::Known),
                         _ => ImageTest::Both(NumTest::Known, NumTest::Known),
                     }),
                     CONTENT_COST,
@@ -1658,7 +1685,7 @@ impl Test {
                 !p.is_dir() && text::file_crc32(p.os_path(), p.path()) == Some(*want)
             }
             Test::Image(t) => {
-                !p.is_dir() && image_size(p.os_path(), p.path()).is_some_and(|(w, h)| t.eval(w, h))
+                !p.is_dir() && image_info(p.os_path(), p.path()).is_some_and(|i| t.eval(&i))
             }
         }
     }

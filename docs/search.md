@@ -251,6 +251,8 @@ content indexed, `L` reparse point, `M` recall on data access, `N` normal, `O` o
 | `height:` (`high:`) | the image's height in pixels, read from its header: `height:>1000` |
 | `dimensions:` | the image's width and height, each compared: `dimensions:1920x1080`, `dimensions:>=1920x1080` (both sides at least that), `dimensions:640x480..1920x1080` |
 | `orientation:` | `landscape` (wider than tall), `portrait` or `square` |
+| `bit-depth:` (`bpp:`) | the image's bits per pixel, read from its header: `bit-depth:24`, `bpp:>=32`, `bit-depth:8..24` |
+| `aspect-ratio:` | the image's width divided by its height: `aspect-ratio:16:9`, `aspect-ratio:16/9`, `aspect-ratio:1.78`, `aspect-ratio:>1.5`, `aspect-ratio:1..1.5`; `=` matches within 0.01 |
 
 The value is a plain piece of text (quote it for spaces or `;`); `*` and `?` are ordinary
 characters here, not wildcards. It follows the term's case and diacritics settings like a name
@@ -271,12 +273,18 @@ it never matches, like a file that cannot be read.
 type name is an error. `crc32:` reads the whole file under the same limits as `content:`.
 Neither ever matches a folder.
 
-`width:`, `height:`, `dimensions:` and `orientation:` read at most the first 1 MiB of a file:
+`width:`, `height:`, `dimensions:`, `orientation:`, `bit-depth:` and `aspect-ratio:` read at
+most the first 1 MiB of a file:
 the header of a PNG, GIF, BMP, JPEG (the first frame header after any EXIF or ICC segments) or
 WebP image, whatever its extension, so they have no size limit. The stored size is reported:
 a JPEG's EXIF rotation is not applied. Folders, other files and images whose header cannot be
 read never match. `width:` and `height:` alone match any image Keel can read the size of, and
-`dimensions:` alone matches the same. A file list tab refuses them, like content functions.
+`dimensions:` and `aspect-ratio:` alone match the same. Bits per pixel are the bit depth times
+the channels for a PNG (a palette PNG counts its index depth), the color table depth for a
+GIF, the header's bit count for a BMP, the precision times the components for a JPEG, and 24
+or 32 (with alpha) for a WebP; `bit-depth:` alone matches images whose depth is known. An
+image 0 pixels tall never matches `aspect-ratio:`. A file list tab refuses them, like content
+functions.
 
 ### Tree functions
 
@@ -451,7 +459,7 @@ so a query never silently matches the wrong thing:
 |---|---|
 | `textplain:` | text read through a Windows IFilter (Task 73) |
 | `perceived-type:`, `content-type:`, `document-content-type:`, `shortcut-target:`, `volume-label:`, `location:`, `loc:`, `computer:`, `url:`, `owner:`, `protected:`, `offline:`, `online:`, `offline-availability:`, `offline-status:`, `is-running:`, `shared-with:`, `status:`, `content-status:`, `character-encoding:`, `page-count:`, `slide-count:`, `total-editing-time:`, `md5:`, `sha1:`, `sha256:`, `crc64:`, `crc:`, `digital-signature-name:`, `digital-signature-timestamp:`, `version:`, `product-name:`, `product-version:`, `company:`, `copyright:`, `trademarks:`, `description:`, `details:`, `system-index:`, `si:` | file properties read from disk (Task 73) |
-| `bit-depth:`, `bpp:`, `horizontal-resolution:`, `vertical-resolution:`, `aspect-ratio:`, `camera-maker:`, `camera-model:`, `lens-model:`, `aperture:`, `f-stop:`, `max-aperture:`, `exposure-time:`, `exposure-bias:`, `exposure-program:`, `exif-version:`, `flash-mode:`, `focal-length:`, `35mm-focal-length:`, `iso-speed:`, `light-source:`, `metering-mode:`, `brightness:`, `contrast:`, `saturation:`, `white-balance:`, `subject-distance:`, `latitude:`, `longitude:`, `altitude:` | image properties (Task 73) |
+| `horizontal-resolution:`, `vertical-resolution:`, `camera-maker:`, `camera-model:`, `lens-model:`, `aperture:`, `f-stop:`, `max-aperture:`, `exposure-time:`, `exposure-bias:`, `exposure-program:`, `exif-version:`, `flash-mode:`, `focal-length:`, `35mm-focal-length:`, `iso-speed:`, `light-source:`, `metering-mode:`, `brightness:`, `contrast:`, `saturation:`, `white-balance:`, `subject-distance:`, `latitude:`, `longitude:`, `altitude:` | image properties (Task 73) |
 | `album:`, `album-artist:`, `artist:`, `authors:`, `composer:`, `conductor:`, `director:`, `producer:`, `writer:`, `genre:`, `mood:`, `title:`, `subtitle:`, `track:`, `year:`, `beats-per-minute:`, `bpm:`, `initial-key:`, `length:`, `duration:`, `audio-bitrate:`, `audio-bits-per-sample:`, `audio-channels:`, `audio-format:`, `audio-sample-rate:`, `audio-track-count:`, `video-bitrate:`, `video-format:`, `video-track-count:`, `subtitle-track-count:`, `total-bitrate:`, `frame-count:`, `frame-rate:`, `fps:`, `language:`, `part-of-a-compilation:`, `part-of-set:`, `period:`, `encoded-by:`, `publisher:`, `parental-rating:`, `parental-rating-reason:` | audio and video properties (Task 73) |
 | `subject:`, `comment:`, `category:`, `tags:`, `tag:`, `rating:`, `people:`, `last-author:`, `software:`, `from:`, `to:` | document properties (Task 73) |
 | `filelist-filename:`, `filelist-full-path:`, `network-index-host:` | file lists (Phase 16) |

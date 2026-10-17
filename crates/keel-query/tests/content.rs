@@ -354,6 +354,88 @@ fn width_height_dimensions_orientation_match_real_files() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A PNG header: size, bit depth and color type.
+fn png(w: u32, h: u32, depth: u8, color: u8) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR".to_vec();
+    b.extend(w.to_be_bytes());
+    b.extend(h.to_be_bytes());
+    b.extend([depth, color]);
+    b
+}
+
+#[test]
+fn bit_depth_reads_the_image_header() {
+    let d = dir("bit-depth");
+    let rgba = file(&d, "a.png", &png(3, 2, 8, 6));
+    let rgb = file(&d, "b.png", &png(3, 2, 8, 2));
+    let gif = file(&d, "c.gif", b"GIF89a\x02\0\x05\0\x07");
+    let bare = file(
+        &d,
+        "d.png",
+        b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02",
+    );
+    let txt = file(&d, "e.txt", b"32");
+    let rows = [&rgba, &rgb, &gif, &bare, &txt];
+    let names = |q: &str| -> Vec<&str> {
+        rows.iter()
+            .filter(|r| hit(q, r))
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    assert_eq!(names("bpp:32"), ["a.png"]);
+    assert_eq!(names("bit-depth:>=24"), ["a.png", "b.png"]);
+    assert_eq!(names("bit-depth:<24"), ["c.gif"]);
+    assert_eq!(names("bit-depth:8..24"), ["b.png", "c.gif"]);
+    assert_eq!(names("bit-depth:"), ["a.png", "b.png", "c.gif"]);
+    assert_eq!(
+        parse("bpp:deep", &Options::default()).unwrap_err().kind,
+        ErrorKind::Value
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn aspect_ratio_matches_ratios_and_numbers() {
+    let d = dir("aspect-ratio");
+    let wide = file(&d, "a.png", &png(1920, 1080, 8, 2));
+    let four = file(&d, "b.png", &png(1024, 768, 8, 2));
+    let flat = file(&d, "c.png", &png(100, 0, 8, 2));
+    let txt = file(&d, "d.txt", b"16:9");
+    let rows = [&wide, &four, &flat, &txt];
+    let names = |q: &str| -> Vec<&str> {
+        rows.iter()
+            .filter(|r| hit(q, r))
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    assert_eq!(names("aspect-ratio:16:9"), ["a.png"]);
+    assert_eq!(names("aspect-ratio:16/9"), ["a.png"]);
+    assert_eq!(names("aspect-ratio:1.777"), ["a.png"]);
+    assert_eq!(names("aspect-ratio:>1.7"), ["a.png"]);
+    assert_eq!(names("aspect-ratio:<=4:3"), ["b.png"]);
+    assert_eq!(names("aspect-ratio:4:3"), ["b.png"]);
+    assert_eq!(names("aspect-ratio:1..1.5"), ["b.png"]);
+    assert_eq!(names("aspect-ratio:!=16:9"), ["b.png"]);
+    assert_eq!(names("aspect-ratio:"), ["a.png", "b.png"]);
+    assert_eq!(names("aspect-ratio:>0"), ["a.png", "b.png"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn aspect_ratio_refuses_a_bad_value() {
+    for q in [
+        "aspect-ratio:wide",
+        "aspect-ratio:16:0",
+        "aspect-ratio:0/9",
+        "aspect-ratio:16:x",
+        "aspect-ratio:-1.5",
+    ] {
+        let e = parse(q, &Options::default()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Value, "{q}");
+        assert!(e.message.contains("aspect-ratio:"), "{q}: {}", e.message);
+    }
+}
+
 #[test]
 fn image_functions_are_refused_in_file_lists() {
     for q in [
@@ -362,6 +444,8 @@ fn image_functions_are_refused_in_file_lists() {
         "dimensions:3x2",
         "orientation:square",
         "wide:",
+        "bpp:32",
+        "aspect-ratio:16:9",
     ] {
         assert!(parse(q, &Options::default()).unwrap().reads_files(), "{q}");
     }
