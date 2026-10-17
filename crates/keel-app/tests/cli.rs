@@ -1868,3 +1868,52 @@ fn video_convert_writes_beside_each_file() {
     assert!(String::from_utf8_lossy(&out.stderr).contains(&s(&notes)));
     assert!(std::fs::metadata(&mp4).unwrap().len() > 0);
 }
+
+#[test]
+fn video_join_refuses_a_missing_file() {
+    let env = env();
+    let notes = env.files.path().join("notes.txt");
+    let gone = env.files.path().join("gone.mp4");
+    let out = env.run(&["video", "join", &s(&notes), &s(&gone)]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("{}: not a file", gone.display())),
+        "{err}"
+    );
+    // A folder is not a file either.
+    let docs = env.files.path().join("docs");
+    let out = env.run(&["video", "join", &s(&docs), &s(&notes)]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[test]
+fn video_join_writes_beside_the_first_file() {
+    let (Some(ffmpeg), Some(_)) = (
+        keel_core::find_tool("ffmpeg"),
+        keel_core::find_tool("ffprobe"),
+    ) else {
+        eprintln!("skipped: ffmpeg or ffprobe is not installed");
+        return;
+    };
+    let env = env();
+    let dir = env.files.path();
+    let (a, b) = (dir.join("a.mp4"), dir.join("b.mp4"));
+    for clip in [&a, &b] {
+        let status = Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=duration=1:size=64x48:rate=10")
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .args(["-c:v", "mpeg4", "-c:a", "aac", "-shortest"])
+            .arg(clip)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not make the test clip");
+    }
+    for name in ["a - joined.mp4", "a - joined 2.mp4"] {
+        let joined = dir.join(name);
+        let text = env.ok(&["video", "join", &s(&a), &s(&b)]);
+        assert_eq!(text.trim(), format!("Wrote {}", joined.display()));
+        assert!(std::fs::metadata(&joined).unwrap().len() > 0);
+    }
+}

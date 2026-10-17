@@ -599,6 +599,16 @@ pub enum VideoCmd {
         #[arg(long)]
         even_volume: bool,
     },
+    /// Join the files, in this order, into one file beside the first: `<first name> -
+    /// joined.<ext>`, or `<first name> - joined 2.<ext>` and so on when that name is taken,
+    /// so no existing file is replaced. Needs ffmpeg and ffprobe on the PATH. Prints
+    /// `Wrote <path>` (with --json `{"written": "<path>"}`). Ctrl-C ends keel at once: the
+    /// joined file may then be left unfinished.
+    Join {
+        /// The videos or audio files to join, in order.
+        #[arg(required = true, num_args = 2..)]
+        files: Vec<PathBuf>,
+    },
 }
 
 /// `keel video convert --to`: the formats the window offers.
@@ -2692,6 +2702,22 @@ mod tests {
         assert!(parse(&["video", "convert", "--to", "mp4"]).is_err());
         assert!(parse(&["video", "convert", "a.mov", "--to", "mp4", "--size", "900"]).is_err());
         assert!(parse(&["video", "convert", "a.mov", "--to", "mp4", "--turn", "none"]).is_err());
+    }
+
+    #[test]
+    fn video_join_parses_files_in_order() {
+        assert_eq!(
+            parse(&["video", "join", "b.mp4", "a.mp4"]).unwrap().command,
+            Some(Command::Video(VideoCmd::Join {
+                files: vec!["b.mp4".into(), "a.mp4".into()],
+            }))
+        );
+    }
+
+    #[test]
+    fn video_join_needs_two_files() {
+        assert!(parse(&["video", "join", "a.mp4"]).is_err());
+        assert!(parse(&["video", "join"]).is_err());
     }
 
     #[test]

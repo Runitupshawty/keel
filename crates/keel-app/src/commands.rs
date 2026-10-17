@@ -1440,73 +1440,106 @@ fn image(cmd: ImageCmd, json: bool) -> i32 {
 /// written, then each file is converted on its own, as `keel image convert` does.
 fn video(cmd: VideoCmd, json: bool) -> i32 {
     use crate::video_convert::{takes_crop, takes_even_volume, Edit, Format, Trim};
-    let VideoCmd::Convert {
-        files,
-        to,
-        size,
-        start,
-        end,
-        turn,
-        quality,
-        crop,
-        mute,
-        even_volume,
-    } = cmd;
-    let format = to.format();
-    let name = format.extension();
-    let picture = matches!(
-        format,
-        Format::Mp4 | Format::Webm | Format::Gif | Format::Png
-    );
-    let refused = [
-        (end.is_some() && format == Format::Png, "--end"),
-        (crop.is_some() && !takes_crop(format), "--crop"),
-        (even_volume && !takes_even_volume(format), "--even-volume"),
-        (
-            mute && !matches!(format, Format::Mp4 | Format::Webm | Format::Mkv),
-            "--mute",
-        ),
-        (turn.is_some() && !picture, "--turn"),
-        (
-            size.max_height().is_some() && (!picture || format == Format::Png),
-            "--size",
-        ),
-    ];
-    if let Some((_, flag)) = refused.iter().find(|(r, _)| *r) {
-        eprintln!("keel: {flag} does not apply to --to {name}");
+    match cmd {
+        VideoCmd::Join { files } => video_join(&files, json),
+        VideoCmd::Convert {
+            files,
+            to,
+            size,
+            start,
+            end,
+            turn,
+            quality,
+            crop,
+            mute,
+            even_volume,
+        } => {
+            let format = to.format();
+            let name = format.extension();
+            let picture = matches!(
+                format,
+                Format::Mp4 | Format::Webm | Format::Gif | Format::Png
+            );
+            let refused = [
+                (end.is_some() && format == Format::Png, "--end"),
+                (crop.is_some() && !takes_crop(format), "--crop"),
+                (even_volume && !takes_even_volume(format), "--even-volume"),
+                (
+                    mute && !matches!(format, Format::Mp4 | Format::Webm | Format::Mkv),
+                    "--mute",
+                ),
+                (turn.is_some() && !picture, "--turn"),
+                (
+                    size.max_height().is_some() && (!picture || format == Format::Png),
+                    "--size",
+                ),
+            ];
+            if let Some((_, flag)) = refused.iter().find(|(r, _)| *r) {
+                eprintln!("keel: {flag} does not apply to --to {name}");
+                return USAGE;
+            }
+            if mute && even_volume {
+                eprintln!("keel: --even-volume has no sound to work on with --mute");
+                return USAGE;
+            }
+            let trim =
+                match Trim::parse(start.as_deref().unwrap_or(""), end.as_deref().unwrap_or("")) {
+                    Ok(trim) => trim,
+                    Err(e) => {
+                        eprintln!("keel: --start/--end: {e}");
+                        return USAGE;
+                    }
+                };
+            let edit = Edit {
+                turn: turn.unwrap_or_default(),
+                quality,
+                mute,
+                even_volume,
+                crop: crop.unwrap_or_default(),
+            };
+            // Never set: Ctrl-C ends the process (see `VideoCmd::Convert`).
+            let never = std::sync::atomic::AtomicBool::new(false);
+            convert_each(&files, json, |file| {
+                crate::video_convert::run(
+                    std::slice::from_ref(file),
+                    format,
+                    size.max_height(),
+                    trim,
+                    edit,
+                    &|_| {},
+                    &never,
+                )
+            })
+        }
+    }
+}
+
+/// `keel video join`: joins `files` in order into one new file beside the first.
+fn video_join(files: &[std::path::PathBuf], json: bool) -> i32 {
+    if let Some(bad) = files.iter().find(|f| !f.is_file()) {
+        eprintln!("keel: {}: not a file", bad.display());
         return USAGE;
     }
-    if mute && even_volume {
-        eprintln!("keel: --even-volume has no sound to work on with --mute");
-        return USAGE;
-    }
-    let trim = match Trim::parse(start.as_deref().unwrap_or(""), end.as_deref().unwrap_or("")) {
-        Ok(trim) => trim,
+    // Never set: Ctrl-C ends the process (see `VideoCmd::Join`).
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let mut out: Out = Box::new(std::io::stdout());
+    let name = match crate::video_join::run(files, &|_| {}, &never) {
+        Ok(name) => name,
         Err(e) => {
-            eprintln!("keel: --start/--end: {e}");
-            return USAGE;
+            return report(
+                Fail::Api(ApiError::failed(format!("{e:#}"))),
+                json,
+                &mut out,
+            )
         }
     };
-    let edit = Edit {
-        turn: turn.unwrap_or_default(),
-        quality,
-        mute,
-        even_volume,
-        crop: crop.unwrap_or_default(),
+    let first = std::path::absolute(&files[0]).unwrap_or_else(|_| files[0].clone());
+    let path = first.with_file_name(name).display().to_string();
+    let _ = match json {
+        true => writeln!(out, "{}", json!({ "written": path })),
+        false => writeln!(out, "Wrote {path}"),
     };
-    // Never set: Ctrl-C ends the process (see `VideoCmd::Convert`).
-    let never = std::sync::atomic::AtomicBool::new(false);
-    convert_each(&files, json, |file| {
-        crate::video_convert::run(
-            std::slice::from_ref(file),
-            format,
-            size.max_height(),
-            trim,
-            edit,
-            &|_| {},
-            &never,
-        )
-    })
+    OK
 }
 
 /// Runs `convert` on each file on its own, so one that fails does not stop the rest:
