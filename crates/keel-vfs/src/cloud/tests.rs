@@ -100,7 +100,10 @@ fn serve(handle: impl Fn(Req) -> Reply + Send + Sync + 'static) -> String {
                     body,
                 };
                 let (status, headers, body) = handle(req);
-                let mut response = tiny_http::Response::from_data(body).with_status_code(status);
+                // A known length, never chunked: a HEAD of a big object gets its size.
+                let mut response = tiny_http::Response::from_data(body)
+                    .with_status_code(status)
+                    .with_chunked_threshold(usize::MAX);
                 for (name, value) in headers {
                     response.add_header(tiny_http::Header::from_bytes(name, value).unwrap());
                 }
@@ -137,6 +140,8 @@ struct S3Fake {
     /// A complete with `If-None-Match` is answered this status (a store without
     /// conditional writes).
     no_conditional: Option<u16>,
+    /// The next object PUT or complete is stored but answered 500, once (a lost answer).
+    lose_answer: bool,
     /// "METHOD key?query names" of every request, and the body of each complete.
     log: Vec<String>,
 }
@@ -266,6 +271,13 @@ fn s3_reply(s: &mut S3Fake, req: Req) -> Reply {
                 );
             }
             s.objects.insert(key, req.body);
+            if std::mem::take(&mut s.lose_answer) {
+                return (
+                    500,
+                    vec![],
+                    b"<Error><Code>InternalError</Code></Error>".to_vec(),
+                );
+            }
             (200, vec![("ETag", "\"e\"".into())], vec![])
         }
         "DELETE" => {
@@ -340,6 +352,12 @@ fn s3_multipart(s: &mut S3Fake, key: &str, req: &Req) -> Option<Reply> {
                     return Some((status, vec![], xml));
                 }
             }
+            if req.headers.get("if-none-match").is_some_and(|v| v == "*")
+                && s.objects.contains_key(key)
+            {
+                let xml = b"<Error><Code>PreconditionFailed</Code></Error>".to_vec();
+                return Some((412, vec![], xml));
+            }
             let Some((at, parts)) = s.uploads.remove(&id) else {
                 return Some(no_upload());
             };
@@ -355,13 +373,11 @@ fn s3_multipart(s: &mut S3Fake, key: &str, req: &Req) -> Option<Reply> {
                 );
                 data.extend_from_slice(&parts[&n]);
             }
-            if req.headers.get("if-none-match").is_some_and(|v| v == "*")
-                && s.objects.contains_key(key)
-            {
-                let xml = b"<Error><Code>PreconditionFailed</Code></Error>".to_vec();
-                return Some((412, vec![], xml));
-            }
             s.objects.insert(key.to_owned(), data);
+            if std::mem::take(&mut s.lose_answer) {
+                let xml = b"<Error><Code>InternalError</Code></Error>".to_vec();
+                return Some((500, vec![], xml));
+            }
             let xml = format!(
                 "<CompleteMultipartUploadResult><Key>{key}</Key><ETag>\"m\"</ETag>\
                  </CompleteMultipartUploadResult>"
@@ -444,6 +460,8 @@ struct DropboxFake {
     stalling: bool,
     /// The append at this offset is kept but answered 503, once (a lost answer).
     lose_answer: Option<u64>,
+    /// The next finish commits the file but is answered 503, once (a lost answer).
+    lose_finish: bool,
 }
 impl DropboxFake {
     fn meta(&self, path: &str) -> Option<Value> {
@@ -582,7 +600,11 @@ fn dropbox_session(
         s.sessions.insert(id.clone(), body);
         return json_reply(200, json!({ "session_id": id }));
     }
-    let held = s.sessions[id].len() as u64;
+    let Some(held) = s.sessions.get(id).map(|d| d.len() as u64) else {
+        let error = json!({".tag": "lookup_failed", "lookup_failed": {".tag": "not_found"}});
+        let summary = "lookup_failed/not_found/..";
+        return json_reply(409, json!({ "error_summary": summary, "error": error }));
+    };
     if offset != held {
         let wrong = json!({".tag": "incorrect_offset", "correct_offset": held});
         let error = match session {
@@ -607,6 +629,9 @@ fn dropbox_session(
     }
     let data = s.sessions.remove(id).unwrap();
     s.files.insert(path.to_owned(), data);
+    if std::mem::take(&mut s.lose_finish) {
+        return json_reply(503, json!({}));
+    }
     json_reply(200, s.meta(path).unwrap())
 }
 fn dropbox_op(base: &str, access: &str) -> opendal::Operator {
@@ -3437,4 +3462,86 @@ fn gcs_xml_folder_delete_uses_individual_requests() {
         ["keep.txt"]
     );
     assert!(fake.lock().log.iter().all(|r| !r.starts_with("POST ")));
+}
+
+// --- Commits retried after a lost answer ---------------------------------------------
+
+#[test]
+fn an_s3_put_retried_after_a_lost_answer_succeeds() {
+    let (base, fake) = s3_fake();
+    let cloud = s3_cloud(&base);
+    // The PUT is stored but answered 500: the retry meets its own object (412).
+    fake.lock().lose_answer = true;
+    let mut w = cloud.create_new(&vp("cloud://fake/n.txt")).unwrap();
+    w.write_all(b"new file").unwrap();
+    w.flush().unwrap();
+    let fake = fake.lock();
+    assert_eq!(fake.objects["n.txt"], b"new file");
+    let puts = fake.log.iter().filter(|l| *l == "PUT n.txt?").count();
+    assert_eq!(puts, 2, "{:?}", fake.log);
+}
+
+#[test]
+fn an_s3_multipart_complete_retried_after_a_lost_answer_succeeds() {
+    let (base, fake) = s3_fake();
+    let mut cloud = s3_cloud(&base);
+    cloud.tune(|c| c.chunk = TEST_CHUNK);
+    let data = pattern(2 * TEST_CHUNK + 1);
+    let mut w = cloud.create_new(&vp("cloud://fake/m.bin")).unwrap();
+    write_all_to(&mut *w, &data[..2 * TEST_CHUNK]);
+    fake.lock().lose_answer = true;
+    write_all_to(&mut *w, &data[2 * TEST_CHUNK..]);
+    w.flush().unwrap();
+    let fake = fake.lock();
+    assert_eq!(fake.objects["m.bin"], data);
+    let completes = (fake.log.iter())
+        .filter(|l| *l == "POST m.bin?uploadId")
+        .count();
+    assert_eq!(completes, 2, "retried");
+}
+
+#[test]
+fn a_dropbox_finish_retried_after_a_lost_answer_succeeds() {
+    let (base, fake) = dropbox_fake();
+    let dbx = dropbox_chunked(&base);
+    // The finish commits the file but is answered 503: the retry finds no session.
+    fake.lock().lose_finish = true;
+    let data = pattern(2 * TEST_CHUNK + 1);
+    let mut w = dbx.create_new(&vp("cloud://dbx/f.bin")).unwrap();
+    write_all_to(&mut *w, &data);
+    w.flush().unwrap();
+    let fake = fake.lock();
+    assert_eq!(fake.files["/f.bin"], data);
+    let finishes = (fake.chunks.iter()).filter(|(e, ..)| e == "finish").count();
+    assert_eq!(finishes, 2, "retried");
+}
+
+#[test]
+fn a_412_on_the_first_try_is_still_destination_exists() {
+    let (base, fake) = s3_fake();
+    let mut cloud = s3_cloud(&base);
+    cloud.tune(|c| c.chunk = TEST_CHUNK);
+    // Another client stores an object of the same size after the upload began.
+    let small = b"same size".to_vec();
+    let mut w = cloud.create_new(&vp("cloud://fake/s.txt")).unwrap();
+    w.write_all(&small).unwrap();
+    fake.lock()
+        .objects
+        .insert("s.txt".into(), b"theirs!!!".to_vec());
+    let err = w.flush().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+    drop(w);
+    let big = pattern(2 * TEST_CHUNK + 1);
+    let mut w = cloud.create_new(&vp("cloud://fake/b.bin")).unwrap();
+    write_all_to(&mut *w, &big[..2 * TEST_CHUNK]);
+    fake.lock()
+        .objects
+        .insert("b.bin".into(), vec![0; big.len()]);
+    write_all_to(&mut *w, &big[2 * TEST_CHUNK..]);
+    let err = w.flush().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+    drop(w);
+    let fake = fake.lock();
+    assert_eq!(fake.objects["s.txt"], b"theirs!!!");
+    assert_eq!(fake.objects["b.bin"], vec![0; big.len()]);
 }
