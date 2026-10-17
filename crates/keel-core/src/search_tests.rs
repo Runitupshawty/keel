@@ -1208,3 +1208,73 @@ fn within_works_with_filter_only_queries() {
     let names: Vec<&str> = hits.iter().map(|h| h.path.name()).collect();
     assert_eq!(names, ["x.txt"]);
 }
+
+// --- A typed `in:<absolute folder>` scopes the library search like the pane's folder ---
+
+/// Names the library finds for `text` typed in a pane showing `pane` (None: no folder).
+fn typed(lib: &Arc<Library>, text: &str, pane: Option<PathBuf>) -> Vec<String> {
+    let q = keel_search::Query {
+        text: text.into(),
+        within: pane,
+        ..Default::default()
+    };
+    let mut names: Vec<String> = LibrarySearcher(lib.clone())
+        .query(&q)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.path.name().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+fn two_folders() -> (tempfile::TempDir, tempfile::TempDir, Arc<Library>, PathBuf) {
+    let (d, data, lib, root) = one_source(&["a/one.txt", "b/two.txt", "my docs/three.txt"]);
+    (d, data, Arc::new(lib), root)
+}
+
+#[test]
+fn typed_in_folder_scopes_the_library_search() {
+    let (_d, _data, lib, root) = two_folders();
+    let a = root.join("a");
+    assert_eq!(
+        typed(&lib, &format!("in:{} txt", a.display()), None),
+        ["one.txt"]
+    );
+    // A trailing separator names the same folder.
+    let slash = format!("in:{}{} txt", a.display(), std::path::MAIN_SEPARATOR);
+    assert_eq!(typed(&lib, &slash, None), ["one.txt"]);
+    // The last full path wins.
+    let both = format!("in:{} in:{} txt", root.join("b").display(), a.display());
+    assert_eq!(typed(&lib, &both, None), ["one.txt"]);
+    // A folder under no source: no hits.
+    let outside = root.parent().unwrap().join("elsewhere");
+    assert!(typed(&lib, &format!("in:{} txt", outside.display()), None).is_empty());
+}
+
+#[test]
+fn typed_in_folder_replaces_the_pane_folder() {
+    let (_d, _data, lib, root) = two_folders();
+    let text = format!("in:{} txt", root.join("a").display());
+    assert_eq!(typed(&lib, &text, Some(root.join("b"))), ["one.txt"]);
+    // Without a typed folder the pane's folder still applies.
+    assert_eq!(typed(&lib, "txt", Some(root.join("b"))), ["two.txt"]);
+}
+
+#[test]
+fn in_name_still_names_a_source() {
+    let (_d, _data, lib, root) = two_folders();
+    let all = ["one.txt", "three.txt", "two.txt"];
+    assert_eq!(typed(&lib, "in:R txt", None), all);
+    assert!(typed(&lib, "in:Other txt", None).is_empty());
+    // `source:` is always a source, even with a full path.
+    let text = format!("source:{} txt", root.join("a").display());
+    assert!(typed(&lib, &text, None).is_empty());
+}
+
+#[test]
+fn quoted_in_folder_with_spaces() {
+    let (_d, _data, lib, root) = two_folders();
+    let text = format!("in:\"{}\" txt", root.join("my docs").display());
+    assert_eq!(typed(&lib, &text, None), ["three.txt"]);
+}
