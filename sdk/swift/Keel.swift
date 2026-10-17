@@ -2,7 +2,7 @@
 
 import Foundation
 
-// API schema fingerprint: abef57b6208f63cba41e73ae6e796afc27ab021dbf428cc9d52497aa3896393b
+// API schema fingerprint: ece83e081da0d919170ba969aa890ef99a843eeaea4c0650af834c505b7a31f7
 
 /// Arbitrary JSON, including heterogeneous unions and exact 64-bit integers.
 public indirect enum JSONValue: Codable, Sendable, Equatable {
@@ -982,10 +982,12 @@ public struct ViewsDeleteResult: Codable, Sendable {
 public struct TagsAddParams: Codable, Sendable {
     public var `color`: String?
     public var `paths`: [String]
+    public var `skip_missing`: Bool?
     public var `tag`: String
-    public init(`color`: String? = nil, `paths`: [String], `tag`: String) {
+    public init(`color`: String? = nil, `paths`: [String], `skip_missing`: Bool? = nil, `tag`: String) {
         self.`color` = `color`
         self.`paths` = `paths`
+        self.`skip_missing` = `skip_missing`
         self.`tag` = `tag`
     }
 }
@@ -1042,10 +1044,12 @@ public struct TagsAddResult: Codable, Sendable {
 public struct TagsRemoveParams: Codable, Sendable {
     public var `color`: String?
     public var `paths`: [String]
+    public var `skip_missing`: Bool?
     public var `tag`: String
-    public init(`color`: String? = nil, `paths`: [String], `tag`: String) {
+    public init(`color`: String? = nil, `paths`: [String], `skip_missing`: Bool? = nil, `tag`: String) {
         self.`color` = `color`
         self.`paths` = `paths`
+        self.`skip_missing` = `skip_missing`
         self.`tag` = `tag`
     }
 }

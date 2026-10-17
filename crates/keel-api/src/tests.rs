@@ -3026,3 +3026,136 @@ fn search_within_keeps_hits_under_the_folder_before_the_page() {
     .unwrap_err();
     assert_eq!(err.code, ApiError::INVALID_PARAMS);
 }
+
+/// w40-1: `tags.add` with `skip_missing` tags the indexed paths, lists the rest as warnings
+/// (at most 20 one by one), and creates nothing when every path is skipped.
+#[test]
+fn tags_add_skip_missing_tags_the_indexed_paths_and_warns() {
+    let f = fixture(None);
+    add_and_index(&f);
+    let pdf = s(&f.files.path().join("docs/invoice-2026.pdf"));
+    let missing: Vec<String> = (0..25)
+        .map(|i| s(&f.files.path().join(format!("docs/gone-{i}.md"))))
+        .collect();
+    let mut paths = vec![pdf.clone()];
+    paths.extend(missing.iter().cloned());
+    let params = json!({"tag": "work", "paths": paths, "skip_missing": true});
+    let preview = call(&f.ctx, "tags.add", params.clone()).unwrap();
+    let warnings = preview["warnings"].as_array().unwrap();
+    let skipped: Vec<_> = warnings
+        .iter()
+        .filter(|w| w["kind"] == "not_indexed")
+        .collect();
+    assert_eq!(skipped.len(), 21, "{preview}");
+    assert_eq!(skipped[0]["path"], missing[0]);
+    assert_eq!(skipped[20]["message"], "and 5 more paths are not indexed");
+    assert_eq!(apply(&f.ctx, "tags.add", params), json!({"records": 1}));
+    let stat = call(&f.ctx, "stat", json!({"path": pdf})).unwrap();
+    assert_eq!(stat["indexed"]["tags"], json!(["work"]));
+
+    // Every path skipped: no record is tagged and the tag is not created.
+    let params = json!({"tag": "empty", "paths": &missing[..2], "skip_missing": true});
+    let preview = call(&f.ctx, "tags.add", params.clone()).unwrap();
+    assert!(
+        preview["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["kind"] == "not_indexed"),
+        "{preview}"
+    );
+    assert_eq!(apply(&f.ctx, "tags.add", params), json!({"records": 0}));
+    let names: Vec<_> = call(&f.ctx, "tags.list", Value::Null)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("work")]);
+}
+
+#[test]
+fn tags_add_without_skip_missing_still_fails_on_a_missing_path() {
+    let f = fixture(None);
+    add_and_index(&f);
+    let pdf = s(&f.files.path().join("docs/invoice-2026.pdf"));
+    let gone = s(&f.files.path().join("docs/gone.md"));
+    for skip in [json!(null), json!(false)] {
+        let mut params = json!({"tag": "work", "paths": [pdf, gone]});
+        if !skip.is_null() {
+            params["skip_missing"] = skip;
+        }
+        let e = call(&f.ctx, "tags.add", params).unwrap_err();
+        assert_eq!(e.code, ApiError::NOT_FOUND, "{e:?}");
+        assert!(
+            e.message.contains("is not in the library index yet"),
+            "{}",
+            e.message
+        );
+    }
+    assert!(call(&f.ctx, "tags.list", Value::Null)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+/// `#favorites` from an Obsidian vault puts the notes in Favorites, not in a new tag.
+#[test]
+fn tags_add_favorites_name_uses_the_favorites_tag() {
+    let f = fixture(None);
+    add_and_index(&f);
+    let pdf = s(&f.files.path().join("docs/invoice-2026.pdf"));
+    let params = json!({"tag": "favorites", "paths": [pdf]});
+    let preview = call(&f.ctx, "tags.add", params.clone()).unwrap();
+    assert!(
+        preview["warnings"].as_array().unwrap().is_empty(),
+        "{preview}"
+    );
+    assert_eq!(apply(&f.ctx, "tags.add", params), json!({"records": 1}));
+    assert_eq!(
+        call(&f.ctx, "favorites.list", Value::Null).unwrap()[0]["path"],
+        pdf
+    );
+    assert!(call(&f.ctx, "tags.list", Value::Null)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    apply(
+        &f.ctx,
+        "tags.remove",
+        json!({"tag": "Favorites", "paths": [pdf]}),
+    );
+    assert!(call(&f.ctx, "favorites.list", Value::Null)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+/// A path never resolves to a record whose name differs only by case on a case-sensitive
+/// source (every source but a Windows drive), even where the disk itself is case-blind.
+#[test]
+fn record_at_is_case_exact_on_a_case_sensitive_source() {
+    let f = fixture(None);
+    std::fs::write(f.files.path().join("docs/todo.md"), b"x").unwrap();
+    add_and_index(&f);
+    // Created after the walk, so not indexed (on a case-blind disk it is the same file).
+    std::fs::write(f.files.path().join("docs/Todo.md"), b"y").unwrap();
+    let exact = crate::ops::record_at(&f.ctx, &s(&f.files.path().join("docs/todo.md"))).unwrap();
+    assert_eq!(exact.name, "todo.md");
+    let other = crate::ops::record_at(&f.ctx, &s(&f.files.path().join("docs/Todo.md")));
+    if cfg!(windows) {
+        assert_eq!(other.unwrap().name, "todo.md");
+    } else {
+        let e = other.unwrap_err();
+        assert_eq!(e.code, ApiError::NOT_FOUND, "{e:?}");
+        assert!(
+            e.message.contains("is not in the library index yet"),
+            "{}",
+            e.message
+        );
+    }
+}
