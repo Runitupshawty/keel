@@ -2140,6 +2140,48 @@ starting = "Iniciando la terminal…"
 exited = "[proceso terminado] pulsa Intro para reiniciar"
 queue_full = "La cola de entrada de la terminal está llena o cerrada"
 
+# La notificación de descarga de un archivo remoto (remotes.rs download_progress).
+[remotes_download]
+downloading = "Descargando {name}"
+downloaded = "Se descargó {name}"
+progress = "{prefix}: {pct} % de {size}"
+
+# El reproductor de vídeo mientras el archivo se descarga (video_player.rs).
+[video_player]
+downloading = "Descargando…"
+downloading_of = "Descargando… {done} de {total}"
+
+# Eliminar en una distribución de WSL (wsl.rs).
+[wsl_delete]
+question = "¿Eliminar {items} en {distro} (WSL) de forma permanente? Las carpetas de WSL no tienen Papelera de reciclaje; esto no se puede deshacer."
+
+# La notificación al terminar de comprimir o descomprimir con NTFS (compress_ui.rs summary).
+[compress_result]
+compressed = "Se comprimieron {files} con {alg}"
+uncompressed = "Se descomprimieron {files}"
+file_one = "1 archivo"
+files = "{n} archivos"
+sizes = "{after} en disco, antes {before}"
+saved = "se ahorraron {size}"
+more = "{size} más"
+skipped = "; {n} se dejaron como estaban (sin ahorro, o no compatible aquí)"
+
+# Windows: Abrir con… cuando falla el selector del sistema (state.rs).
+[open_with_system]
+error = "Abrir con: {error}"
+
+# No se pudo guardar la configuración o las pestañas abiertas (settings.rs Persist).
+[persist]
+failed = "No se pudo guardar {what}: {error}"
+settings = "la configuración"
+open_tabs = "las pestañas abiertas"
+
+# Guardar un filtro de búsqueda personalizado (search_filters.rs check).
+[search_filters]
+bad_name = "El nombre no debe estar vacío, empezar o terminar con espacios, ni tener más de {max} caracteres"
+name_exists = "Ya existe un filtro llamado \"{name}\""
+bad_search = "La búsqueda debe ser una sola línea de como máximo {max} caracteres"
+
 [state]
 could_not_open = "No se pudo abrir {name}: {error}"
 cant_undo = "No se puede deshacer: {why}"

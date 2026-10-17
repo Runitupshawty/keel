@@ -1182,12 +1182,14 @@ impl AppState {
     }
 
     pub fn download_progress(&mut self, name: String, done: u64, total: u64) {
-        let prefix = format!("Downloading {name}");
+        let prefix = tr("remotes_download.downloading").replace("{name}", &name);
         let text = if done >= total {
-            format!("Downloaded {name}")
+            tr("remotes_download.downloaded").replace("{name}", &name)
         } else {
             let size = humansize::format_size(total, humansize::DECIMAL);
-            format!("{prefix}: {}% of {size}", done * 100 / total.max(1))
+            (tr("remotes_download.progress").replace("{prefix}", &prefix))
+                .replace("{pct}", &(done * 100 / total.max(1)).to_string())
+                .replace("{size}", &size)
         };
         self.toasts.replace(&prefix, text);
     }
@@ -1357,6 +1359,30 @@ mod tests {
             delete_text(1, "Box nas"),
             "Delete 1 item on Box nas? This cannot be undone."
         );
+    }
+
+    /// The download toast in Spanish: each progress line replaces the last (the prefix
+    /// is the translated one), the end replaces them all.
+    #[test]
+    fn download_toasts_follow_the_language() {
+        let dir = VPath::local(std::env::temp_dir());
+        let mut state = AppState::new(egui::Context::default(), Arc::new(Router::new()), dir);
+        let texts = |state: &AppState| -> Vec<String> {
+            state.toasts.list.iter().map(|t| t.text.clone()).collect()
+        };
+        crate::i18n::set("es");
+        state.download_progress("a.mkv".into(), 0, 2_000_000);
+        state.download_progress("a.mkv".into(), 1_000_000, 2_000_000);
+        let progress = texts(&state);
+        state.download_progress("a.mkv".into(), 2_000_000, 2_000_000);
+        let done = texts(&state);
+        crate::i18n::set("en");
+        assert_eq!(progress, ["Descargando a.mkv: 50 % de 2 MB"]);
+        assert_eq!(done, ["Se descargó a.mkv"]);
+        state.toasts.list.clear();
+        state.download_progress("a.mkv".into(), 1_000_000, 2_000_000);
+        state.download_progress("a.mkv".into(), 2_000_000, 2_000_000);
+        assert_eq!(texts(&state), ["Downloaded a.mkv"]);
     }
 
     #[test]

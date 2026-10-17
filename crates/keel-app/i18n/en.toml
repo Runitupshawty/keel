@@ -2028,6 +2028,48 @@ starting = "Starting terminal…"
 exited = "[process exited] press Enter to restart"
 queue_full = "Terminal input queue is full or closed"
 
+# A remote file's download toast (remotes.rs download_progress).
+[remotes_download]
+downloading = "Downloading {name}"
+downloaded = "Downloaded {name}"
+progress = "{prefix}: {pct}% of {size}"
+
+# The video player while the file downloads (video_player.rs).
+[video_player]
+downloading = "Downloading…"
+downloading_of = "Downloading… {done} of {total}"
+
+# Deleting in a WSL distribution (wsl.rs).
+[wsl_delete]
+question = "Delete {items} in {distro} (WSL) permanently? WSL folders have no Recycle Bin; this cannot be undone."
+
+# The toast when an NTFS compress or uncompress job ends (compress_ui.rs summary).
+[compress_result]
+compressed = "Compressed {files} with {alg}"
+uncompressed = "Uncompressed {files}"
+file_one = "1 file"
+files = "{n} files"
+sizes = "{after} on disk, was {before}"
+saved = "saved {size}"
+more = "{size} more"
+skipped = "; {n} left as they were (no saving, or not supported here)"
+
+# Windows: Open with… when the system chooser fails (state.rs).
+[open_with_system]
+error = "Open with: {error}"
+
+# Saving settings or the open tabs failed (settings.rs Persist).
+[persist]
+failed = "Could not save {what}: {error}"
+settings = "settings"
+open_tabs = "the open tabs"
+
+# Saving a custom search filter (search_filters.rs check).
+[search_filters]
+bad_name = "The name must not be empty, start or end with spaces, or be longer than {max} characters"
+name_exists = "A filter named \"{name}\" exists already"
+bad_search = "The search must be one line of at most {max} characters"
+
 [state]
 could_not_open = "Could not open {name}: {error}"
 cant_undo = "Can't undo: {why}"

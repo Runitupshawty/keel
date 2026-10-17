@@ -162,28 +162,26 @@ pub fn ui(ui: &mut egui::Ui, d: &mut CompressDialog, cancel: &mut bool) -> Optio
 /// The toast when the job ends: what changed and the bytes saved.
 pub fn summary(what: Do, r: &keel_vfs::compress::Report) -> String {
     use humansize::{format_size, DECIMAL};
-    let files = crate::jobs::items(r.files as usize).replace("item", "file");
+    let files = match r.files {
+        1 => tr("compress_result.file_one").to_owned(),
+        n => tr("compress_result.files").replace("{n}", &n.to_string()),
+    };
     let verb = match what {
-        Do::Compress(alg) => format!("Compressed {files} with {}", alg.label()),
-        Do::Uncompress => format!("Uncompressed {files}"),
+        Do::Compress(alg) => (tr("compress_result.compressed").replace("{files}", &files))
+            .replace("{alg}", alg.label()),
+        Do::Uncompress => tr("compress_result.uncompressed").replace("{files}", &files),
     };
     let saved = r.saved();
-    let sizes = format!(
-        "{} on disk, was {}",
-        format_size(r.after, DECIMAL),
-        format_size(r.before, DECIMAL)
-    );
+    let sizes = (tr("compress_result.sizes").replace("{after}", &format_size(r.after, DECIMAL)))
+        .replace("{before}", &format_size(r.before, DECIMAL));
     let change = if saved >= 0 {
-        format!("saved {}", format_size(saved as u64, DECIMAL))
+        tr("compress_result.saved").replace("{size}", &format_size(saved as u64, DECIMAL))
     } else {
-        format!("{} more", format_size(saved.unsigned_abs(), DECIMAL))
+        tr("compress_result.more").replace("{size}", &format_size(saved.unsigned_abs(), DECIMAL))
     };
     let mut text = format!("{verb}: {sizes} ({change})");
     if r.skipped > 0 {
-        text.push_str(&format!(
-            "; {} left as they were (no saving, or not supported here)",
-            r.skipped
-        ));
+        text.push_str(&tr("compress_result.skipped").replace("{n}", &r.skipped.to_string()));
     }
     text
 }
@@ -242,5 +240,68 @@ mod tests {
             ..Default::default()
         };
         assert!(summary(Do::Uncompress, &back).contains("1 MB more"));
+    }
+
+    /// The compress results, the WSL delete question and the filter checks in Spanish,
+    /// then English again.
+    #[test]
+    fn download_and_wsl_texts_follow_the_language() {
+        let r = keel_vfs::compress::Report {
+            files: 3,
+            skipped: 1,
+            before: 3_000_000,
+            after: 1_000_000,
+            ..Default::default()
+        };
+        let back = keel_vfs::compress::Report {
+            files: 1,
+            before: 1_000_000,
+            after: 2_000_000,
+            ..Default::default()
+        };
+        let filter = |name: &str, search: &str| crate::search_filters::CustomFilter {
+            name: name.into(),
+            search: search.into(),
+            ..Default::default()
+        };
+        let texts = || {
+            [
+                summary(Do::Compress(Algorithm::Lzx), &r),
+                summary(Do::Uncompress, &back),
+                crate::wsl::delete_text(2, "Ubuntu"),
+                crate::search_filters::check(&filter(" x", ""), &[]).unwrap_err(),
+                crate::search_filters::check(&filter("Mine", ""), &[filter("mine", "")])
+                    .unwrap_err(),
+                crate::search_filters::check(&filter("Mine", "a\nb"), &[]).unwrap_err(),
+                tr("open_with_system.error").replace("{error}", "x"),
+            ]
+        };
+        crate::i18n::set("es");
+        let es = texts();
+        crate::i18n::set("en");
+        assert_eq!(
+            es,
+            [
+                "Se comprimieron 3 archivos con LZX: 1 MB en disco, antes 3 MB (se ahorraron 2 MB); 1 se dejaron como estaban (sin ahorro, o no compatible aquí)",
+                "Se descomprimieron 1 archivo: 2 MB en disco, antes 1 MB (1 MB más)",
+                "¿Eliminar 2 elementos en Ubuntu (WSL) de forma permanente? Las carpetas de WSL no tienen Papelera de reciclaje; esto no se puede deshacer.",
+                "El nombre no debe estar vacío, empezar o terminar con espacios, ni tener más de 100 caracteres",
+                "Ya existe un filtro llamado \"Mine\"",
+                "La búsqueda debe ser una sola línea de como máximo 2048 caracteres",
+                "Abrir con: x",
+            ]
+        );
+        assert_eq!(
+            texts(),
+            [
+                "Compressed 3 files with LZX: 1 MB on disk, was 3 MB (saved 2 MB); 1 left as they were (no saving, or not supported here)",
+                "Uncompressed 1 file: 2 MB on disk, was 1 MB (1 MB more)",
+                "Delete 2 items in Ubuntu (WSL) permanently? WSL folders have no Recycle Bin; this cannot be undone.",
+                "The name must not be empty, start or end with spaces, or be longer than 100 characters",
+                "A filter named \"Mine\" exists already",
+                "The search must be one line of at most 2048 characters",
+                "Open with: x",
+            ]
+        );
     }
 }

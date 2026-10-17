@@ -274,6 +274,10 @@ fn seeks_before_ready_download_once_and_close_cancels() {
         p.download_text().as_deref(),
         Some("Downloading… 250 kB of 1 MB")
     );
+    crate::i18n::set("es");
+    let es = p.download_text();
+    crate::i18n::set("en");
+    assert_eq!(es.as_deref(), Some("Descargando… 250 kB de 1 MB"));
     assert_eq!(p.position(), 5.0, "the last seek waits for the download");
     assert!(p.transport.playing);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "downloaded once");
