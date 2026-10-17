@@ -1196,6 +1196,83 @@ fn big_folders_are_cut_off_at_the_cap() {
 }
 
 #[test]
+fn a_cut_listing_with_filtered_items_is_not_complete() {
+    let mut cloud = memory_cloud("mem");
+    cloud.tune(|core| core.list_cap = 3);
+    // "a" and "a/" (and "b", "b/") share a name: the second of each is filtered out, so
+    // the raw page fills up while fewer than the cap are kept, and "c", "d" are cut off.
+    for path in ["a", "a/x", "b", "b/x", "c", "d"] {
+        cloud.core.op.read().write(path, b"x".to_vec()).unwrap();
+    }
+    let root = vp("cloud://mem/");
+    let err = cloud.list_complete(&root).unwrap_err();
+    assert!(err.to_string().contains("more than 3 entries"), "{err:#}");
+    assert!(cloud.list(&root).unwrap().len() <= 3);
+}
+
+#[test]
+fn stat_past_a_cut_listing_asks_the_service() {
+    let mut cloud = memory_cloud("mem");
+    cloud.tune(|core| core.list_cap = 3);
+    for i in 0..5 {
+        cloud
+            .core
+            .op
+            .read()
+            .write(&format!("f{i}"), b"x".to_vec())
+            .unwrap();
+    }
+    assert_eq!(cloud.list(&vp("cloud://mem/")).unwrap().len(), 3);
+    assert_eq!(cloud.stat(&vp("cloud://mem/f4")).unwrap().size, 1);
+    // A name missing from a listing that was not cut off is still NotFound.
+    let small = memory_cloud("mem");
+    put(&small, "cloud://mem/a.txt", b"a");
+    small.list(&vp("cloud://mem/")).unwrap();
+    assert!(is_not_found(
+        &small.stat(&vp("cloud://mem/b.txt")).unwrap_err()
+    ));
+}
+
+#[test]
+fn dropbox_asks_for_sharing_and_account_scopes() {
+    let endpoints = oauth::Endpoints::for_kind(CloudKind::Dropbox).unwrap();
+    let client = OAuthClient {
+        id: "app".into(),
+        secret: None,
+    };
+    let opened = Mutex::new(String::new());
+    let err = oauth::authorize(
+        &endpoints,
+        &client,
+        &AtomicBool::new(false),
+        Duration::from_secs(5),
+        &|url| {
+            *opened.lock() = url.to_owned();
+            anyhow::bail!("no browser")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "no browser");
+    let url = url::Url::parse(&opened.lock()).unwrap();
+    let scope = url
+        .query_pairs()
+        .find(|(k, _)| k == "scope")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    let scopes: Vec<_> = scope.split(' ').collect();
+    for want in [
+        "files.content.read",
+        "files.content.write",
+        "files.metadata.read",
+        "sharing.read",
+        "sharing.write",
+        "account_info.read",
+    ] {
+        assert!(scopes.contains(&want), "{want} missing from {scope}");
+    }
+}
+
+#[test]
 fn google_docs_and_shortcuts_are_not_listed_as_files() {
     let with_type = |t: &str| {
         let mut meta = opendal::MetadataBuilder::file(0);

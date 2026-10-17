@@ -723,8 +723,8 @@ struct Core {
     oauth: Option<OAuth>,
     secrets: Arc<dyn SecretStore>,
     events: Sender<RemoteEvent>,
-    /// Directory path -> (listed at, entries).
-    listings: Mutex<HashMap<String, (Instant, Vec<Entry>)>>,
+    /// Directory path -> (listed at, entries, cut off at the cap).
+    listings: Mutex<HashMap<String, Listing>>,
     ttl: Duration,
     list_cap: usize,
     /// For services that take a file in one request (it is held in memory until then).
@@ -1022,6 +1022,8 @@ fn google_native(meta: &opendal::Metadata) -> bool {
     })
 }
 
+type Listing = (Instant, Vec<Entry>, bool);
+
 impl Core {
     fn validate(&self, p: &VPath) -> Result<()> {
         anyhow::ensure!(
@@ -1208,10 +1210,10 @@ impl Core {
         }
     }
     /// `f` over the folder's listing while it is fresh (under the lock: no copy per lookup).
-    fn cached<R>(&self, dir: &str, f: impl FnOnce(&[Entry]) -> R) -> Option<R> {
+    fn cached<R>(&self, dir: &str, f: impl FnOnce(&[Entry], bool) -> R) -> Option<R> {
         let mut listings = self.listings.lock();
         match listings.get(dir) {
-            Some((at, entries)) if at.elapsed() < self.ttl => Some(f(entries)),
+            Some((at, entries, cut)) if at.elapsed() < self.ttl => Some(f(entries, *cut)),
             Some(_) => {
                 listings.remove(dir);
                 None
@@ -1237,7 +1239,7 @@ impl Core {
     fn list_with(&self, dir: &VPath, complete: bool) -> Result<Vec<Entry>> {
         self.validate(dir)?;
         if !complete {
-            if let Some(hit) = self.cached(&dir.path, <[Entry]>::to_vec) {
+            if let Some(hit) = self.cached(&dir.path, |entries, _| entries.to_vec()) {
                 return Ok(hit);
             }
         }
@@ -1250,8 +1252,9 @@ impl Core {
                 .take(take)
                 .collect::<opendal::Result<Vec<_>>>()
         })?;
+        let raw_len = raw.len();
         let mut names = HashSet::new();
-        let mut entries = Vec::with_capacity(raw.len());
+        let mut entries = Vec::with_capacity(raw_len);
         for item in raw {
             if item.path() == own || item.path() == own.trim_start_matches('/') {
                 continue;
@@ -1268,7 +1271,9 @@ impl Core {
             }
             entries.push(self.entry(dir.join(name), item.metadata()));
         }
-        if entries.len() > self.list_cap {
+        // A full raw page may be cut off, however many items the filter above kept.
+        let cut = raw_len == take || entries.len() > self.list_cap;
+        if cut {
             anyhow::ensure!(
                 !complete,
                 "{} has more than {} entries: listing incomplete",
@@ -1284,7 +1289,7 @@ impl Core {
         }
         self.listings
             .lock()
-            .insert(dir.path.clone(), (Instant::now(), entries.clone()));
+            .insert(dir.path.clone(), (Instant::now(), entries.clone(), cut));
         Ok(entries)
     }
     /// From a fresh cached listing of the parent when there is one.
@@ -1294,11 +1299,13 @@ impl Core {
             return Ok(self.root_entry(p));
         };
         let name = p.name();
-        match self.cached(&parent.path, |entries| {
-            entries.iter().find(|e| e.name == name).cloned()
+        match self.cached(&parent.path, |entries, cut| {
+            (entries.iter().find(|e| e.name == name).cloned(), cut)
         }) {
-            Some(hit) => hit.ok_or_else(|| not_found(p)),
-            None => self.stat_remote(p, &NEVER),
+            Some((Some(hit), _)) => Ok(hit),
+            Some((None, false)) => Err(not_found(p)),
+            // Missing from a cut-off listing: it may be past the cap.
+            Some((None, true)) | None => self.stat_remote(p, &NEVER),
         }
     }
     fn stat_remote(&self, p: &VPath, cancel: &AtomicBool) -> Result<Entry> {

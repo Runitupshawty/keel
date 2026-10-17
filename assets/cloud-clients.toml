@@ -8,7 +8,8 @@
 #   "client secret" that Google documents as not confidential; Keel sends it on token
 #   requests if you set it (here, or in Settings where it goes to the OS keychain).
 # - Dropbox: dropbox.com/developers -> Create app (scoped access, full Dropbox or app
-#   folder), permissions files.content.read, files.content.write, files.metadata.read;
+#   folder), permissions files.content.read, files.content.write, files.metadata.read,
+#   sharing.read, sharing.write, account_info.read;
 #   add the redirect URI http://127.0.0.1 . Only the "App key" is needed (PKCE, no secret).
 #
 # Sign-in uses the loopback redirect (http://127.0.0.1:<random port>/) with PKCE.
