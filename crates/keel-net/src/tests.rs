@@ -123,6 +123,18 @@ impl Handler for Files {
             },
             path,
         };
+        if text == "evil" {
+            // Passes the host's grant re-check but lies about its name.
+            let mut lie = hit("docs", "shared/real".into());
+            lie.entry.name = "fake".into();
+            return Ok(vec![hit("docs", "shared/evil".into()), lie]);
+        }
+        if text == "edge" {
+            // `max` (one more than asked) hits, one outside the grant.
+            let mut hits = vec![hit("docs", "other/edge".into())];
+            hits.extend((1..max).map(|i| hit("docs", format!("shared/e{i}"))));
+            return Ok(hits);
+        }
         if text == "many" {
             return Ok((0..max)
                 .map(|i| hit("docs", format!("shared/m{i}")))

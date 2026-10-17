@@ -16,6 +16,19 @@ fn valid_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_SEARCH_TEXT
 }
 
+/// A hit the asker can address back without escaping a source or spoofing its name
+/// (a buggy or malicious host could send anything).
+fn sane_hit(h: &SearchHit) -> bool {
+    !h.path.is_empty()
+        && scope::valid_path(&h.path)
+        && crate::provider::valid_name(&h.entry.name)
+        && h.path.rsplit('/').next() == Some(h.entry.name.as_str())
+        && !h.source.is_empty()
+        && h.source.len() <= 1024
+        && !h.source.contains('/')
+        && scope::valid_path(&h.source)
+}
+
 impl Node {
     /// The devices this one answers searches from (Settings → Devices). Devices that are
     /// not paired are ignored.
@@ -67,6 +80,8 @@ impl Node {
         let (h, c) = (self.handler.clone(), ctx.clone());
         // One more than asked tells whether there were more.
         let mut hits = tokio::task::spawn_blocking(move || h.search(&c, &text, max + 1)).await??;
+        // The handler stopped early even when the grant re-check below drops some hits.
+        let more = hits.len() > max;
         let grants = self.state.lock().data.grants.clone();
         hits.retain(|hit| {
             let stat = Request::Stat {
@@ -75,7 +90,7 @@ impl Node {
             };
             permitted(&grants, ctx.peer, &stat)
         });
-        let mut truncated = hits.len() > max;
+        let mut truncated = more || hits.len() > max;
         hits.truncate(max);
         // Long paths could push the answer past the header limit: cut there instead.
         let mut room = wire::MAX_HEADER / 2;
@@ -114,16 +129,65 @@ impl Node {
             .await
             .map_err(|e| e.context("that device's Keel cannot search, or it did not answer"))?;
         match response {
-            Response::Hits { hits, truncated } => {
+            Response::Hits {
+                mut hits,
+                truncated,
+            } => {
                 ensure!(
                     hits.len() <= max.clamp(1, SEARCH_LIMIT) as usize,
                     "malformed search answer"
                 );
+                let sent = hits.len();
+                hits.retain(sane_hit);
+                if hits.len() < sent {
+                    tracing::warn!(peer = %peer.0, dropped = sent - hits.len(), "dropped bad search hits");
+                }
                 Ok((hits, truncated))
             }
             Response::Denied(why) => bail!("the device refused: {why}"),
             Response::Error(e) => bail!("the device failed: {e}"),
             _ => bail!("unexpected answer to a search"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(source: &str, path: &str, name: &str) -> SearchHit {
+        SearchHit {
+            source: source.into(),
+            path: path.into(),
+            entry: EntryInfo {
+                name: name.into(),
+                is_dir: false,
+                size: 1,
+                modified: None,
+                content_id: None,
+            },
+        }
+    }
+
+    #[test]
+    fn sane_hit_drops_what_a_host_should_never_send() {
+        assert!(sane_hit(&hit("docs", "shared/file", "file")));
+        assert!(sane_hit(&hit("docs", "file", "file")));
+        let long = "s".repeat(1025);
+        for bad in [
+            hit("docs", "../x", "x"),
+            hit("docs", "/etc/passwd", "passwd"),
+            hit("docs", "a//b", "b"),
+            hit("docs", "", ""),
+            hit("docs", "shared/a/b", "a/b"),
+            hit("docs", "shared/\u{202e}txt.exe", "\u{202e}txt.exe"),
+            hit("docs", "shared/file", "other"),
+            hit("", "shared/file", "file"),
+            hit(&long, "shared/file", "file"),
+            hit("do/cs", "shared/file", "file"),
+            hit("..", "shared/file", "file"),
+        ] {
+            assert!(!sane_hit(&bad), "{bad:?}");
         }
     }
 }
