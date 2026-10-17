@@ -1590,6 +1590,9 @@ impl LibraryBackend {
                 if let Some(dir) = &q.within {
                     params["within"] = json!(dir.display().to_string());
                 }
+                if q.folders_only {
+                    params["folders_only"] = json!(true);
+                }
                 r.call("search", params)?
             }
         };

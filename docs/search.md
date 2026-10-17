@@ -29,7 +29,8 @@ everything Everything supports keeps working there.
 > folder path searches that folder, replacing the pane's), and the library's
 > own filters (`tag:`, `camera:`, `taken:`, `has:gps`, `w:`, `h:`, `duration:`, `modified:`,
 > `content:`) narrow the records first but cannot sit inside `|`, `!` or `< >`. A word with an
-> unknown `key:` (`Re: invoice`, `http://a`) stays a plain library word. Other library
+> unknown `key:` (`Re: invoice`, `http://a`) stays a plain library word. The library daemon's
+> `search` op reads the same language, so a window attached to the daemon finds the same hits. Other library
 > queries keep the syntax described in [Library](library.md). Spotlight (macOS) and locate
 > (Linux) evaluate it too: with a folder in scope (a typed `in:` or the pane's folder) they walk
 > that folder; otherwise they ask `mdfind -name` or `locate -i` for the longest plain name word
