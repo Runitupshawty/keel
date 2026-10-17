@@ -380,6 +380,10 @@ impl<'a> Walker<'a> {
             } else {
                 // The target may be on another volume.
                 let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                // A link into an excluded folder is left out like the folder itself.
+                if real != path && self.filters.excludes(&n.name, 0, || real.clone()) {
+                    return self.skip();
+                }
                 let cluster = sys::cluster_size(&real);
                 b.subdirs.push((
                     b.nodes.len(),

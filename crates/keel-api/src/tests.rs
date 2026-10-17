@@ -2400,6 +2400,39 @@ fn folder_operations_preview_then_execute() {
     assert!(refused.is_err());
 }
 
+/// `plan` (copy, move, delete, rename) refuses Keel's configuration folder as a source and
+/// as a destination, as the other plan tools do.
+#[test]
+fn plan_refuses_the_config_folder() {
+    let f = fixture(None);
+    let cfg = f.cfg.path();
+    let token = cfg.join("daemon.token");
+    std::fs::write(&token, b"secret").unwrap();
+    let notes = s(&f.files.path().join("docs/notes.txt"));
+    let out = tempfile::tempdir().unwrap();
+    let want = call(
+        &f.ctx,
+        "plan.link",
+        json!({"target": s(&token), "link": s(&out.path().join("t")), "kind": "hardlink"}),
+    )
+    .unwrap_err();
+    for params in [
+        json!({"op": "copy", "paths": [s(&token)], "to": s(out.path())}),
+        json!({"op": "copy", "paths": [notes], "to": s(cfg), "on_conflict": "overwrite"}),
+        json!({"op": "move", "paths": [notes], "to": s(cfg)}),
+        json!({"op": "delete", "paths": [s(cfg)]}),
+        json!({"op": "rename", "paths": [s(&token)], "new_name": "x"}),
+    ] {
+        let e = call(&f.ctx, "plan", params.clone()).unwrap_err();
+        assert_eq!(e.code, want.code, "{params}: {e:?}");
+        assert!(
+            e.message.contains("configuration folder"),
+            "{params}: {e:?}"
+        );
+    }
+    assert!(token.exists() && !out.path().join("daemon.token").exists());
+}
+
 /// Task 85: `plan.folder_dates` previews each folder's new and old time and sets them.
 #[test]
 fn folder_dates_preview_then_execute() {
@@ -2629,6 +2662,42 @@ fn system_search_runs_the_platform_search() {
     assert_eq!(e.code, ApiError::INVALID_PARAMS, "{e:?}");
     let e = call(&f.ctx, "system.search", json!({"query": "x", "count": -1})).unwrap_err();
     assert_eq!(e.code, ApiError::INVALID_PARAMS, "{e:?}");
+}
+
+/// `du.scan` leaves out the configuration folder when the scan root is spelled in another
+/// case (macOS volumes are case-blind).
+#[cfg(target_os = "macos")]
+#[test]
+fn du_scan_leaves_out_the_config_folder_spelled_another_way() {
+    let mut f = fixture(None);
+    let root = f.files.path().to_owned();
+    let cfg = root.join("Keel-Config");
+    std::fs::create_dir(&cfg).unwrap();
+    std::fs::write(cfg.join("token"), b"secret").unwrap();
+    f.ctx.config_dir = Some(cfg);
+    let lower = root.to_string_lossy().to_lowercase();
+    let started = call(&f.ctx, "du.scan", json!({"paths": [lower]})).unwrap();
+    let r = loop {
+        let r = call(
+            &f.ctx,
+            "du.result",
+            json!({"id": started["id"], "wait_ms": 10_000}),
+        )
+        .unwrap();
+        if r["state"] != "running" {
+            break r;
+        }
+    };
+    assert_eq!(r["state"], "done", "{r}");
+    let tree = call(
+        &f.ctx,
+        "du.export",
+        json!({"id": started["id"], "list": "tree"}),
+    )
+    .unwrap();
+    let loaded = keel_vfs::du::load_from(tree["content"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(loaded.nodes().all(|(_, n)| &*n.name != "token"));
+    assert_eq!(loaded.node(keel_vfs::du::TOP).size, 19);
 }
 
 /// Task 86: `du.scan` runs in the background and answers with an id; `du.result` waits for
