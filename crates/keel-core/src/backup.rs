@@ -39,6 +39,9 @@ const RATIO_FROM: u64 = 1 << 20;
 const MAX_SOURCES: usize = 10_000;
 /// `library.db` meta key: when the last backup was written (unix seconds).
 pub(crate) const LAST_BACKUP: &str = "last_backup";
+/// `library.db` meta key: the absolute path of the partial file a running backup writes, so
+/// one a stopped backup left is removed when the library next opens (`sweep_partial`).
+pub(crate) const BACKUP_PARTIAL: &str = "backup_partial";
 
 /// Why a backup file cannot be restored (`err.downcast_ref::<BackupError>()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +202,47 @@ fn has_table(conn: &Connection, name: &str) -> Result<bool> {
         .exists([name])?)
 }
 
+/// A new file only its owner can read: a backup holds every path, tag and comment.
+fn create_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    // shortcut: the file inherits the chosen folder's ACL; set an owner-only DACL if backups
+    // land in shared folders on Windows.
+    #[cfg(not(unix))]
+    std::fs::File::create_new(path)
+}
+
+fn clear_partial(db: &db::Pool) -> Result<()> {
+    db.get()?
+        .execute("DELETE FROM meta WHERE key = ?1", [BACKUP_PARTIAL])?;
+    Ok(())
+}
+
+/// The partial file a stopped backup left (`BACKUP_PARTIAL`): removed when its name is one a
+/// backup writes (`<to>.keelbackup.<pid>.partial`), never anything else. Run at library open,
+/// before any backup of it can start.
+pub(crate) fn sweep_partial(db: &db::Pool) -> Result<()> {
+    let Some(path) = db.meta(BACKUP_PARTIAL)? else {
+        return Ok(());
+    };
+    let path = PathBuf::from(path);
+    let ours = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".partial") && n.contains(&format!(".{EXTENSION}.")));
+    if ours {
+        let _ = std::fs::remove_file(&path);
+    }
+    clear_partial(db)
+}
+
 /// Moves the finished backup `from` to `to` unless a file is there, atomically where the
 /// file system has hard links.
 fn place_new(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -292,9 +336,18 @@ impl Library {
             fits(name, std::fs::metadata(scratch.0.join(name))?.len())?;
         }
         let partial = to.with_extension(format!("{EXTENSION}.{}.partial", std::process::id()));
+        let partial = std::path::absolute(&partial)?;
+        self.shared
+            .db
+            .set_meta(BACKUP_PARTIAL, &partial.to_string_lossy())?;
         // Only clean up a partial this call created; another backup may own this name.
-        let file = std::fs::File::create_new(&partial)
-            .with_context(|| format!("writing {}", to.display()))?;
+        let file = match create_owner_only(&partial) {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = clear_partial(&self.shared.db);
+                return Err(anyhow::Error::from(e).context(format!("writing {}", to.display())));
+            }
+        };
         let written = (|| -> Result<Manifest> {
             let mut zip = zip::ZipWriter::new(file);
             let mut files = Vec::new();
@@ -347,9 +400,11 @@ impl Library {
             Ok(m) => m,
             Err(e) => {
                 let _ = std::fs::remove_file(&partial);
+                let _ = clear_partial(&self.shared.db);
                 return Err(e.context(format!("writing {}", to.display())));
             }
         };
+        clear_partial(&self.shared.db)?;
         self.shared.db.set_meta(LAST_BACKUP, &created.to_string())?;
         Ok(manifest)
     }
@@ -488,9 +543,26 @@ pub fn exists(data_root: &Path, name: &str) -> bool {
 }
 
 /// Whether a source root is a local folder that exists here (a restored source with one is
-/// walked again; others stay offline until their root is back).
+/// walked again; others stay offline until their root is back). The root comes from an
+/// untrusted backup: a network root (an authority, `\\host` or `//host`, on unix `/net/`
+/// and `/Network/`, or any path with `..`) is never touched, so a preview cannot reach out
+/// to a host (an NTLM handshake, an autofs mount) before the user agrees; it stays offline
+/// until opened.
 pub fn reachable(root: &VPath) -> bool {
-    root.to_local_path().is_some_and(|p| p.is_dir())
+    let path = Path::new(&root.path);
+    let automount = path
+        .components()
+        .nth(1)
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("net") || n.eq_ignore_ascii_case("network"));
+    let network = !root.authority.is_empty()
+        || root.path.starts_with("\\\\")
+        || root.path.starts_with("//")
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || (cfg!(unix) && automount);
+    !network && root.to_local_path().is_some_and(|p| p.is_dir())
 }
 
 /// Restores the backup `file` as a new library under `<data_root>/library/` named `name`

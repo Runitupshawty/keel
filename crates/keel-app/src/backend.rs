@@ -1229,14 +1229,24 @@ impl LibraryBackend {
             LibraryBackend::Daemon(r) if file.exists() => {
                 let ext = keel_core::backup::EXTENSION;
                 let fresh = file.with_extension(format!("{}.{ext}", std::process::id()));
+                // A backup an earlier attempt left there (the error then named it) is the
+                // user's: never written over or deleted.
+                anyhow::ensure!(
+                    !fresh.try_exists()?,
+                    "{} already exists from an earlier attempt: move or delete it",
+                    fresh.display()
+                );
                 let written = r.apply(
                     "library.backup",
                     json!({"file": fresh.display().to_string()}),
                 );
-                // Nothing of a failed backup stays beside the old one.
+                // The window cannot tell whether the daemon placed a complete backup before
+                // failing, so a file there stays and the error names it.
                 if let Err(e) = written {
-                    let _ = std::fs::remove_file(&fresh);
-                    return Err(e);
+                    return Err(match fresh.try_exists() {
+                        Ok(true) => e.context(format!("{} was left in place", fresh.display())),
+                        _ => e,
+                    });
                 }
                 std::fs::rename(&fresh, file).with_context(|| {
                     format!(

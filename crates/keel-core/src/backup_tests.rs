@@ -601,3 +601,83 @@ fn a_failed_backup_does_not_remove_another_writers_partial() {
     assert_eq!(std::fs::read(&partial).unwrap(), b"another writer");
     assert!(!to.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_backup_is_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, files, out) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (lib, _src) = library(data.path(), files.path(), 1);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode();
+    let new = out.path().join("new.keelbackup");
+    lib.backup_new(&new).unwrap();
+    assert_eq!(mode(&new) & 0o077, 0, "{:o}", mode(&new));
+    let old = out.path().join("old.keelbackup");
+    std::fs::write(&old, b"older").unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+    lib.backup(&old).unwrap();
+    assert_eq!(mode(&old) & 0o077, 0, "{:o}", mode(&old));
+}
+
+#[test]
+fn reachable_never_touches_a_network_root() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(reachable(&VPath::local(dir.path())));
+    let remote = VPath {
+        authority: "evil-host".into(),
+        ..VPath::local(dir.path())
+    };
+    assert!(!reachable(&remote));
+    for path in [
+        "//evil-host/share",
+        "\\\\evil-host\\share",
+        "/net/evil-host/x",
+        "/Network/Servers/evil-host",
+    ] {
+        let root = VPath {
+            path: path.into(),
+            ..VPath::local(dir.path())
+        };
+        assert!(!reachable(&root), "{path}");
+    }
+    let dotted = VPath::local(dir.path().join("..").join(dir.path().file_name().unwrap()));
+    assert!(!reachable(&dotted), "a path with .. is not followed");
+}
+
+#[test]
+fn a_partial_left_by_a_killed_backup_is_removed_at_next_open() {
+    let (data, files, out) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (lib, src) = library(data.path(), files.path(), 1);
+    let partial = out.path().join("lib.keelbackup.4242.partial");
+    std::fs::write(&partial, b"half a backup").unwrap();
+    lib.shared
+        .db
+        .set_meta(BACKUP_PARTIAL, &partial.to_string_lossy())
+        .unwrap();
+    drop((src, lib));
+    let lib = Library::open(data.path(), "main").unwrap();
+    assert!(!partial.exists(), "a stopped backup's partial is swept");
+    assert_eq!(lib.shared.db.meta(BACKUP_PARTIAL).unwrap(), None);
+    // A recorded path that is not a backup's partial is never removed.
+    let other = out.path().join("notes.txt");
+    std::fs::write(&other, b"mine").unwrap();
+    lib.shared
+        .db
+        .set_meta(BACKUP_PARTIAL, &other.to_string_lossy())
+        .unwrap();
+    drop(lib);
+    let lib = Library::open(data.path(), "main").unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"mine");
+    assert_eq!(lib.shared.db.meta(BACKUP_PARTIAL).unwrap(), None);
+    // A finished backup leaves no record behind.
+    lib.backup_new(&out.path().join("done.keelbackup")).unwrap();
+    assert_eq!(lib.shared.db.meta(BACKUP_PARTIAL).unwrap(), None);
+}
