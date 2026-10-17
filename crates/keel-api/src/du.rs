@@ -93,7 +93,11 @@ pub(crate) fn scan(ctx: &Ctx, p: DuScanParams) -> Result<DuScanStarted> {
         }
         exclude_paths.push(path);
     }
-    exclude_paths.extend(ctx.config_dir.clone());
+    // Also as resolved (links followed, case folded): the walker compares spelled paths.
+    if let Some(cfg) = &ctx.config_dir {
+        exclude_paths.push(cfg.clone());
+        exclude_paths.extend(crate::files::resolved(cfg).filter(|r| r != cfg));
+    }
     let options = du::ScanOptions {
         count_hard_links_once: !p.count_hard_links_each,
         follow_symlinks: p.follow_symlinks,

@@ -75,8 +75,16 @@ impl Compiled {
             )
         };
         Ok(Compiled {
+            // Each path also as resolved, so a followed link's real path matches too.
             paths: (f.exclude_paths.iter())
-                .map(|p| key(&std::path::absolute(p).unwrap_or_else(|_| p.clone())))
+                .flat_map(|p| {
+                    let spelled = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                    [
+                        Some(path_key(&spelled)),
+                        std::fs::canonicalize(p).ok().map(|r| path_key(&r)),
+                    ]
+                })
+                .flatten()
                 .collect(),
             names: (f.exclude_names.iter())
                 .filter(|n| !n.is_empty())
@@ -112,7 +120,7 @@ impl Compiled {
         if self.regex.as_ref().is_some_and(|r| r.is_match(&full)) {
             return true;
         }
-        !self.paths.is_empty() && self.paths.contains(&key(&path))
+        !self.paths.is_empty() && self.paths.contains(&path_key(&path))
     }
 
     /// Whether a file of `size` bytes last written at `mtime` is left out.
@@ -139,6 +147,18 @@ pub(super) fn key(p: &Path) -> String {
         s.pop();
     }
     s
+}
+
+/// A path as the path filters compare it: `key`, and lowercase on macOS too, whose default
+/// volume is case-blind (`/users/me` names `/Users/me`). `key` keeps case there because
+/// `Tree::find` matches it against `name_key`.
+fn path_key(p: &Path) -> String {
+    let k = key(p);
+    if cfg!(target_os = "macos") {
+        k.to_lowercase()
+    } else {
+        k
+    }
 }
 
 /// A name as compared (lowercase on Windows).

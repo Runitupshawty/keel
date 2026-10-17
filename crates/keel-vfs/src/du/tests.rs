@@ -341,6 +341,46 @@ fn an_nfc_pattern_excludes_an_nfd_name_on_macos() {
     assert_eq!(names(&t, t.roots()[0].node), ["keep.txt"]);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn exclude_paths_ignore_case_on_macos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("Sub/a.txt"), 10);
+    write(&root.join("keep.txt"), 10);
+    let lower = PathBuf::from(root.to_string_lossy().to_lowercase());
+    let opts = ScanOptions {
+        filters: Filters {
+            exclude_paths: vec![lower.join("sub")],
+            ..Filters::default()
+        },
+        ..ScanOptions::default()
+    };
+    let t = scan_with(root, &opts);
+    assert_eq!(names(&t, t.roots()[0].node), ["keep.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_followed_link_into_an_excluded_folder_is_left_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(&root.join("secret/token"), 10);
+    write(&root.join("keep.txt"), 10);
+    std::os::unix::fs::symlink(root.join("secret"), root.join("link")).unwrap();
+    let opts = ScanOptions {
+        follow_symlinks: true,
+        filters: Filters {
+            exclude_paths: vec![root.join("secret")],
+            ..Filters::default()
+        },
+        ..ScanOptions::default()
+    };
+    let t = scan_with(root, &opts);
+    assert_eq!(names(&t, t.roots()[0].node), ["keep.txt"]);
+    assert!(t.find(&root.join("link/token")).is_none());
+}
+
 #[cfg(windows)]
 #[test]
 fn system_files_can_be_left_out() {
