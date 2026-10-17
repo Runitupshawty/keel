@@ -1262,6 +1262,46 @@ fn typed_in_folder_replaces_the_pane_folder() {
 }
 
 #[test]
+fn in_folder_with_dot_dot_finds_hits() {
+    let (_d, _data, lib, root) = one_source(&["sub/a.txt", "b.txt"]);
+    let dotted = root.join("x").join("..").join("sub");
+    assert_eq!(
+        within(&lib, "a", 50, &dotted),
+        ["a.txt"],
+        "the pane's folder"
+    );
+    let lib = Arc::new(lib);
+    let text = format!("a in:{}", dotted.display());
+    assert_eq!(typed(&lib, &text, None), ["a.txt"], "a typed folder");
+}
+
+#[cfg(unix)]
+#[test]
+fn in_folder_through_a_symlink_finds_hits() {
+    let (_d, _data, lib, root) = one_source(&["sub/a.txt", "b.txt"]);
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let lib = Arc::new(lib);
+    let text = format!("a in:{}", link.join("sub").display());
+    assert_eq!(typed(&lib, &text, None), ["a.txt"]);
+    assert_eq!(within(&lib, "a", 50, &link.join("sub")), ["a.txt"]);
+}
+
+#[test]
+fn in_folder_dot_dot_above_the_root_is_not_a_source() {
+    let (_d, _data, lib, root) = one_source(&["sub/a.txt", "b.txt"]);
+    let lib = Arc::new(lib);
+    // `<root>/..` is the root's parent: it holds the whole source.
+    let up = format!("txt in:{}", root.join("..").display());
+    assert_eq!(typed(&lib, &up, None), ["a.txt", "b.txt"]);
+    // `<root>/../other` is a sibling folder: under no source.
+    std::fs::create_dir(root.parent().unwrap().join("other")).unwrap();
+    let other = format!("txt in:{}", root.join("..").join("other").display());
+    assert!(typed(&lib, &other, None).is_empty());
+}
+
+#[test]
 fn in_name_still_names_a_source() {
     let (_d, _data, lib, root) = two_folders();
     let all = ["one.txt", "three.txt", "two.txt"];

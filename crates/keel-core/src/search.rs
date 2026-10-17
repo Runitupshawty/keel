@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use keel_vfs::VPath;
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 /// Hits returned when a query names no limit.
@@ -719,16 +720,22 @@ impl LibraryQuery {
             return Some(None);
         };
         let root = src.def.root.to_local_path()?;
-        if keel_search::is_under(&root, dir) {
-            return Some(None);
-        }
-        keel_search::is_under(dir, &root).then(|| {
-            let rel: Vec<_> = dir
-                .components()
-                .skip(root.components().count())
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect();
-            Some(rel.join("/"))
+        let dir = lexical(dir);
+        // Out of scope: Windows non-ASCII case folding of the rel part under COLLATE NOCASE.
+        rel_in(&root, &dir).or_else(|| {
+            // A folder reached through a link (/tmp vs /private/tmp): compare real paths.
+            // Never a network path: canonicalize could block on an offline server.
+            let net = |p: &Path| {
+                let s = p.to_string_lossy();
+                s.starts_with("//") || s.starts_with("\\\\")
+            };
+            if !src.def.root.authority.is_empty() || net(&root) || net(&dir) {
+                return None;
+            }
+            // shortcut: canonicalizes the root once per source per query on this fallback
+            // only, nothing cached; cache it on Source if many sources make `in:` slow.
+            let dir = std::fs::canonicalize(&dir).ok()?;
+            rel_in(&std::fs::canonicalize(&root).ok()?, &dir)
         })
     }
 
@@ -740,6 +747,40 @@ impl LibraryQuery {
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(&src.def.label) || *s == src.id.0))
     }
+}
+
+/// `dir` without `.` and with each `..` popping the folder before it (never the root).
+fn lexical(dir: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in dir.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// [`LibraryQuery::within_rel`] for plain paths: None when neither holds the other.
+fn rel_in(root: &Path, dir: &Path) -> Option<Option<String>> {
+    if keel_search::is_under(root, dir) {
+        return Some(None);
+    }
+    keel_search::is_under(dir, root).then(|| {
+        let rel: Vec<_> = dir
+            .components()
+            .skip(root.components().count())
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect();
+        Some(rel.join("/"))
+    })
 }
 
 /// A search result.
