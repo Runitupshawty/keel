@@ -472,16 +472,21 @@ impl JobRow {
     }
 
     pub fn title(&self) -> &str {
-        match self.kind.as_str() {
-            "index" => "Library: indexing",
-            "hash" => "Library: hashing contents",
-            "op" => "Library: file operation",
-            keel_net::spacedrop::KIND => "Spacedrop: sending",
-            "sidecar" => "Library: media thumbnails",
-            "integrity" => "Library: checking integrity",
-            "text" => "Library: reading document text",
-            _ => "Library job",
-        }
+        tr(match self.kind.as_str() {
+            "index" => "library_msg.job_index",
+            "hash" => "library_msg.job_hash",
+            "op" => "library_msg.job_op",
+            keel_net::spacedrop::KIND => "library_msg.job_spacedrop",
+            "sidecar" => "library_msg.job_sidecar",
+            "integrity" => "library_msg.job_integrity",
+            "text" => "library_msg.job_text",
+            _ => "library_msg.job_other",
+        })
+    }
+
+    /// The toast when this job fails.
+    pub fn failed_text(&self) -> String {
+        tr("library_msg.job_failed").replace("{title}", self.title())
     }
 }
 
@@ -2119,7 +2124,7 @@ impl AppState {
                     ended.push(row.kind.clone());
                     finished.push(ev.id);
                     if ev.status == JobStatus::Failed {
-                        self.toasts.error(format!("{} failed", row.title()));
+                        self.toasts.error(row.failed_text());
                     }
                 }
             }
@@ -2666,7 +2671,8 @@ impl AppState {
             LibCmd::Register(def) => {
                 self.library.add = None;
                 self.library.starting_index += 1;
-                let label = def.label.clone();
+                // Translated here: workers see English.
+                let add_failed = tr("library_msg.add_failed").replace("{label}", &def.label);
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
                 self.library.spawn("keel-library-add", move |b| {
                     let id = match b.add_source(def) {
@@ -2677,7 +2683,7 @@ impl AppState {
                             Some(id)
                         }
                         Err(e) => {
-                            let text = format!("Add {label}: {e:#}");
+                            let text = add_failed.replace("{error}", &format!("{e:#}"));
                             worker::send(&tx, &ctx, Msg::Toast(text));
                             None
                         }

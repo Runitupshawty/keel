@@ -475,18 +475,16 @@ impl StoreReport {
 
     pub fn summary(&self) -> String {
         let size = |b: Option<u64>| b.map_or("?".into(), |b| format_size(b, BINARY));
-        let mut text = format!(
-            "Component store: {}; backups and disabled features {}, cache {}",
-            size(self.actual),
-            size(self.backups),
-            size(self.cache)
-        );
+        let mut text = tr("system_cleanup.store_summary")
+            .replace("{actual}", &size(self.actual))
+            .replace("{backups}", &size(self.backups))
+            .replace("{cache}", &size(self.cache));
         if let Some(n) = self.packages {
-            text += &format!("; {n} reclaimable packages");
+            text += &tr("system_cleanup.store_packages").replace("{n}", &n.to_string());
         }
         match self.recommended {
-            Some(true) => text += "; cleanup recommended",
-            Some(false) => text += "; no cleanup needed",
+            Some(true) => text += tr("system_cleanup.store_recommended"),
+            Some(false) => text += tr("system_cleanup.store_not_needed"),
             None => {}
         }
         text
@@ -978,30 +976,55 @@ fn run_job(task: &Task) -> (Result<String, String>, String) {
         return (Err(why), out.output);
     }
     let text = match task {
-        Task::Hibernation => match (before, hiberfil_size()) {
-            (Some(b), None) => format!(
-                "Hibernation is off: hiberfil.sys ({}) was deleted",
-                format_size(b, DECIMAL)
-            ),
-            _ => "Hibernation is off".into(),
-        },
+        Task::Hibernation => hibernation_result(before.filter(|_| hiberfil_size().is_none())),
         Task::DismAnalyze => parse_analysis(&out.output).summary(),
-        Task::DismCleanup => "The component store was cleaned up".into(),
+        Task::DismCleanup => tr("system_cleanup.store_cleaned").into(),
         Task::OptimizeVhd { path, .. } => {
             let after = std::fs::metadata(path).ok().map(|m| m.len());
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            match (before, after) {
-                (Some(b), Some(a)) => format!(
-                    "Optimized {name}: {} → {} ({} freed)",
-                    format_size(b, DECIMAL),
-                    format_size(a, DECIMAL),
-                    format_size(b.saturating_sub(a), DECIMAL)
-                ),
-                _ => format!("Optimized {name}"),
-            }
+            vhd_result(path, before, after)
         }
     };
     (Ok(text), out.output)
+}
+
+/// A finished hibernation job's result: `deleted` is the size of the hiberfil.sys it removed.
+#[cfg_attr(not(windows), allow(dead_code))] // run_job is Windows only
+fn hibernation_result(deleted: Option<u64>) -> String {
+    match deleted {
+        Some(b) => {
+            tr("system_cleanup.hibernation_off_deleted").replace("{size}", &format_size(b, DECIMAL))
+        }
+        None => tr("system_cleanup.hibernation_off").into(),
+    }
+}
+
+/// A finished VHD optimization's result, with the sizes before and after when known.
+#[cfg_attr(not(windows), allow(dead_code))] // run_job is Windows only
+fn vhd_result(path: &Path, before: Option<u64>, after: Option<u64>) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    match (before, after) {
+        (Some(b), Some(a)) => (tr("system_cleanup.optimized_freed").replace("{name}", &name))
+            .replace("{before}", &format_size(b, DECIMAL))
+            .replace("{after}", &format_size(a, DECIMAL))
+            .replace("{freed}", &format_size(b.saturating_sub(a), DECIMAL)),
+        _ => tr("system_cleanup.optimized").replace("{name}", &name),
+    }
+}
+
+/// The Delete permanently job's title.
+fn permanent_delete_title(n: usize) -> String {
+    tr("jobs.title.purge").replace("{items}", &crate::i18n::items(n))
+}
+
+/// The hard-link dedup job's title.
+fn dedup_title(n: usize) -> String {
+    tr("system_cleanup.dedup_title").replace("{items}", &crate::i18n::items(n))
+}
+
+/// A cancelled hard-link dedup's result.
+fn dedup_cancelled(done: usize, n: usize) -> String {
+    (tr("system_cleanup.dedup_cancelled").replace("{done}", &done.to_string()))
+        .replace("{n}", &n.to_string())
 }
 
 // ---- launchers ------------------------------------------------------------------------
@@ -1208,7 +1231,7 @@ impl AppState {
             }
             SysCmd::DeletePermanentlyNow(m) => {
                 self.undo.refuse(crate::state::PERMANENT);
-                let title = format!("Deleting {} permanently", crate::jobs::items(m.paths.len()));
+                let title = permanent_delete_title(m.paths.len());
                 self.jobs.spawn(title, tx, move |report, cancel| {
                     permanent_delete::run(&m, report, cancel)
                 });
@@ -1229,7 +1252,7 @@ impl AppState {
             }
             SysCmd::DedupRun(plan) => {
                 let n = plan.pairs.len();
-                let title = format!("Replacing {} with hard links", crate::jobs::items(n));
+                let title = dedup_title(n);
                 let (router, generation) = (self.router.clone(), self.undo.generation());
                 let (utx, uctx) = (tx.clone(), ctx);
                 self.jobs.spawn(title, tx, move |report, cancel| {
@@ -1255,16 +1278,13 @@ impl AppState {
                         None if stopped && linked.is_empty() => {
                             Err(anyhow::anyhow!("operation cancelled"))
                         }
-                        None if stopped => Err(anyhow::anyhow!(
-                            "Cancelled: {} of {n} replaced",
-                            linked.len()
-                        )),
+                        None if stopped => Err(anyhow::anyhow!(dedup_cancelled(linked.len(), n))),
                         None => Ok(()),
-                        Some(e) => Err(anyhow::anyhow!(
-                            "{} of {n} replaced; {} left as they were (first: {e})",
-                            linked.len(),
-                            failed.len()
-                        )),
+                        Some(e) => Err(anyhow::anyhow!(tr("system_cleanup.dedup_partial")
+                            .replace("{done}", &linked.len().to_string())
+                            .replace("{n}", &n.to_string())
+                            .replace("{failed}", &failed.len().to_string())
+                            .replace("{error}", &e.to_string()))),
                     }
                 });
             }
@@ -1963,5 +1983,41 @@ The operation completed successfully.
         // The undo journal says it cannot be undone.
         assert_eq!(state.undo.label().as_deref(), Some("Undo"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_cleanup_results_follow_the_language() {
+        crate::i18n::set("es");
+        assert_eq!(
+            hibernation_result(Some(6_400_000_000)),
+            "La hibernación está desactivada: se eliminó hiberfil.sys (6.40 GB)"
+        );
+        assert_eq!(hibernation_result(None), "La hibernación está desactivada");
+        let s = parse_analysis(ANALYSIS).summary();
+        assert!(s.starts_with("Almacén de componentes: 8.25 GiB;"), "{s}");
+        assert!(
+            s.ends_with("; 3 paquetes recuperables; se recomienda limpiar"),
+            "{s}"
+        );
+        assert_eq!(
+            vhd_result(&vhd(), Some(3_000_000_000), Some(1_000_000_000)),
+            "Disk 1.vhdx optimizado: 3 GB → 1 GB (2 GB liberados)"
+        );
+        assert_eq!(vhd_result(&vhd(), None, None), "Disk 1.vhdx optimizado");
+        crate::i18n::set("en");
+        assert_eq!(hibernation_result(None), "Hibernation is off");
+    }
+
+    #[test]
+    fn permanent_delete_and_hard_link_job_titles_in_spanish() {
+        crate::i18n::set("es");
+        assert_eq!(
+            permanent_delete_title(3),
+            "Eliminando 3 elementos de forma permanente"
+        );
+        assert_eq!(dedup_title(1), "Reemplazando 1 elemento por enlaces duros");
+        assert_eq!(dedup_cancelled(2, 5), "Cancelado: 2 de 5 reemplazados");
+        crate::i18n::set("en");
+        assert_eq!(dedup_title(2), "Replacing 2 items with hard links");
     }
 }
