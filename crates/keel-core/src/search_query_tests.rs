@@ -228,3 +228,21 @@ fn everything_query_with_a_set_function_stops_at_the_cap() {
     assert!(e.to_string().contains("more than 2 library records"), "{e}");
     assert!(f.searcher.0.search_everything_capped(&q, 10).is_ok());
 }
+
+#[test]
+fn typed_in_folder_scopes_everything_syntax() {
+    let f = fixture_of(&["a/x.txt", "a/y.pdf", "b/z.txt"]);
+    let text = format!("in:{} *.txt|*.pdf", f.root.join("a").display());
+    let mut got = query(
+        &f,
+        keel_search::Query {
+            text,
+            // The typed folder replaces the pane's.
+            within: Some(f.root.join("b")),
+            ..keel_search::Query::default()
+        },
+    )
+    .unwrap();
+    got.sort();
+    assert_eq!(got, ["a/x.txt", "a/y.pdf"]);
+}

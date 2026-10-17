@@ -731,7 +731,7 @@ fn search(ctx: &Ctx, p: SearchParams) -> Result<Vec<Hit>> {
                 "within must be an absolute folder",
             ));
         }
-        q.within = Some(dir);
+        q.within.get_or_insert(dir); // a typed `in:<folder>` wins
     }
     // Snippets for the first page only, whatever `max` is.
     q.snippets = q.max.min(keel_core::SNIPPET_PAGE);

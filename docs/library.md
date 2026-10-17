@@ -68,9 +68,9 @@ A chip writes its term into the query box (Kind → Document adds `kind:document
 | `has:gps` | media: has a GPS position |
 | `kind:photo` | media: images (not videos) with media metadata |
 | `tag:taxes` | has the tag (`tag:Favorites`: a favorite) |
-| `in:photos` | under a path or source |
+| `in:photos` | in that source (`source:` too); `in:` followed by a full folder path (`in:/Users/me/Photos`, `in:"C:\My Docs"`) searches that folder instead of the pane's |
 
-**Everything's language.** A query with one of Everything's operators (`a|b`, `!x`, `<a b>`) or a function the table above does not list (`dupe:`, `startwith:`, `dc:`, ...) is evaluated with the full language ([Search](search.md)) over each source's names, paths, sizes and dates, results by path; `in:` and `source:` still name a library source there, and a query that does not parse shows its error.
+**Everything's language.** A query with one of Everything's operators (`a|b`, `!x`, `<a b>`) or a function the table above does not list (`dupe:`, `startwith:`, `dc:`, ...) is evaluated with the full language ([Search](search.md)) over each source's names, paths, sizes and dates, results by path; `in:` and `source:` still name a library source there (`in:` a full folder path searches that folder), and a query that does not parse shows its error.
 
 A search box in a pane searches that pane's folder: the folder narrows the library search inside the query (in process and through the daemon), so a folder deep in a big library still gets a full page of hits.
 

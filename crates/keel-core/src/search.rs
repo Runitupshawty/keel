@@ -483,6 +483,11 @@ impl LibraryQuery {
                     "on" | "yes" | "true" | "1" => q.contents = true,
                     _ => anyhow::bail!("contents: is on or off, not {value}"),
                 },
+                // `in:` with a full folder path searches that folder (the last one wins),
+                // replacing the pane folder; `in:<name>` and `source:` name a source.
+                "in" if std::path::Path::new(&value).is_absolute() => {
+                    q.within = Some(std::path::Path::new(&value).components().collect());
+                }
                 "in" | "source" if !value.is_empty() => q.sources.push(value),
                 _ => {
                     let term = unquote(&tok);
@@ -1352,7 +1357,9 @@ impl keel_search::Searcher for LibrarySearcher {
             lq.kind = Some(KindFilter::Folder);
         }
         lq.max = q.max as usize;
-        lq.within = q.within.clone();
+        if lq.within.is_none() {
+            lq.within = q.within.clone();
+        }
         Ok(self
             .0
             .search(&lq)?

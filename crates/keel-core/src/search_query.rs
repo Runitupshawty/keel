@@ -77,7 +77,7 @@ fn is_operator(t: &str) -> bool {
     t.contains('|') || t.starts_with('!') || t.starts_with('<')
 }
 
-/// `in:x` / `source:x`: a library source, not Everything's `in:`.
+/// `in:x` / `source:x`: a library source or (`in:` a full path) a folder, read by the library.
 fn is_source_term(tok: &str) -> bool {
     tok.split_once(':').is_some_and(|(k, v)| {
         matches!(k.to_ascii_lowercase().as_str(), "in" | "source") && !v.is_empty()
@@ -193,7 +193,7 @@ fn time_of(ns: i64) -> SystemTime {
 impl Library {
     /// Evaluates `q` with Everything's full language over every wanted source's records
     /// (offline ones from their last generation), at most `q.max` hits by path. `in:` and
-    /// `source:` name a library source; the library's own filters (`tag:`, `camera:`,
+    /// `source:` name a library source (`in:` a full folder path searches that folder); the library's own filters (`tag:`, `camera:`,
     /// `modified:`, ...) narrow the records first. A store that cannot be read is skipped
     /// (logged).
     // shortcut: a full table scan of each wanted source per query (rows are evaluated as
@@ -242,7 +242,9 @@ impl Library {
                 "contents:on cannot be used with Everything syntax (| ! < > or a function)"
             );
         }
-        lq.within = q.within.clone();
+        if lq.within.is_none() {
+            lq.within = q.within.clone();
+        }
         if q.folders_only {
             lq.kind = Some(KindFilter::Folder);
         }
