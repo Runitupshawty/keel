@@ -54,20 +54,8 @@ pub enum Skip {
 }
 
 impl Skip {
-    pub fn text(self) -> &'static str {
-        match self {
-            Skip::NotLocal => "not on this computer",
-            Skip::Offline => "offline",
-            Skip::OtherVolume => "on another volume",
-            Skip::AlreadyLinked => "already hard links",
-            Skip::Changed => "changed or gone",
-            Skip::Permissions => "other permissions or attributes",
-            Skip::Streams => "has alternate data streams",
-        }
-    }
-
-    /// [`Skip::text`] in the interface language, for the preview (UI thread); job errors
-    /// keep the English `text`.
+    /// Why it is left alone, in the interface language (the preview, and the job's errors:
+    /// jobs run in the window's language).
     pub fn label(self) -> &'static str {
         tr(match self {
             Skip::NotLocal => "hardlink_dedup.skip_not_local",
@@ -222,6 +210,7 @@ fn same_bytes(a: &File, b: &File, cancel: &AtomicBool) -> anyhow::Result<bool> {
     let mut ba = vec![0u8; 1 << 20];
     let mut bb = vec![0u8; 1 << 20];
     loop {
+        // Untranslated: jobs.rs tells a cancel by this exact text.
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let n = read_full(&mut fa, &mut ba)?;
         let m = read_full(&mut fb, &mut bb)?;
@@ -252,7 +241,11 @@ fn read_full(f: &mut &File, buf: &mut [u8]) -> std::io::Result<usize> {
 fn temp_beside(path: &Path, what: &str) -> anyhow::Result<PathBuf> {
     let name = path
         .file_name()
-        .ok_or_else(|| anyhow::anyhow!("{} has no name", path.display()))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                tr("hardlink_dedup.no_name").replace("{path}", &path.display().to_string())
+            )
+        })?
         .to_string_lossy();
     for n in 0..100 {
         let suffix = if n == 0 {
@@ -265,7 +258,7 @@ fn temp_beside(path: &Path, what: &str) -> anyhow::Result<PathBuf> {
             return Ok(tmp);
         }
     }
-    anyhow::bail!("no free temporary name next to {}", path.display())
+    anyhow::bail!(tr("hardlink_dedup.no_temp_name").replace("{path}", &path.display().to_string()))
 }
 
 /// What a link replaced: the path and its modified time before (restored by the undo).
@@ -490,64 +483,54 @@ pub fn link(pair: &Pair, cancel: &AtomicBool) -> anyhow::Result<Linked> {
 /// there).
 fn link_with(pair: &Pair, cancel: &AtomicBool, between: &dyn Fn()) -> anyhow::Result<Linked> {
     let (keep, dup) = (&pair.keep, &pair.dup);
+    // `key`'s text with the pair's names in it.
+    let say = |key: &str| {
+        tr(key)
+            .replace("{keep}", &keep.display().to_string())
+            .replace("{dup}", &dup.display().to_string())
+    };
     anyhow::ensure!(
         plain_file(keep, pair.size) && plain_file(dup, pair.size),
-        "{} or {} changed since the preview",
-        keep.display(),
-        dup.display()
+        say("hardlink_dedup.changed_since_preview")
     );
-    anyhow::ensure!(
-        same_volume(keep, dup),
-        "{} is not on the volume of {}",
-        dup.display(),
-        keep.display()
-    );
-    anyhow::ensure!(
-        !same_file(keep, dup),
-        "{} already is a hard link to {}",
-        dup.display(),
-        keep.display()
-    );
+    anyhow::ensure!(same_volume(keep, dup), say("hardlink_dedup.other_volume"));
+    anyhow::ensure!(!same_file(keep, dup), say("hardlink_dedup.already_linked"));
     let opened = |p: &Path| open_locked(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()));
     let (kh, dh) = (opened(keep)?, opened(dup)?);
     let (kb, db) = (stamp(&kh)?, stamp(&dh)?);
     anyhow::ensure!(
         is_handle(keep, &kh) && is_handle(dup, &dh) && kb.0 == pair.size && db.0 == pair.size,
-        "{} or {} changed since the preview",
-        keep.display(),
-        dup.display()
+        say("hardlink_dedup.changed_since_preview")
     );
+    // `key`'s text with `p`'s name in it.
+    let about = |key: &str, p: &Path| tr(key).replace("{path}", &p.display().to_string());
     for p in [dup, keep] {
         anyhow::ensure!(
             !fs::symlink_metadata(p)?.permissions().readonly(),
-            "{} is read-only",
-            p.display()
+            about("hardlink_dedup.read_only", p)
         );
     }
     if let Err(why) = nothing_of_its_own(keep, dup) {
-        anyhow::bail!("{} left alone: {}", dup.display(), why.text());
+        anyhow::bail!(say("hardlink_dedup.dup_left_alone").replace("{why}", why.label()));
     }
     anyhow::ensure!(
         same_bytes(kh.as_file(), dh.as_file(), cancel)?,
-        "{} and {} are not the same bytes",
-        keep.display(),
-        dup.display()
+        say("hardlink_dedup.not_same_bytes")
     );
     between();
     let tmp = temp_beside(dup, "link")?;
-    fs::hard_link(keep, &tmp)
-        .map_err(|e| anyhow::anyhow!("linking {} to {}: {e}", dup.display(), keep.display()))?;
+    fs::hard_link(keep, &tmp).map_err(|e| {
+        anyhow::anyhow!(say("hardlink_dedup.linking").replace("{error}", &e.to_string()))
+    })?;
     // The link must be the file compared, and neither may have changed since.
     let unchanged = || -> anyhow::Result<()> {
         anyhow::ensure!(
             is_handle(&tmp, &kh) && stamp(&kh)? == kb,
-            "{} changed while it was compared",
-            keep.display()
+            about("hardlink_dedup.changed_while_compared", keep)
         );
         anyhow::ensure!(
             is_handle(dup, &dh) && stamp(&dh)? == db,
-            "{} changed while it was compared",
-            dup.display()
+            about("hardlink_dedup.changed_while_compared", dup)
         );
         Ok(())
     };
@@ -557,7 +540,7 @@ fn link_with(pair: &Pair, cancel: &AtomicBool, between: &dyn Fn()) -> anyhow::Re
     }
     if let Err(e) = fs::rename(&tmp, dup) {
         let _ = fs::remove_file(&tmp);
-        anyhow::bail!("replacing {}: {e}", dup.display());
+        anyhow::bail!(about("hardlink_dedup.replacing", dup).replace("{error}", &e.to_string()));
     }
     Ok(Linked {
         path: dup.clone(),
@@ -593,7 +576,9 @@ pub fn unlink(path: &Path, mtime: Option<SystemTime>) -> anyhow::Result<()> {
             let _ = set_readonly(&tmp, false);
         }
         let _ = fs::remove_file(&tmp);
-        anyhow::bail!("copying {} back: {e:#}", path.display());
+        anyhow::bail!(tr("hardlink_dedup.copying_back")
+            .replace("{path}", &path.display().to_string())
+            .replace("{error}", &format!("{e:#}")));
     }
     Ok(())
 }
@@ -1030,6 +1015,23 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn hard_link_job_errors_speak_spanish() {
+        let d = tmp("es");
+        let mut pair = pair_in(&d, b"same bytes");
+        pair.size += 1; // The files no longer have the previewed size.
+        let cancel = AtomicBool::new(false);
+        crate::i18n::set("es");
+        let es = link(&pair, &cancel).unwrap_err().to_string();
+        crate::i18n::set("en");
+        let en = link(&pair, &cancel).unwrap_err().to_string();
+        let (keep, dup) = (pair.keep.display(), pair.dup.display());
+        assert_eq!(es, format!("{keep} o {dup} cambió desde la vista previa"));
+        assert_eq!(en, format!("{keep} or {dup} changed since the preview"));
+        assert!(!same_file(&pair.keep, &pair.dup));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     fn pair_in(d: &Path, bytes: &[u8]) -> Pair {
         let (keep, dup) = (d.join("keep.bin"), d.join("dup.bin"));
         fs::write(&keep, bytes).unwrap();
@@ -1182,7 +1184,7 @@ mod tests {
         let e = link(&pair, &AtomicBool::new(false))
             .unwrap_err()
             .to_string();
-        assert!(e.contains(want.text()), "{e}");
+        assert!(e.contains(want.label()), "{e}");
         assert!(!same_file(&pair.keep, &pair.dup));
         // Twins with nothing of their own link.
         let d2 = tmp("own-twins");
