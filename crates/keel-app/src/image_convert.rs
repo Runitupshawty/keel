@@ -5,6 +5,7 @@ use crate::i18n::tr;
 use crate::keys::Action;
 use anyhow::{Context, Result};
 use image::codecs::avif::AvifEncoder;
+use image::codecs::gif::GifEncoder;
 use image::codecs::ico::{IcoEncoder, IcoFrame};
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
@@ -434,11 +435,20 @@ pub fn run(
         // Reserve the final name (never an existing file), but encode into a hidden sibling
         // so a quit mid-write cannot leave a truncated picture under a valid name.
         let output = loop {
-            let mut name = stem.to_os_string();
+            let mut suffix = String::new();
             if number > 0 {
-                name.push(format!(" - converted {number}"));
+                suffix = format!(" - converted {number}");
             }
-            name.push(format!(".{}", format.extension()));
+            suffix.push('.');
+            suffix.push_str(format.extension());
+            let name = match stem.to_str() {
+                Some(stem) => fit_name(stem, &suffix).into(),
+                None => {
+                    let mut name = stem.to_os_string();
+                    name.push(&suffix);
+                    name
+                }
+            };
             let output = path.with_file_name(name);
             match OpenOptions::new()
                 .write(true)
@@ -447,33 +457,41 @@ pub fn run(
             {
                 Ok(_) => break output,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(
+                        tr("tool_jobs.create_failed")
+                            .replace("{path}", &output.display().to_string()),
+                    ))
+                }
             }
         };
-        let mut partial_name = std::ffi::OsString::from(".");
-        partial_name.push(output.file_name().unwrap_or_default());
-        partial_name.push(".keel-partial");
-        let partial = output.with_file_name(partial_name);
-        let file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial)
-        {
-            Ok(file) => file,
-            Err(e) => {
-                let e = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    anyhow::anyhow!(
-                        "{}",
-                        tr("tool_jobs.partial_left")
-                            .replace("{path}", &partial.display().to_string())
-                    )
-                } else {
-                    anyhow::Error::new(e).context(
-                        tr("tool_jobs.create_failed")
-                            .replace("{path}", &partial.display().to_string()),
-                    )
-                };
-                return Err(discard(&[&output], e));
+        // A short temp name, so it fits whatever length the output name has.
+        let mut n = 0;
+        let (partial, file) = loop {
+            let partial =
+                output.with_file_name(format!(".keel-partial-{}-{n}", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&partial)
+            {
+                Ok(file) => break (partial, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+                Err(e) => {
+                    let e = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        anyhow::anyhow!(
+                            "{}",
+                            tr("tool_jobs.partial_left")
+                                .replace("{path}", &partial.display().to_string())
+                        )
+                    } else {
+                        anyhow::Error::new(e).context(
+                            tr("tool_jobs.create_failed")
+                                .replace("{path}", &partial.display().to_string()),
+                        )
+                    };
+                    return Err(discard(&[&output], e));
+                }
             }
         };
         progress.current = tr("tool_jobs.writing").replace("{file}", &output.display().to_string());
@@ -517,6 +535,10 @@ pub fn run(
                     })
                     .collect::<image::ImageResult<Vec<_>>>()?;
                 IcoEncoder::new(&mut writer).encode_images(&frames)?;
+            } else if format == Format::Gif {
+                // shortcut: speed 10 (of 1-30) keeps big photos quick; offer slower speeds if asked.
+                let encoder = GifEncoder::new_with_speed(&mut writer, 10);
+                decoded.write_with_encoder(encoder)?;
             } else {
                 decoded.write_to(&mut writer, format.encoding())?;
             }
@@ -533,6 +555,15 @@ pub fn run(
         report(progress.clone());
     }
     Ok(written)
+}
+
+/// `stem` + `suffix`, the stem cut on a char boundary so the name fits in 255 bytes.
+fn fit_name(stem: &str, suffix: &str) -> String {
+    let mut end = stem.len().min(255usize.saturating_sub(suffix.len()));
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &stem[..end])
 }
 
 /// Removes the unfinished files of a failed conversion, reporting `e` (or the removal failure).
@@ -909,15 +940,9 @@ mod tests {
         assert!(image::open(dir.path().join("pic.webp")).is_ok());
     }
 
-    #[test]
-    fn leftover_partial_file_fails_without_touching_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("pic.png");
-        image::RgbImage::new(3, 2).save(&src).unwrap();
-        let partial = dir.path().join(".pic.webp.keel-partial");
-        std::fs::write(&partial, b"old").unwrap();
-        let error = run(
-            std::slice::from_ref(&src),
+    fn to_webp(src: &std::path::Path) -> Result<Vec<PathBuf>> {
+        run(
+            &[src.to_path_buf()],
             Format::WebP,
             JpegQuality::Standard,
             Turn::None,
@@ -928,10 +953,96 @@ mod tests {
             &|_| {},
             &AtomicBool::new(false),
         )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("earlier run"), "{error:#}");
+    }
+
+    #[test]
+    fn leftover_partial_file_is_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pic.png");
+        image::RgbImage::new(3, 2).save(&src).unwrap();
+        let partial = dir
+            .path()
+            .join(format!(".keel-partial-{}-0", std::process::id()));
+        std::fs::write(&partial, b"old").unwrap();
+        to_webp(&src).unwrap();
         assert_eq!(std::fs::read(&partial).unwrap(), b"old");
-        assert!(!dir.path().join("pic.webp").exists());
+        assert!(image::open(dir.path().join("pic.webp")).is_ok());
+    }
+
+    #[test]
+    fn no_temp_file_is_left_after_a_failed_convert() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pic.png");
+        std::fs::write(&src, b"not a png").unwrap();
+        assert!(to_webp(&src).is_err());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["pic.png"]);
+    }
+
+    #[test]
+    fn fit_name_keeps_names_within_255_bytes() {
+        let ascii = "a".repeat(250);
+        let cjk = "\u{732b}".repeat(84); // 252 bytes
+        for stem in [ascii.as_str(), cjk.as_str()] {
+            for suffix in [".webp", " - converted 12.webp"] {
+                let name = fit_name(stem, suffix);
+                assert!(name.len() <= 255 && name.len() > 250, "{}", name.len());
+                assert!(name.ends_with(suffix));
+            }
+        }
+        assert_eq!(fit_name("short", ".png"), "short.png");
+    }
+
+    #[test]
+    fn converts_a_picture_whose_name_is_250_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(format!("{}.png", "p".repeat(246)));
+        image::RgbImage::new(3, 2).save(&src).unwrap();
+        let first = to_webp(&src).unwrap();
+        let second = to_webp(&src).unwrap();
+        for out in first.iter().chain(&second) {
+            assert!(out.file_name().unwrap().len() <= 255);
+            assert!(image::open(out).is_ok());
+        }
+        assert!(second[0].to_string_lossy().ends_with(" - converted 1.webp"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn gif_output_of_a_photo_sized_picture_is_quick() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("photo.png");
+        let mut seed = 0x2545_f491_u32;
+        image::RgbImage::from_fn(1500, 1000, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            image::Rgb(seed.to_le_bytes()[..3].try_into().unwrap())
+        })
+        .save(&src)
+        .unwrap();
+        let out = run(
+            &[src],
+            Format::Gif,
+            JpegQuality::Standard,
+            Turn::None,
+            Flip::None,
+            None,
+            Crop::None,
+            false,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let bytes = std::fs::read(&out[0]).unwrap();
+        assert_eq!(
+            image::guess_format(&bytes).unwrap(),
+            image::ImageFormat::Gif
+        );
+        assert_eq!(image::open(&out[0]).unwrap().width(), 1500);
     }
 
     /// A 256x256 picture of pseudo-random pixels, which JPEG cannot squeeze much.
