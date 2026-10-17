@@ -23,6 +23,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod audio_tags;
 mod date;
 mod eval;
 pub mod functions;

@@ -9,9 +9,11 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Timelike};
 
+use crate::audio_tags::audio_tags;
 use crate::date::{local_fields, month_name, time_of_day, weekday_name, DateCtx, DateVal};
 use crate::functions::{
-    self, Count, DatePart, Encoding, FnKind, ImageProp, NumProp, Rel, TextProp, FILTER_MACROS,
+    self, AudioProp, Count, DatePart, Encoding, FnKind, ImageProp, NumProp, Rel, TextProp,
+    FILTER_MACROS,
 };
 use crate::image_size::{image_info, ImageInfo};
 use crate::modifiers::Modifier;
@@ -111,6 +113,14 @@ enum Test {
     Crc32(u32),
     /// The image's size, read from its header, passes the test.
     Image(ImageTest),
+    /// The MP3 or FLAC tag, read from its headers, passes the test; a missing tag never does.
+    Audio(AudioProp, AudioTest),
+}
+
+/// A test on an audio tag: text for names, a number for `track:` and `year:`.
+enum AudioTest {
+    Text(TextTest),
+    Num(NumTest),
 }
 
 /// A test on an image's width and height.
@@ -470,6 +480,7 @@ impl Compiler<'_> {
                     | FnKind::Signature
                     | FnKind::Crc32
                     | FnKind::Image(_)
+                    | FnKind::Audio(_)
             )
         ) {
             // Also when `$` makes it a per-item (dynamic) leaf: that compiles a Content leaf
@@ -754,6 +765,23 @@ impl Compiler<'_> {
                     }),
                     CONTENT_COST,
                 ),
+                FnKind::Audio(p) => leaf(
+                    Test::Audio(
+                        p,
+                        if p.is_number() {
+                            AudioTest::Num(NumTest::NonZero)
+                        } else {
+                            AudioTest::Text(TextTest {
+                                fold: s.fold,
+                                kind: TextKind::NonEmpty,
+                                negate: false,
+                                multi: Multi::One,
+                                each_line: false,
+                            })
+                        },
+                    ),
+                    CONTENT_COST,
+                ),
                 _ => Node::And(Vec::new()),
             });
         }
@@ -882,6 +910,14 @@ impl Compiler<'_> {
                 eq_or_ne(item, leaf(Test::Crc32(crc), CONTENT_COST))?
             }
             FnKind::Image(prop) => image_test(prop, item)?,
+            FnKind::Audio(prop) => {
+                let t = if prop.is_number() {
+                    AudioTest::Num(num_test(item, &parse_number)?)
+                } else {
+                    AudioTest::Text(self.text_test(TextProp::Name, item, s)?)
+                };
+                leaf(Test::Audio(prop, t), CONTENT_COST)
+            }
             FnKind::Root
             | FnKind::Empty
             | FnKind::Ui
@@ -1686,6 +1722,17 @@ impl Test {
             }
             Test::Image(t) => {
                 !p.is_dir() && image_info(p.os_path(), p.path()).is_some_and(|i| t.eval(&i))
+            }
+            Test::Audio(prop, t) => {
+                !p.is_dir()
+                    && audio_tags(p.os_path(), p.path()).is_some_and(|a| match t {
+                        AudioTest::Text(t) => {
+                            a.text(*prop).is_some_and(|v| t.eval(Some(v), ctx, env))
+                        }
+                        AudioTest::Num(t) => {
+                            a.num(*prop).is_some_and(|v| t.eval(Some(f64::from(v))))
+                        }
+                    })
             }
         }
     }
