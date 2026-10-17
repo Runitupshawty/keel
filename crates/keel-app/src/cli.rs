@@ -98,7 +98,7 @@ pub enum Command {
         args: Vec<String>,
     },
     /// Search the library index; with `--etp`, an ETP server (Everything's ETP/FTP server,
-    /// or keel-daemon --etp) instead.
+    /// or keel-daemon --etp) instead; with `--device`, a paired device's files.
     Search {
         query: String,
         /// At most N hits (default 100).
@@ -112,6 +112,10 @@ pub enum Command {
         /// With --etp: explicit TLS (AUTH TLS), never falling back to plain FTP.
         #[arg(long, requires = "etp")]
         etp_tls: bool,
+        /// Search a paired device's files (its id or name) with the library's query
+        /// language; it must have search turned on for this device; needs keel-daemon.
+        #[arg(long, value_name = "DEVICE", conflicts_with_all = ["etp", "etp_tls"])]
+        device: Option<String>,
     },
     /// Folder sizes: each child of PATH by size, biggest first (from the library index;
     /// a folder outside the library is walked). With --scan, --all-drives or --load: the
@@ -1952,6 +1956,24 @@ mod tests {
     }
 
     #[test]
+    fn search_parses_device() {
+        let cmd = parse(&["search", "report", "--device", "mac", "--max", "5"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::Search { device: Some(d), max: Some(5), etp: None, .. } if d == "mac"
+        ));
+    }
+
+    #[test]
+    fn search_device_conflicts_with_etp() {
+        assert!(parse(&["search", "x", "--device", "mac", "--etp", "h:21"]).is_err());
+        assert!(parse(&["search", "x", "--device", "mac", "--etp"]).is_err());
+    }
+
+    #[test]
     fn parses_subcommands() {
         let cmd = |args: &[&str]| parse(args).unwrap().command.unwrap();
         assert_eq!(
@@ -1961,6 +1983,7 @@ mod tests {
                 max: Some(5),
                 etp: None,
                 etp_tls: false,
+                device: None,
             }
         );
         assert_eq!(
@@ -1970,6 +1993,7 @@ mod tests {
                 max: None,
                 etp: Some("me@files.example:2121".into()),
                 etp_tls: true,
+                device: None,
             }
         );
         assert!(matches!(

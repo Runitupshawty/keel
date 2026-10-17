@@ -99,6 +99,10 @@ path = 'C:\Users\you\Documents'
 
 Then `keel-daemon --etp` (or with `enabled = true`, just `keel-daemon`); `--etp 127.0.0.1:2121` overrides `bind`. At most 32 connections at once, 8 from one remote address. The search behaves as `system.search`: Everything's match switches (`CASE`, `WHOLE_WORD`, `PATH`, `DIACRITICS`, `PREFIX`, `SUFFIX`, `IGNORE_PUNCTUATION`, `IGNORE_WHITESPACE`, `REGEX`), `FILTER_SEARCH` and its switches, `SORT` (name, path, size and date modified; extension, attributes and the others sort by name, date created by date modified), `OFFSET`, `COUNT` (at most 1000 per query) and the `PATH`, `SIZE`, `DATE_MODIFIED`, `DATE_CREATED` and `ATTRIBUTES` columns. At most 10,000 hits are read from the backend per search, before the folders are applied (with Everything as the backend the folders go into its search, so they are all its hits); `RESULT_COUNT` counts those. `PATH` matching sees the folder's real path. On Linux and macOS, names holding `\` are left out of results and listings (Everything's paths use it as the separator).
 
+### Searching a paired device
+
+`keel search QUERY --device DEVICE` searches a paired device's files (its id or name) with the library's query language, through keel-daemon's `devices.search`, and prints one `node://` URL per hit (`--json` for the result document). The device must have search turned on for this one. `--max` defaults to 100 and is capped at 500; when more files matched, `keel` says so on stderr.
+
 ### Searching an ETP server
 
 `keel search QUERY --etp [USER@]HOST[:PORT]` searches an ETP server, Everything's or Keel's, instead of the library, and prints `ftp://` paths (`--json` for JSON). Without a server it uses the one in the profile's `config.toml`:

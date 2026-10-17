@@ -106,6 +106,23 @@ fn search_against_a_fixture_library() {
 }
 
 #[test]
+fn search_device_without_a_paired_device_fails() {
+    let env = env();
+    let out = env.run(&["search", "x", "--device", "nobody"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(!err.trim().is_empty() && !err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn search_device_refuses_empty_text() {
+    let env = env();
+    let out = env.run(&["search", "", "--device", "nobody"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the search text is empty"));
+}
+
+#[test]
 fn json_output_is_one_document() {
     let env = env();
     let doc = |args: &[&str]| -> Value {

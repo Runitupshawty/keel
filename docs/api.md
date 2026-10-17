@@ -501,6 +501,7 @@ page shows "Not encrypted".
 
 ```
 keel search <query> [--max N] [--json]
+keel search <query> --device <id|name> [--max N] [--json]   # a paired device's files; needs keel-daemon
 keel es [es.exe switches] [search]          # the whole disk; see keel es below
 keel du <path> [--top N] [--json]
 keel du --scan <paths…> | --all-drives | --load-from <file> [--top N] [--save <file>] [--save-to <file.csv|.json>]
