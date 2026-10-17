@@ -815,6 +815,16 @@ fn drive_roots_and_local_drives() {
     assert!(sys::is_drive_root(Path::new("/")));
 }
 
+#[test]
+fn the_public_drive_root_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    assert!(!is_drive_root(&sub));
+    #[cfg(unix)]
+    assert!(is_drive_root(Path::new("/")));
+}
+
 /// 200,000 files in 400 folders: `cargo test -p keel-vfs --release du::tests::bench --
 /// --ignored --nocapture`.
 #[test]

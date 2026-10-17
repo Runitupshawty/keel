@@ -54,6 +54,11 @@ pub mod storage;
 pub use file::{load, load_from, save, save_to, FORMAT, VERSION};
 pub use filter::Filters;
 
+/// `path` is the root of a drive or a mount point.
+pub fn is_drive_root(path: &Path) -> bool {
+    sys::is_drive_root(path)
+}
+
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
