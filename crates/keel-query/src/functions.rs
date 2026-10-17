@@ -160,6 +160,10 @@ pub enum ImageProp {
     Dimensions,
     /// Landscape, portrait or square.
     Orientation,
+    /// Bits per pixel.
+    BitDepth,
+    /// Width divided by height (`aspect-ratio:16:9`).
+    AspectRatio,
 }
 
 /// What [`FnKind::TextCount`] counts.
@@ -317,6 +321,16 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
         &["orientation"],
         K::Image(ImageProp::Orientation),
         "the image is landscape, portrait or square, read from its header"
+    ),
+    f!(
+        &["bit-depth", "bpp"],
+        K::Image(ImageProp::BitDepth),
+        "the image's bits per pixel, read from its header (`bit-depth:24`, `bpp:>=32`)"
+    ),
+    f!(
+        &["aspect-ratio"],
+        K::Image(ImageProp::AspectRatio),
+        "width divided by height, read from its header (`aspect-ratio:16:9`, `aspect-ratio:>1.5`)"
     ),
     f!(
         &["full-path", "fullpath"],
@@ -748,8 +762,7 @@ pub static UNSUPPORTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "bit-depth", "bpp",
-            "horizontal-resolution", "vertical-resolution", "aspect-ratio", "camera-maker",
+            "horizontal-resolution", "vertical-resolution", "camera-maker",
             "camera-model", "lens-model", "aperture", "f-stop", "max-aperture", "exposure-time",
             "exposure-bias", "exposure-program", "exif-version", "flash-mode", "focal-length",
             "35mm-focal-length", "iso-speed", "light-source", "metering-mode", "brightness",

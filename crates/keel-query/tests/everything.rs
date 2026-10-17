@@ -2292,7 +2292,7 @@ fn macro_user() {
 fn unsupported_functions_are_refused_with_the_reason() {
     for s in [
         "textplain:x",
-        "bit-depth:>100",
+        "horizontal-resolution:>100",
         "artist:x",
         "md5:x",
         "tag:x",
