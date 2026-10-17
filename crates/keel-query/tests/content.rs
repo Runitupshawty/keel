@@ -226,3 +226,24 @@ fn content_reads_the_os_path_when_given() {
     assert!(!hit("content:absent", &row));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn count_functions_read_lines_and_words() {
+    let d = dir("counts");
+    let f = file(&d, "a.txt", b"one two\nthree\nfour five six");
+    assert!(hit("line-count:3", &f));
+    assert!(hit("line-count:>2", &f));
+    assert!(!hit("line-count:>100", &f));
+    assert!(hit("word-count:6", &f));
+    assert!(hit("word-count:5..10", &f));
+    assert!(!hit("word-count:10..50", &f));
+    assert!(hit("line-count:", &f));
+    assert!(hit("ext:txt line-count:3 word-count:<7", &f));
+    let empty = file(&d, "empty.txt", b"");
+    assert!(hit("line-count:0", &empty));
+    assert!(!hit("line-count:", &empty));
+    assert!(!hit("line-count:0", &file(&d, "bin.dat", b"a\0b")));
+    assert!(!hit("line-count:<10", &Row::new(&d)));
+    assert!(parse("word-count:1kb", &Options::default()).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -326,6 +326,22 @@ pub(crate) fn file_contains(
     needle: &str,
     fold: Fold,
 ) -> bool {
+    open_text(os_path, path).is_some_and(|file| {
+        reader_contains(file, enc, needle, fold, CONTENT_CHUNK, CONTENT_MAX_BYTES)
+    })
+}
+
+/// The lines and words of the regular file at `path`, for `line-count:` and `word-count:`,
+/// with [`file_contains`]' guards: folders, special files, unreadable files, cloud
+/// placeholders and files over [`CONTENT_MAX_BYTES`] give `None` and are never read. A file
+/// with a NUL byte in its first [`BINARY_SNIFF`] bytes is binary and gives `None` too.
+pub(crate) fn file_counts(os_path: Option<&std::path::Path>, path: &str) -> Option<(u64, u64)> {
+    reader_counts(open_text(os_path, path)?, CONTENT_CHUNK, CONTENT_MAX_BYTES)
+}
+
+/// The file at `path` (the real OS path when there is one), opened when it is a regular,
+/// local file of at most [`CONTENT_MAX_BYTES`].
+fn open_text(os_path: Option<&std::path::Path>, path: &str) -> Option<std::fs::File> {
     // shortcut: the path can become a FIFO between `metadata` and `open` (the open would then
     // block); opening with O_NONBLOCK and checking the handle closes that, upgrade if a source
     // hands over paths an attacker can swap.
@@ -335,19 +351,56 @@ pub(crate) fn file_contains(
         // Unicode: opening it could read a different file literally named with U+FFFD.
         // shortcut: so a row without an OS path whose real name holds U+FFFD (index rows) is
         // skipped; upgrade by giving that source an os_path.
-        None if path.contains('\u{FFFD}') => return false,
+        None if path.contains('\u{FFFD}') => return None,
         None => std::path::Path::new(path),
     };
-    let Ok(m) = std::fs::metadata(path) else {
-        return false;
-    };
+    let m = std::fs::metadata(path).ok()?;
     if !m.is_file() || placeholder(&m) || m.len() > CONTENT_MAX_BYTES {
-        return false;
+        return None;
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    reader_contains(file, enc, needle, fold, CONTENT_CHUNK, CONTENT_MAX_BYTES)
+    std::fs::File::open(path).ok()
+}
+
+/// Count functions treat a file with a NUL byte in this many first bytes as binary.
+const BINARY_SNIFF: u64 = 8 << 10;
+
+/// [`file_counts`] over any reader, `chunk` bytes at a time. Lines: the `\n` bytes, plus one
+/// for a last line without one (an empty file has none). Words: runs of non-whitespace
+/// characters in the lossily decoded UTF-8, a run may cross chunks. `None` for a binary file,
+/// a read error or more than `max_bytes`.
+fn reader_counts(r: impl Read, chunk: usize, max_bytes: u64) -> Option<(u64, u64)> {
+    let mut r = r.take(max_bytes.saturating_add(1));
+    let mut buf = vec![0u8; chunk];
+    let mut pending: Vec<u8> = Vec::new();
+    let (mut lines, mut words, mut read) = (0u64, 0u64, 0u64);
+    let mut last = b'\n';
+    let mut in_word = false;
+    loop {
+        let n = fill(&mut r, &mut buf).ok()?;
+        let bytes = &buf[..n];
+        let sniff = BINARY_SNIFF.saturating_sub(read).min(n as u64) as usize;
+        if bytes[..sniff].contains(&0) {
+            return None;
+        }
+        read += n as u64;
+        if read > max_bytes {
+            return None;
+        }
+        lines += bytes.iter().filter(|&&b| b == b'\n').count() as u64;
+        if let Some(&b) = bytes.last() {
+            last = b;
+        }
+        let eof = n < buf.len();
+        pending.extend_from_slice(bytes);
+        for c in decode(Encoding::Utf8, &mut pending, eof).chars() {
+            let space = c.is_whitespace();
+            words += u64::from(!space && !in_word);
+            in_word = !space;
+        }
+        if eof {
+            return Some((lines + u64::from(last != b'\n'), words));
+        }
+    }
 }
 
 /// Whether `m` is a cloud placeholder whose data is not on this machine (iCloud Drive,
@@ -666,6 +719,51 @@ mod tests {
             assert!(!at(16, chunk), "{chunk}");
             assert!(at(17, chunk), "{chunk}");
         }
+    }
+
+    #[test]
+    fn line_count_counts_lines_with_and_without_a_final_newline() {
+        let lines = |b: &[u8]| reader_counts(b, 4, u64::MAX).map(|c| c.0);
+        assert_eq!(lines(b""), Some(0));
+        assert_eq!(lines(b"a"), Some(1));
+        assert_eq!(lines(b"a\n"), Some(1));
+        assert_eq!(lines(b"a\nb"), Some(2));
+        assert_eq!(lines(b"a\r\nb\r\n"), Some(2));
+        assert_eq!(lines(b"\n\n\n"), Some(3));
+    }
+
+    #[test]
+    fn word_count_counts_across_chunk_boundaries() {
+        let text = "  héllo wörld\tone\ntwo\u{3000}three 🙂  ";
+        for chunk in 1..=text.len() + 1 {
+            assert_eq!(
+                reader_counts(text.as_bytes(), chunk, u64::MAX),
+                Some((2, 6)),
+                "{chunk}"
+            );
+        }
+        assert_eq!(reader_counts(&b""[..], 1, u64::MAX), Some((0, 0)));
+    }
+
+    #[test]
+    fn count_functions_skip_folders_binary_and_big_files() {
+        // NUL in the first 8 KiB: binary; after it: text.
+        let mut early = [b'a'; 100];
+        early[50] = 0;
+        assert_eq!(reader_counts(&early[..], 7, u64::MAX), None);
+        let mut late = [b'a'; 9000];
+        late[8500] = 0;
+        assert_eq!(reader_counts(&late[..], 7, u64::MAX), Some((1, 1)));
+        // Past the byte cap: no counts.
+        assert_eq!(reader_counts(&b"one two"[..], 3, 6), None);
+        assert_eq!(reader_counts(&b"one two"[..], 3, 7), Some((1, 2)));
+        let d = std::env::temp_dir().join(format!("keel-query-counts-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"x y\nz").unwrap();
+        assert_eq!(file_counts(Some(&d), ""), None);
+        assert_eq!(file_counts(Some(&f), ""), Some((2, 3)));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
