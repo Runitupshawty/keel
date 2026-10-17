@@ -3026,3 +3026,54 @@ fn search_within_keeps_hits_under_the_folder_before_the_page() {
     .unwrap_err();
     assert_eq!(err.code, ApiError::INVALID_PARAMS);
 }
+
+/// Audit (ops.rs `devices.forget`): config.toml keeps a forgotten device's id in
+/// `[devices] search` and `sync`; the next start must not turn either back on for it,
+/// even once it pairs again.
+#[test]
+fn startup_ignores_search_ids_of_devices_that_are_not_paired() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let other = rt
+        .block_on(keel_net::Node::open_with_options(
+            Arc::new(keel_vfs::cloud::MemoryStore::default()),
+            other_dir.path(),
+            Arc::new(crate::net::NoSources::default()),
+            keel_net::NodeOptions::offline(),
+        ))
+        .unwrap();
+    let id = keel_net::PeerId(other.id());
+    let profile = dir.path().join("config/profiles/p");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.toml"),
+        format!(
+            "[devices]\nenabled = true\nexplicit = true\nsearch = [\"{0}\"]\nsync = [\"{0}\"]\n",
+            id.0
+        ),
+    )
+    .unwrap();
+    let cfg =
+        crate::config::HostConfig::read("p", dir.path().join("config"), dir.path().join("data"));
+    assert_eq!(cfg.search, [id.0.to_string()]);
+    let net = crate::host::NetSetup {
+        secrets: Arc::new(keel_vfs::cloud::MemoryStore::default()),
+        options: keel_net::NodeOptions::offline(),
+    };
+    let host = crate::host::Host::open(&cfg, Some(net), false).unwrap();
+    let node = host.ctx.node.clone().unwrap();
+    // Paired again: search and sync stay off until turned on again.
+    let code = apply(&host.ctx, "devices.pair_code", json!({}));
+    let ticket = code["ticket"].as_str().unwrap().parse().unwrap();
+    rt.block_on(other.pair_with(&ticket)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !node.peers().iter().any(|p| p.id == id) {
+        assert!(std::time::Instant::now() < deadline, "never paired");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(node.search_peers().is_empty());
+    assert!(!node.searches_with(&id));
+    assert!(!node.syncs_with(&id));
+    rt.block_on(other.close());
+    assert!(host.close());
+}
