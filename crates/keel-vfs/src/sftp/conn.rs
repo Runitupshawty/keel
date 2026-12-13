@@ -58,7 +58,6 @@ impl client::Handler for Client {
             *self.problem.lock() = Some("host certificates are not supported".into());
             return Ok(false);
         };
-        let key = ssh_key::PublicKey::from_openssh(&key.to_openssh()?)?;
         let (host, port) = (self.host.clone(), self.port);
         let candidate = key.clone();
         let verdict = tokio::task::spawn_blocking(move || {
@@ -107,6 +106,7 @@ impl client::Handler for Client {
                     return Ok(false);
                 }
                 let host = self.host.clone();
+                let key = key.clone();
                 tokio::task::spawn_blocking(move || hostkeys::add_known_host(&host, port, &key))
                     .await??;
                 Ok(true)
@@ -474,6 +474,7 @@ fn algorithm_changed(host: &str, known: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::keys::{ssh_key, Algorithm, PrivateKey, PublicKey};
     #[test]
     fn bounded_timeout_and_backoff() {
         let (tx, _) = crossbeam_channel::unbounded();
@@ -648,6 +649,100 @@ mod tests {
         assert!(err.contains("keychain"), "{err}");
     }
 
+    #[derive(Clone)]
+    struct AcceptKey(PublicKey);
+    impl russh::server::Handler for AcceptKey {
+        type Error = russh::Error;
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if key.public_key.key_data() == self.0.key_data() {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::reject())
+            }
+        }
+    }
+
+    #[test]
+    fn key_file_authentication_against_a_local_server() {
+        let _guard = hostkeys::TEST_LOCK.lock();
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("known_hosts");
+        *hostkeys::TEST_FILE.lock() = Some(file.clone());
+        let path = home.path().join("identity");
+        let config = home.path().join("config");
+        let identity = path.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &config,
+            format!("IdentityFile \"{identity}\"\nIdentitiesOnly yes\n"),
+        )
+        .unwrap();
+
+        for algorithm in [
+            Algorithm::MlDsa44Ed25519,
+            Algorithm::MlDsa87P384,
+            Algorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256,
+            },
+            Algorithm::Rsa { hash: None },
+        ] {
+            let key = if matches!(algorithm, Algorithm::Rsa { .. }) {
+                ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048)
+                    .unwrap()
+                    .into()
+            } else {
+                PrivateKey::random(&mut rand::rng(), algorithm.clone()).unwrap()
+            };
+            std::fs::write(&path, key.to_openssh(ssh_key::LineEnding::LF).unwrap()).unwrap();
+            let hybrid = matches!(
+                algorithm,
+                Algorithm::MlDsa44Ed25519 | Algorithm::MlDsa87P384
+            );
+            let host_algorithm = if hybrid {
+                algorithm.clone()
+            } else {
+                Algorithm::Ed25519
+            };
+            let (port, server_key) = serve(host_algorithm, AcceptKey(key.public_key().clone()));
+            let (mut pool, _) = pool_for(port, false);
+            pool.host.use_ssh_config = hybrid;
+            pool.host.auth = super::super::RemoteAuth::KeyFile {
+                path: if hybrid {
+                    Default::default()
+                } else {
+                    path.clone()
+                },
+                passphrase_in_keyring: false,
+            };
+            let plan = super::super::plan(&pool.host, Some(&config)).unwrap();
+            let hop = &plan.hops[0];
+            let login = || {
+                runtime().block_on(async {
+                    let stream = tokio::net::TcpStream::connect(hop.address()).await?;
+                    let mut session = pool
+                        .handshake(hop, "", stream, Duration::from_secs(5))
+                        .await?;
+                    auth::authenticate(&mut session, &pool.host.id, hop).await
+                })
+            };
+            hostkeys::add_known_host(&hop.host, port, &server_key).unwrap();
+            login().unwrap_or_else(|err| panic!("{algorithm}: {err:#}"));
+
+            if hybrid {
+                // Pin a different key of the same type. The next handshake must fail.
+                std::fs::write(&file, "").unwrap();
+                hostkeys::add_known_host(&hop.host, port, key.public_key()).unwrap();
+                let err = format!("{:#}", login().unwrap_err());
+                assert!(err.contains("changed or revoked"), "{err}");
+            }
+        }
+        *hostkeys::TEST_FILE.lock() = None;
+    }
+
     /// A jump host: accepts any key and forwards `direct-tcpip` channels, logging both.
     #[derive(Clone)]
     struct Jump(Arc<parking_lot::Mutex<Vec<String>>>);
@@ -656,7 +751,7 @@ mod tests {
         async fn auth_publickey(
             &mut self,
             user: &str,
-            _: &russh::keys::PublicKey,
+            _: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<russh::server::Auth, Self::Error> {
             self.0.lock().push(format!("auth {user}"));
             Ok(russh::server::Auth::Accept)

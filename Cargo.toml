@@ -32,11 +32,15 @@ calamine = "0.36"
 csv = "1"
 pdfium-render = { version = "0.8", features = ["sync"] }
 docx-rs = "0.4"
-russh = { version = "0.64", default-features = false, features = ["flate2", "ring", "rsa"] }
+# russh defaults with ring in place of aws-lc-rs.
+russh = { version = "0.66.1", default-features = false, features = [
+    "flate2", "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "hash-sha1",
+    "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption",
+] }
 russh-sftp = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native-async-persistent", "crypto-rust", "async-io"] }
-ssh-key = "0.6"
 dirs = "6"
 sha2 = "0.10"
 hmac = "0.12"

@@ -12,10 +12,14 @@ Any host that runs an SSH server with SFTP enabled can be added under **Settings
 2. In Keel open **Settings** (`Ctrl+,`) → **Remotes** → **Add**. Enter a label, the host name or IP address, the port (22 by default) and your user name.
 3. Pick the authentication: **SSH agent** or **Key file** (for example one from `~/.ssh`, with its passphrase if it has one) are preferred; **Password** also works. Passwords and passphrases are stored in the OS keychain and never in `config.toml`.
 4. Optionally set the initial folder and bookmarks. On a Mac, iCloud Drive is at `~/Library/Mobile Documents/com~apple~CloudDocs`.
-5. Click the host in the sidebar. The first time, Keel shows the server's host-key fingerprint. Compare it with the one printed by `ssh-keyscan -t ed25519 host | ssh-keygen -lf -` (run it from a machine you trust) and choose Trust only if they match. Keel then records the key in `~/.ssh/known_hosts`.
+5. Click the host in the sidebar. The first time, Keel shows the server's host-key fingerprint. Compare it with the fingerprint for the same key type from the server administrator or a trusted server console (for example, `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for Ed25519). Choose Trust only if they match. Keel then records the key in `~/.ssh/known_hosts`.
 6. Browse. Bookmarks are listed under the host; copy and paste or drag files between a remote pane and a local pane.
 
 If a known host presents a different key, Keel refuses to connect and says so. Remove the old line from `~/.ssh/known_hosts` only after you know why the key changed.
+
+Keel supports Ed25519, ECDSA, RSA and the hybrid post-quantum signatures `ssh-mldsa44-ed25519` (OpenSSH 10.6+) and `ssh-mldsa87-p384` for both sign-in and server host keys. Use an OpenSSH private key with or without a passphrase, or an SSH agent that supports the key type. The server must also support the chosen algorithm.
+
+With **Key file**, choose a file explicitly or leave the path empty to use `IdentityFile` entries. If none of those files exist, Keel looks in `~/.ssh` for `id_ed25519`, `id_ecdsa`, `id_rsa`, `id_mldsa44_ed25519` and `id_mldsa87_p384`, in that order.
 
 ### OpenSSH configuration and jump hosts
 

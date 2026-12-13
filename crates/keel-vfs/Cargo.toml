@@ -62,7 +62,6 @@ russh.workspace = true
 russh-sftp.workspace = true
 tokio.workspace = true
 keyring.workspace = true
-ssh-key.workspace = true
 dirs.workspace = true
 sha2.workspace = true
 # Disk usage duplicates (`du::duplicates`): BLAKE3 (the library's), xxHash3 (already in the
