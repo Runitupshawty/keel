@@ -3,12 +3,14 @@
 //! log an error and remove their staging file. Commit errors must be handled.
 pub mod auth;
 pub mod conn;
+mod edit;
 pub mod hostkeys;
 pub mod ssh_config;
 use crate::{Caps, Entry, Kind, Progress, Provider, VPath};
 use anyhow::{Context, Result};
 pub use conn::ConnPool;
 use crossbeam_channel::Sender;
+pub use edit::EditCopy;
 pub use hostkeys::{add_known_host, known_hosts_check, HostKeyVerdict};
 use russh_sftp::{
     client::error::Error as SftpError,
@@ -655,7 +657,22 @@ pub(crate) fn cached_download(
             .record(&root, &cache, before.size, DOWNLOAD_BUDGET);
         return Ok(target);
     }
-    let mut temp = tempfile::NamedTempFile::new_in(&cache)?;
+    download_into(provider, &before, &target, progress, cancel)?;
+    DOWNLOADS
+        .lock()
+        .record(&root, &cache, before.size, DOWNLOAD_BUDGET);
+    Ok(target)
+}
+
+fn download_into(
+    provider: &dyn Provider,
+    before: &Entry,
+    target: &Path,
+    progress: &dyn Fn(Progress),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let p = &before.path;
+    let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
     let mut reader = provider.read(p)?;
     let mut buf = vec![0; 1024 * 1024];
     let mut done = 0;
@@ -687,10 +704,7 @@ pub(crate) fn cached_download(
         p.display()
     );
     temp.as_file().sync_all()?;
-    temp.persist(&target).map_err(|e| e.error)?;
-    DOWNLOADS
-        .lock()
-        .record(&root, &cache, done, DOWNLOAD_BUDGET);
+    temp.persist(target).map_err(|e| e.error)?;
     progress(Progress {
         done_bytes: done,
         total_bytes: done,
@@ -699,7 +713,7 @@ pub(crate) fn cached_download(
         total_items: 1,
         skipped: 0,
     });
-    Ok(target)
+    Ok(())
 }
 
 impl SftpProvider {

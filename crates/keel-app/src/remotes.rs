@@ -10,6 +10,7 @@ use crate::tab::Tab;
 use crate::worker::{send, spawn};
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Id, Modal};
+use keel_vfs::sftp::EditCopy;
 use keel_vfs::{ConnStatus, Kind, Provider, RemoteAuth, RemoteEvent, RemoteHost, Router};
 use keel_vfs::{FtpProvider, RemoteProtocol, SftpProvider, VPath};
 use parking_lot::RwLock;
@@ -90,6 +91,7 @@ pub struct HostKeyPrompt {
 }
 
 pub struct Remotes {
+    edits: Option<Sender<Edit>>,
     /// The hosts the providers were built from (the last synced `settings.remotes`).
     hosts: Vec<RemoteHost>,
     pub conns: HostMap,
@@ -116,6 +118,7 @@ impl Remotes {
             }
         });
         Self {
+            edits: None,
             hosts: Vec::new(),
             conns: Arc::default(),
             status: HashMap::new(),
@@ -993,6 +996,7 @@ pub fn materialise(
     path: &VPath,
     tx: &Sender<Msg>,
     ctx: &egui::Context,
+    external: bool,
 ) -> anyhow::Result<PathBuf> {
     let provider = router
         .provider_for(path)
@@ -1020,7 +1024,85 @@ pub fn materialise(
             );
         }
     };
+    if external && path.scheme == "sftp" {
+        let copy = EditCopy::open(provider, path, &progress)?;
+        let local = copy.local().to_owned();
+        send(tx, ctx, Msg::WatchEdit(Box::new(copy)));
+        return Ok(local);
+    }
     provider.local_copy_cancellable(path, &progress, &AtomicBool::new(false))
+}
+
+enum Edit {
+    Watch(Box<EditCopy>),
+    Upload(PathBuf),
+}
+
+impl AppState {
+    pub fn watch_edit(&mut self, copy: Box<EditCopy>) {
+        let edits = self.remotes.edits.get_or_insert_with(|| {
+            let (commands, rx) = crossbeam_channel::unbounded();
+            let (router, tx, ctx) = (self.router.clone(), self.tx.clone(), self.ctx.clone());
+            spawn("keel-sftp-edits", move || watch_edits(rx, router, tx, ctx));
+            commands
+        });
+        if edits.send(Edit::Watch(copy)).is_err() {
+            self.toasts.error("Could not watch SFTP edits");
+        }
+    }
+}
+
+impl Remotes {
+    pub fn upload_edit(&self, local: PathBuf) {
+        if let Some(edits) = &self.edits {
+            let _ = edits.send(Edit::Upload(local));
+        }
+    }
+}
+
+// A single worker per window. Editors can reuse an existing process and save by
+// replacing the file, so check the path rather than waiting on a process or handle.
+fn watch_edits(rx: Receiver<Edit>, router: Arc<Router>, tx: Sender<Msg>, ctx: egui::Context) {
+    let mut copies = HashMap::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Edit::Watch(copy)) => {
+                copies.insert(copy.local().to_owned(), copy);
+            }
+            Ok(Edit::Upload(local)) => {
+                let Some(copy) = copies.get_mut(&local) else {
+                    continue;
+                };
+                let path = copy.remote().clone();
+                let result = router
+                    .provider_for(&path)
+                    .ok_or_else(|| anyhow::anyhow!("remote removed"))
+                    .and_then(|provider| copy.upload(&provider));
+                let msg = match result {
+                    Ok(()) => {
+                        if let Some(dir) = path.parent() {
+                            send(&tx, &ctx, Msg::Changed { dir });
+                        }
+                        Msg::Info(format!("Uploaded {}", path.display()))
+                    }
+                    Err(e) => Msg::Toast(format!(
+                        "{}: {e:#}. Local copy: {}",
+                        path.display(),
+                        local.display()
+                    )),
+                };
+                send(&tx, &ctx, msg);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                for (local, copy) in &mut copies {
+                    if copy.changed().unwrap_or(false) {
+                        send(&tx, &ctx, Msg::Edited(local.clone(), copy.remote().clone()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Breadth-first name search under `root`: case-insensitive substring, at most `limit`
