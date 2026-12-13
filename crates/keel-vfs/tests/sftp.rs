@@ -50,6 +50,24 @@ fn live() -> Option<(RemoteHost, VPath)> {
     ))
 }
 
+/// Use an isolated home with a pinned host key and an OpenSSH 10.6+ server
+/// configured with `PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519`.
+#[test]
+fn live_openssh_mldsa44_ed25519() {
+    let Some(path) = std::env::var_os("KEEL_SFTP_TEST_MLDSA_KEY") else {
+        return;
+    };
+    let (mut host, _) = live().expect("set KEEL_SFTP_TEST and KEEL_SFTP_TEST_DIR");
+    let path = std::path::PathBuf::from(path);
+    assert!(path.is_file());
+    host.auth = RemoteAuth::KeyFile {
+        path,
+        passphrase_in_keyring: false,
+    };
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    SftpProvider::new(host, tx).connect().unwrap();
+}
+
 #[test]
 fn live_operations_transfers_cache_and_cleanup() {
     let Some((host, base)) = live() else {

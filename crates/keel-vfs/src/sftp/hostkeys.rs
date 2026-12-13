@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use hmac::{Hmac, Mac};
+use russh::keys::ssh_key;
 use ssh_key::known_hosts::{Entry, HostPatterns, KnownHosts, Marker};
 pub use ssh_key::PublicKey;
 use std::{
@@ -229,10 +230,11 @@ mod tests {
         .unwrap();
         assert_eq!(check_at(&file, host, 22, &key(1)), HostKeyVerdict::Known);
         let rsa = PublicKey::new(
-            ssh_key::public::RsaPublicKey {
-                e: ssh_key::Mpint::from_positive_bytes(&[1, 0, 1]).unwrap(),
-                n: ssh_key::Mpint::from_positive_bytes(&[0xc5; 256]).unwrap(),
-            }
+            ssh_key::public::RsaPublicKey::new(
+                ssh_key::Mpint::from_bytes(&[1, 0, 1]).unwrap(),
+                ssh_key::Mpint::from_bytes(&[0xc5; 256]).unwrap(),
+            )
+            .unwrap()
             .into(),
             "",
         );
