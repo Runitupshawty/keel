@@ -6,6 +6,8 @@ Reference for SFTP remotes, `~/.ssh/config` and jump hosts, and for [FTP and FTP
 
 Any host that runs an SSH server with SFTP enabled can be added under **Settings → Remotes** and then appears in the sidebar with a status dot (grey: disconnected, yellow: connecting, green: connected, red: failed). You can copy and move between local folders and remotes, and between two remotes (the data passes through your PC), preview files, and search names in a remote folder with Ctrl+F. Deleting on a remote asks first and is permanent: there is no trash.
 
+Opening an SFTP file in an external editor creates a separate temporary copy. Keep the Keel window open while editing. After saving, choose **Upload** to send the changes once, **Always upload** to also send subsequent saves (including autosaves) from this copy, or **Dismiss** to keep the changes local. Reopening the file starts a new session. If the remote file has changed or an upload fails, Keel stops automatic uploads, keeps your copy and shows its path.
+
 ### Add your Mac or NAS
 
 1. On the Mac or NAS turn SSH on (macOS: System Settings → General → Sharing → Remote Login; NAS: its SSH or SFTP service). Check that `ssh user@host` works from a terminal.

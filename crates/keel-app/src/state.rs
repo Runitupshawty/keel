@@ -197,6 +197,8 @@ pub enum Msg {
     // --- remotes (Task 16) ---
     /// A connection status change or host-key prompt from an SFTP provider.
     Remote(keel_vfs::RemoteEvent),
+    WatchEdit(Box<keel_vfs::sftp::EditCopy>),
+    Edited(std::path::PathBuf, VPath),
     /// Progress of a large remote file being downloaded for preview / open.
     Download {
         name: String,
@@ -1042,6 +1044,29 @@ impl AppState {
             } => self.jump.files(origin, gen, items, end),
             Msg::Jump { id, results } => self.jump.results(id, results),
             Msg::Remote(event) => self.remote_event(event),
+            Msg::WatchEdit(copy) => self.watch_edit(copy),
+            Msg::Edited(local, remote) => {
+                let toast = self.toasts.ask(
+                    format!(
+                        "Upload changes to {}?\n{}",
+                        remote.display(),
+                        local.display()
+                    ),
+                    "Upload",
+                    Action::UploadEdit {
+                        local: local.clone(),
+                        always: false,
+                    },
+                    "Dismiss",
+                );
+                toast.alternative = Some((
+                    "Always upload".into(),
+                    Action::UploadEdit {
+                        local,
+                        always: true,
+                    },
+                ));
+            }
             Msg::Download { name, done, total } => self.download_progress(name, done, total),
             Msg::Info(text) => self.toasts.info(text),
             Msg::Opened { pane, path, file } => {
@@ -2077,6 +2102,7 @@ impl AppState {
                 }
             }
             Action::CopyLink(path) => self.copy_link(p, &path),
+            Action::UploadEdit { local, always } => self.remotes.upload_edit(local, always),
             Action::OpenWith => {
                 // Keel's picker: the system's apps for the first file (a worker lists them).
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
@@ -3177,7 +3203,7 @@ impl AppState {
         worker::spawn("keel-open-with", move || {
             let mut local = Vec::new();
             for path in &files {
-                match crate::remotes::materialise(&router, path, &tx, &ctx) {
+                match crate::remotes::materialise(&router, path, &tx, &ctx, true) {
                     Ok(l) => local.push(l),
                     Err(e) => {
                         let msg = Msg::Toast(format!("{}: {e:#}", path.display()));

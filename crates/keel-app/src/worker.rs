@@ -116,8 +116,8 @@ pub fn spawn_local(
     f: impl FnOnce(&std::path::Path) -> std::io::Result<()> + Send + 'static,
 ) {
     spawn("keel-launch", move || {
-        let result =
-            crate::remotes::materialise(&router, &path, &tx, &ctx).and_then(|local| Ok(f(&local)?));
+        let result = crate::remotes::materialise(&router, &path, &tx, &ctx, true)
+            .and_then(|local| Ok(f(&local)?));
         if let Err(e) = result {
             send(&tx, &ctx, Msg::Toast(format!("{}: {e:#}", path.display())));
         }
@@ -193,7 +193,7 @@ fn previewer_with(
         let mut helper: Option<(Sender<Work>, Receiver<Preview>)> = None;
         while let Ok(first) = rx.recv() {
             let (key, entry, max_px) = rx.try_iter().last().unwrap_or(first);
-            let local = crate::remotes::materialise(&router, &entry.path, &tx, &ctx);
+            let local = crate::remotes::materialise(&router, &entry.path, &tx, &ctx, false);
             if helper.is_none() {
                 if abandoned.load(Ordering::Relaxed) >= MAX_ABANDONED {
                     let preview = Preview::Error("previews are stuck; try again shortly".into());

@@ -63,6 +63,11 @@ pub enum Action {
     /// Confirmed: delete these for good (a remote host, a cloud, a WSL folder: no trash
     /// there).
     DeleteRemote(Vec<VPath>),
+    /// Upload a changed SFTP working copy after confirmation.
+    UploadEdit {
+        local: PathBuf,
+        always: bool,
+    },
     /// Task 85: Delete permanently, hard-link dedup, system cleanups and launchers
     /// (`system_cleanup`). Never on a key.
     System(crate::system_cleanup::SysCmd),
