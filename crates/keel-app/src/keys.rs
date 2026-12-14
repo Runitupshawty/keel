@@ -64,7 +64,10 @@ pub enum Action {
     /// there).
     DeleteRemote(Vec<VPath>),
     /// Upload a changed SFTP working copy after confirmation.
-    UploadEdit(PathBuf),
+    UploadEdit {
+        local: PathBuf,
+        always: bool,
+    },
     /// Task 85: Delete permanently, hard-link dedup, system cleanups and launchers
     /// (`system_cleanup`). Never on a key.
     System(crate::system_cleanup::SysCmd),

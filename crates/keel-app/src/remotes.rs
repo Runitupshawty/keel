@@ -1035,7 +1035,7 @@ pub fn materialise(
 
 enum Edit {
     Watch(Box<EditCopy>),
-    Upload(PathBuf),
+    Upload { local: PathBuf, always: bool },
 }
 
 impl AppState {
@@ -1053,10 +1053,55 @@ impl AppState {
 }
 
 impl Remotes {
-    pub fn upload_edit(&self, local: PathBuf) {
+    pub fn upload_edit(&self, local: PathBuf, always: bool) {
         if let Some(edits) = &self.edits {
-            let _ = edits.send(Edit::Upload(local));
+            let _ = edits.send(Edit::Upload { local, always });
         }
+    }
+}
+
+struct WatchedEdit {
+    copy: Box<EditCopy>,
+    always: bool,
+}
+
+impl WatchedEdit {
+    fn poll(&mut self, router: &Router, tx: &Sender<Msg>, ctx: &egui::Context) {
+        let Ok(changed) = self.copy.changed() else {
+            return;
+        };
+        if changed && !self.always {
+            let local = self.copy.local().to_owned();
+            send(tx, ctx, Msg::Edited(local, self.copy.remote().clone()));
+        } else if self.always && !changed && self.copy.is_dirty() {
+            // Wait for one quiet poll to avoid sending an in-progress save.
+            self.upload(router, tx, ctx);
+        }
+    }
+
+    fn upload(&mut self, router: &Router, tx: &Sender<Msg>, ctx: &egui::Context) {
+        let path = self.copy.remote().clone();
+        let result = router
+            .provider_for(&path)
+            .ok_or_else(|| anyhow::anyhow!("remote removed"))
+            .and_then(|provider| self.copy.upload(&provider));
+        let msg = match result {
+            Ok(()) => {
+                if let Some(dir) = path.parent() {
+                    send(tx, ctx, Msg::Changed { dir });
+                }
+                Msg::Info(format!("Uploaded {}", path.display()))
+            }
+            Err(e) => {
+                self.always = false;
+                Msg::Toast(format!(
+                    "{}: {e:#}. Local copy: {}",
+                    path.display(),
+                    self.copy.local().display()
+                ))
+            }
+        };
+        send(tx, ctx, msg);
     }
 }
 
@@ -1067,38 +1112,24 @@ fn watch_edits(rx: Receiver<Edit>, router: Arc<Router>, tx: Sender<Msg>, ctx: eg
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Edit::Watch(copy)) => {
-                copies.insert(copy.local().to_owned(), copy);
+                copies.insert(
+                    copy.local().to_owned(),
+                    WatchedEdit {
+                        copy,
+                        always: false,
+                    },
+                );
             }
-            Ok(Edit::Upload(local)) => {
-                let Some(copy) = copies.get_mut(&local) else {
-                    continue;
-                };
-                let path = copy.remote().clone();
-                let result = router
-                    .provider_for(&path)
-                    .ok_or_else(|| anyhow::anyhow!("remote removed"))
-                    .and_then(|provider| copy.upload(&provider));
-                let msg = match result {
-                    Ok(()) => {
-                        if let Some(dir) = path.parent() {
-                            send(&tx, &ctx, Msg::Changed { dir });
-                        }
-                        Msg::Info(format!("Uploaded {}", path.display()))
-                    }
-                    Err(e) => Msg::Toast(format!(
-                        "{}: {e:#}. Local copy: {}",
-                        path.display(),
-                        local.display()
-                    )),
-                };
-                send(&tx, &ctx, msg);
+            Ok(Edit::Upload { local, always }) => {
+                if let Some(edit) = copies.get_mut(&local) {
+                    edit.always = always;
+                    edit.upload(&router, &tx, &ctx);
+                }
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                for (local, copy) in &mut copies {
-                    if copy.changed().unwrap_or(false) {
-                        send(&tx, &ctx, Msg::Edited(local.clone(), copy.remote().clone()));
-                    }
+                for edit in copies.values_mut() {
+                    edit.poll(&router, &tx, &ctx);
                 }
             }
         }
@@ -1363,6 +1394,56 @@ mod tests {
     use crate::keys::Action;
     use keel_vfs::{Caps, Conflict, Entry, LocalProvider};
     use std::io::{Read, Write};
+
+    #[test]
+    fn external_edits_only_upload_automatically_after_opt_in_and_until_conflict(
+    ) -> anyhow::Result<()> {
+        let server = Arc::new(keel_vfs::memory::MemoryProvider::new());
+        let router = Router::new();
+        router.register(server.clone());
+        let path = VPath::parse("memory://host/file.txt")?;
+        server.put(&path.path, b"original");
+        let copy = EditCopy::open(server.clone(), &path, &|_| {})?;
+        let local = copy.local().to_owned();
+        let mut edit = WatchedEdit {
+            copy: Box::new(copy),
+            always: false,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let ctx = egui::Context::default();
+
+        std::fs::write(&local, b"once")?;
+        edit.poll(&router, &tx, &ctx);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Edited(..))));
+        edit.poll(&router, &tx, &ctx);
+        assert_eq!(server.get(&path.path).unwrap(), b"original");
+        edit.upload(&router, &tx, &ctx);
+        assert_eq!(server.get(&path.path).unwrap(), b"once");
+
+        std::fs::write(&local, b"always")?;
+        edit.poll(&router, &tx, &ctx);
+        assert!(rx.try_iter().any(|msg| matches!(msg, Msg::Edited(..))));
+        edit.always = true;
+        edit.upload(&router, &tx, &ctx);
+        std::fs::write(&local, b"subsequent save")?;
+        edit.poll(&router, &tx, &ctx);
+        assert_eq!(server.get(&path.path).unwrap(), b"always");
+        edit.poll(&router, &tx, &ctx);
+        assert_eq!(server.get(&path.path).unwrap(), b"subsequent save");
+
+        server.put(&path.path, b"another user");
+        std::fs::write(&local, b"conflict")?;
+        edit.poll(&router, &tx, &ctx);
+        edit.poll(&router, &tx, &ctx);
+        assert_eq!(server.get(&path.path).unwrap(), b"another user");
+        assert!(rx.try_iter().any(|msg| matches!(msg, Msg::Toast(_))));
+        std::fs::write(&local, b"ask again")?;
+        edit.poll(&router, &tx, &ctx);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Edited(..))));
+        drop(edit);
+        std::fs::remove_dir_all(local.parent().unwrap())?;
+        Ok(())
+    }
 
     fn host(id: &str, auth: RemoteAuth) -> RemoteHost {
         RemoteHost {

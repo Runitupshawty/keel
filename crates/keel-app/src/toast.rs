@@ -17,7 +17,8 @@ pub struct Toast {
     born: Instant,
     /// A button on the toast (label, what it runs).
     pub action: Option<(String, Action)>,
-    /// A second button that only closes the toast ("Not now").
+    pub alternative: Option<(String, Action)>,
+    /// A button that only closes the toast ("Not now").
     pub dismiss: Option<String>,
 }
 
@@ -59,16 +60,26 @@ impl Toasts {
 
     /// Closes the toasts whose button runs `action` (it no longer can).
     pub fn drop_action(&mut self, action: &Action) {
-        self.list
-            .retain(|t| t.action.as_ref().is_none_or(|(_, a)| a != action));
+        self.list.retain(|t| {
+            t.action
+                .iter()
+                .chain(&t.alternative)
+                .all(|(_, a)| a != action)
+        });
     }
 
     /// A question: `button` runs `action`, `dismiss` closes it (kept 30 s).
-    pub fn ask(&mut self, text: impl Into<String>, button: &str, action: Action, dismiss: &str) {
+    pub fn ask(
+        &mut self,
+        text: impl Into<String>,
+        button: &str,
+        action: Action,
+        dismiss: &str,
+    ) -> &mut Toast {
         self.offer(text, button, action);
-        if let Some(t) = self.list.last_mut() {
-            t.dismiss = Some(dismiss.into());
-        }
+        let toast = self.list.last_mut().unwrap();
+        toast.dismiss = Some(dismiss.into());
+        toast
     }
 
     fn push(&mut self, text: String, level: Level, ttl: Duration) {
@@ -80,6 +91,7 @@ impl Toasts {
             until: Instant::now() + ttl,
             born: Instant::now(),
             action: None,
+            alternative: None,
             dismiss: None,
         });
         if self.list.len() > 5 {
@@ -121,7 +133,7 @@ impl Toasts {
                         // Screen readers announce it (errors interrupt).
                         crate::a11y::live_label(&r, t.level == Level::Error);
                         ui.horizontal(|ui| {
-                            if let Some((button, action)) = &t.action {
+                            for (button, action) in t.action.iter().chain(&t.alternative) {
                                 if ui.button(button.as_str()).clicked() {
                                     clicked = Some((i, Some(action.clone())));
                                 }
