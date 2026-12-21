@@ -376,3 +376,25 @@ K10 check fix: the check-run failure library::tests::a_recount_after_watcher_cha
 
 ## K12 (2026-10-25, auto-loop worktree)
 `search_frozen` (crates/keel-core/src/freeze.rs) now takes `folder: &str` (source-relative, empty = whole source): scope `AND (r.path = ? OR r.path LIKE escaped(folder) + "/%")` — folder itself included, `_`/`%` literal, same-prefix siblings (docs2) excluded; scope applied before LIMIT; all values bound (positional ?2..?5, since the AT subquery binds ?1 — anonymous `?`s renumbered and broke the first attempt). Ordering made deterministic: added `r.path COLLATE NOCASE` tiebreaker after `r.name COLLATE NOCASE`. New regression test `search_frozen_scopes_to_a_folder` covers docs2/myXdocs/100x exclusion, deep-descendant-beyond-unrelated-rows with max=1, unknown folder → empty, folder-itself-in-scope. fmt/clippy clean; keel-core 304 passed / 3 failed = the known sandbox baseline (plan flake + 2 FSEvents). No other crate touched; no keel-api RPC wrapper for freeze search exists yet.
+
+## 2026-10-25 — K21: recover from a damaged session file (verify / fix)
+Verified, no code change. `Session::load_from` (crates/keel-app/src/session.rs) delegates to
+`settings::read_config` (settings.rs:527): a missing file is `Ok(None)`; an unreadable
+(non-NotFound) or unparseable file — truncated JSON, binary garbage, wrong shape — is
+renamed to `session.json.bad` (evidence preserved, original path freed) and the error
+becomes a toast notice; a leading BOM is stripped first. `main.rs:266` then falls back to
+`Session::single(home)` in memory; nothing is written during load. The persist worker
+(`Persist::update`/`changed_session`) only queues a save after the session actually
+changed since boot, and writes to `session.json` — a new file — so the `.bad` evidence is
+never overwritten. Save side is truncation-proof via `write_atomic` (temp + sync_all +
+rename). Profiles and named sessions use the same `load_from`/`save_to` pair
+(profiles.rs:218, 553-559).
+ALREADY_COVERED: `session::tests::load_repair_and_broken_file` (session.rs) — no file ->
+(None, None); save->load round-trips equal; BOM tolerated; `"{ not json"` fixture -> no
+crash, (None, notice containing "session.json.bad"), original file gone from its path,
+`session.json.bad` holds the exact original bytes. Test re-run green this session.
+Round-trip also pinned for named sessions (profiles.rs ~744) and restore/fallback
+(`session_reopens_archive_tabs_or_falls_back_to_their_folder`, state.rs). Truncated files
+hit the identical parse-error branch as the broken fixture, so no extra test added.
+No crate touched, so fmt/clippy not re-run. Main-repo `.remember/remember.md` unwritable
+in this sandbox; appended here instead.
